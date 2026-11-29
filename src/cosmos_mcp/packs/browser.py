@@ -3697,6 +3697,7 @@ class BrowserPackPlugin:
             }
             if saved_p:
                 meta["saved_path"] = saved_p
+                meta.setdefault("path", saved_p)
             return build_mcp_image_blocks(meta, comp["b64_data"], comp["mime"])
 
         return raw_out

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import contextvars
 import inspect
 import json
 import os
@@ -125,6 +126,7 @@ DEFAULT_PARAM_ALIASES: Dict[str, Dict[str, str]] = {
         "file_path": "path",
         "StartLine": "start_line",
         "EndLine": "end_line",
+        "bbox": "crop_box",
     },
     "code_intel": {
         "AbsolutePath": "path",
@@ -160,6 +162,13 @@ DEFAULT_PARAM_ALIASES: Dict[str, Dict[str, str]] = {
 }
 
 _ZW_CHAR = "\u200c"
+
+_LAST_ROUTED_NODE_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_LAST_ROUTED_NODE_ID", default="")
+
+
+def get_last_routed_node_id() -> str:
+    """Return the child `node_id` used by the most recent `call_tool_raw` in the current async context (or `''`)."""
+    return _LAST_ROUTED_NODE_ID.get()
 
 
 def _unsanitize_ipi_obj(val: Any) -> Any:
@@ -1469,6 +1478,7 @@ class KernelDispatcher:
         bound_node_id: str = "",
     ) -> Tuple[Any, bool]:
         """Dispatch a tool call and return `(payload_or_blocks, is_error)`."""
+        _LAST_ROUTED_NODE_ID.set("")
         t0 = time.monotonic()
         self.load_registered_capabilities()
         call_id = f"call_{int(time.time() * 1000)}_{secrets.token_hex(4)}"
@@ -1668,6 +1678,7 @@ class KernelDispatcher:
                     else "",
                 )
             )
+            _LAST_ROUTED_NODE_ID.set(target_nid)
             return rem_res, rem_is_err
 
         with self._lock:

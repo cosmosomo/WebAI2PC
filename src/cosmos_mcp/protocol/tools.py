@@ -838,18 +838,50 @@ def build_core_tools(
         max_lines: int = 800,
         include_line_numbers: bool = True,
         symbol: str = "",
+        pages: str = "",
+        render: str = "auto",
+        crop_box: Optional[List[int]] = None,
+        start_sec: float = 0.0,
+        end_sec: float = 0.0,
+        fps: float = 0.0,
+        cell_index: Optional[int] = None,
+        extract_media_index: Optional[int] = None,
         caller: str = "",
+        **extra_mm_kwargs: Any,
     ) -> Any:
         _ = caller
+        read_kw: Dict[str, Any] = {
+            "path": path,
+            "start_line": start_line,
+            "end_line": end_line,
+            "max_lines": max_lines,
+            "include_line_numbers": include_line_numbers,
+            "symbol": symbol,
+            "guard": g,
+        }
+        for opt_k, opt_v in (
+            ("pages", pages),
+            ("render", render),
+            ("crop_box", crop_box),
+            ("start_sec", start_sec),
+            ("end_sec", end_sec),
+            ("fps", fps),
+            ("cell_index", cell_index),
+            ("extract_media_index", extract_media_index),
+        ):
+            if opt_v in ("", None):
+                continue
+            if opt_k == "render" and opt_v == "auto" and not _accepts_kwarg(file_ops.read_file, "render"):
+                continue
+            if opt_k in ("start_sec", "end_sec", "fps") and float(opt_v or 0.0) == 0.0 and not _accepts_kwarg(file_ops.read_file, opt_k):
+                continue
+            read_kw[opt_k] = opt_v
+        for ek, ev in extra_mm_kwargs.items():
+            if ev is not None and ek not in read_kw:
+                read_kw[ek] = ev
         return await asyncio.to_thread(
             file_ops.read_file,
-            path=path,
-            start_line=start_line,
-            end_line=end_line,
-            max_lines=max_lines,
-            include_line_numbers=include_line_numbers,
-            symbol=symbol,
-            guard=g,
+            **_filter_accepted_kwargs(file_ops.read_file, read_kw),
         )
 
     async def _h_write_file(
@@ -864,6 +896,7 @@ def build_core_tools(
         overwrite: bool = True,
         _legacy_disallow_overwrite: bool = False,
         caller: str = "",
+        **extra_mm_kwargs: Any,
     ) -> Dict[str, Any]:
         call_kw: Dict[str, Any] = {
             "path": path,
@@ -880,7 +913,13 @@ def build_core_tools(
         eff_enc = (encoding or "").strip()
         if eff_enc and _accepts_kwarg(file_ops.write_file, "encoding"):
             call_kw["encoding"] = eff_enc
-        res = await asyncio.to_thread(file_ops.write_file, **call_kw)
+        for ek, ev in extra_mm_kwargs.items():
+            if ev is not None and ek not in call_kw:
+                call_kw[ek] = ev
+        res = await asyncio.to_thread(
+            file_ops.write_file,
+            **_filter_accepted_kwargs(file_ops.write_file, call_kw),
+        )
         if (
             res.get("ok")
             and eff_enc
@@ -1492,20 +1531,43 @@ def build_core_tools(
             handler=_h_read_file,
             safety_band=SafetyBand.READONLY,
             title="Read Local File",
-            description="Read code and UTF-8 text slices (`>2MiB` streaming, negative tail `start_line`, `symbol` slice), local images with native vision, or `docx/xlsx/pptx/pdf/ipynb` document text.",
+            description=(
+                "Read text/code slices (`>2MiB` streaming, `start_line`, `symbol`), images (`crop_box` `[ymin,xmin,ymax,xmax]` in `0..1000`, animated grids, SVG), "
+                "docs (`docx/xlsx/pptx/pdf/ipynb`, `pages`, `render`, `cell_index`, `extract_media_index`), and media (`start_sec`, `end_sec`, `fps`). "
+                "In Gemini Task Mode, decode returned/spilled media or PDF Base64 into `artifacts/` and open it next turn."
+            ),
             input_schema=_obj_schema(
                 {
-                    "path": _prop("string", "Target file or image path"),
+                    "path": _prop("string", "Target file, image, document, or media path"),
                     "start_line": _prop("integer", "1-based start line or negative tail count", default=1),
                     "end_line": _prop("integer", "1-based inclusive end line (0 = auto)", default=0),
                     "max_lines": _prop("integer", "Max lines per call", default=800),
                     "include_line_numbers": _prop("boolean", "Prefix 1-based line numbers", default=True),
                     "symbol": _prop("string", "Optional symbol name to slice", default=""),
+                    "pages": _prop("string", "Page range for PDF or multi-page TIFF (e.g. '1-4')", default=""),
+                    "render": _prop(
+                        "string",
+                        "PDF/document render mode ('auto'|'text'|'image'|'pdf')",
+                        enum=["auto", "text", "image", "pdf"],
+                        default="auto",
+                    ),
+                    "crop_box": _prop(
+                        "array",
+                        "Lossless image crop [ymin, xmin, ymax, xmax] normalized in 0..1000",
+                        items={"type": "integer"},
+                        minItems=4,
+                        maxItems=4,
+                    ),
+                    "start_sec": _prop("number", "Audio/video clip start time in seconds", default=0.0),
+                    "end_sec": _prop("number", "Audio/video clip end time in seconds (0 = auto window)", default=0.0),
+                    "fps": _prop("number", "Target video sampling frame rate", default=0.0),
+                    "cell_index": _prop("integer", "0-based .ipynb cell index to extract embedded output images"),
+                    "extract_media_index": _prop("integer", "0-based embedded media index from .docx/.xlsx/.pptx"),
                 },
                 required=("path",),
             ),
             aliases=("view_file",),
-            param_aliases={"file_path": "path", "file": "path"},
+            param_aliases={"file_path": "path", "file": "path", "bbox": "crop_box"},
             idempotent=True,
         ),
         ToolSpec(
@@ -1544,16 +1606,28 @@ def build_core_tools(
             handler=_h_write_file,
             safety_band=SafetyBand.WORKSPACE_EDIT,
             title="Write or Create File",
-            description="Write or append text preserving encoding with shrink guard (`allow_shrink`), unread guard, snapshot, and staged syntax check.",
+            description=(
+                "Write or append text or Base64 binary (`encoding='base64'`, chunked `mode='append_base64'` with final `expected_sha256` verification) "
+                "with shrink guard (`allow_shrink`), unread guard, snapshot, and staged syntax check."
+            ),
             input_schema=_obj_schema(
                 {
                     "path": _prop("string", "Target file path"),
-                    "content": _prop("string", "File text content"),
-                    "mode": _prop("string", "overwrite|append", enum=["overwrite", "append"], default="overwrite"),
-                    "encoding": _prop("string", "Optional target text encoding", default=""),
+                    "content": _prop("string", "File text content or Base64 payload when encoding='base64' or mode='append_base64'"),
+                    "mode": _prop(
+                        "string",
+                        "overwrite|append|append_base64",
+                        enum=["overwrite", "append", "append_base64"],
+                        default="overwrite",
+                    ),
+                    "encoding": _prop("string", "Optional text encoding or 'base64' for binary decode", default=""),
                     "allow_shrink": _prop("boolean", "Allow >50% size reduction on existing files", default=False),
                     "overwrite_unread": _prop("boolean", "Allow overwriting an existing unread file", default=False),
-                    "expected_sha256": _prop("string", "Optional optimistic lock SHA256", default=""),
+                    "expected_sha256": _prop(
+                        "string",
+                        "Optional optimistic lock SHA256 (or full-file SHA256 verified on final append_base64 chunk)",
+                        default="",
+                    ),
                     "check_syntax": _prop("boolean", "Run staged syntax precheck", default=True),
                 },
                 required=("path", "content"),
