@@ -6,10 +6,12 @@ Enforces:
   when the user double-clicks the "浏览选择文件夹…" button in Cosmos Studio.
 - Windows: spawns a short-lived isolated `pythonw.exe -B -c <script>` subprocess (`stdin=subprocess.DEVNULL`,
   `CREATE_NO_WINDOW`) ONLY when triggered by explicit user click on the local Studio route.
-  Inside the helper, prefers 64-bit Win32 COM `IFileOpenDialog` (`FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR`,
-  zero `_tkinter` requirement), falling back to `SHBrowseForFolderW` and `tkinter.filedialog.askdirectory`.
+  Inside the helper, creates a hidden `WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` tool owner window
+  (destroyed immediately when the dialog closes) so `IFileOpenDialog::Show` / `SHBrowseForFolderW` floats above
+  the browser window without stealing keyboard focus or hanging behind fullscreen windows.
 - macOS: verifies interactive Aqua GUI session before invoking `/usr/bin/osascript` (`choose folder`).
-- Linux: checks `DISPLAY` or `WAYLAND_DISPLAY` and tries `zenity` then `kdialog`.
+- Linux: checks `DISPLAY` or `WAYLAND_DISPLAY`, tries `zenity` then `kdialog`, and distinguishes `rc == 1`
+  (user cancel) from `rc > 1` (picker error -> falls back to `in_page_tree` with diagnostic details).
 - Headless / non-interactive environments return `{"ok": False, "fallback": "in_page_tree", "reason": "headless_environment"}`.
 """
 from __future__ import annotations
@@ -92,6 +94,7 @@ def _is_windows_interactive_desktop(env: Optional[Mapping[str, str]] = None) -> 
 
 _WIN32_PICKER_HELPER_SCRIPT = r"""
 import base64
+import contextlib
 import ctypes
 from ctypes import wintypes
 import json
@@ -114,6 +117,54 @@ try:
         u32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
 except Exception:
     pass
+
+@contextlib.contextmanager
+def _topmost_owner_hwnd():
+    owner_h = None
+    u32_local = None
+    try:
+        u32_local = ctypes.WinDLL("user32", use_last_error=True)
+        k32_local = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32_local.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+        k32_local.GetModuleHandleW.restype = wintypes.HMODULE
+        u32_local.CreateWindowExW.argtypes = [
+            wintypes.DWORD, wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+            wintypes.HWND, wintypes.HMENU, wintypes.HINSTANCE, wintypes.LPVOID,
+        ]
+        u32_local.CreateWindowExW.restype = wintypes.HWND
+        u32_local.SetWindowPos.argtypes = [
+            wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+            ctypes.c_int, ctypes.c_int, wintypes.UINT,
+        ]
+        u32_local.SetWindowPos.restype = wintypes.BOOL
+        u32_local.DestroyWindow.argtypes = [wintypes.HWND]
+        u32_local.DestroyWindow.restype = wintypes.BOOL
+
+        # WS_EX_TOPMOST (0x8) | WS_EX_TOOLWINDOW (0x80) | WS_EX_NOACTIVATE (0x08000000); WS_POPUP (0x80000000)
+        ex_style = 0x00000008 | 0x00000080 | 0x08000000
+        ws_popup = 0x80000000
+        hinst = k32_local.GetModuleHandleW(None)
+        owner_h = u32_local.CreateWindowExW(
+            ex_style, "Static", "", ws_popup,
+            -32000, -32000, 0, 0,
+            None, None, hinst, None,
+        )
+        if owner_h:
+            u32_local.SetWindowPos(
+                owner_h, wintypes.HWND(-1), -32000, -32000, 0, 0,
+                0x0001 | 0x0002 | 0x0010 | 0x0080,
+            )
+    except Exception:
+        owner_h = None
+    try:
+        yield owner_h
+    finally:
+        if owner_h and u32_local is not None:
+            try:
+                u32_local.DestroyWindow(owner_h)
+            except Exception:
+                pass
 
 class GUID(ctypes.Structure):
     _fields_ = [
@@ -180,7 +231,8 @@ def _pick_via_ifileopendialog():
                         fn_set_folder(dlg, psi_init)
                     finally:
                         i_rel(psi_init)
-            hr_show = int(fn_show(dlg, None))
+            with _topmost_owner_hwnd() as owner_hwnd:
+                hr_show = int(fn_show(dlg, owner_hwnd))
             if (hr_show & 0xFFFFFFFF) == 0x800704C7:
                 return {"ok": False, "cancelled": True}
             if hr_show < 0:
@@ -235,13 +287,14 @@ def _pick_via_shbrowse():
 
     ole32.CoInitializeEx(None, 0x2)
     disp_buf = ctypes.create_unicode_buffer(260)
-    bi = BROWSEINFOW()
-    bi.hwndOwner = None
-    bi.pidlRoot = None
-    bi.pszDisplayName = disp_buf
-    bi.lpszTitle = title
-    bi.ulFlags = 0x0001 | 0x0040
-    pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
+    with _topmost_owner_hwnd() as owner_hwnd:
+        bi = BROWSEINFOW()
+        bi.hwndOwner = owner_hwnd
+        bi.pidlRoot = None
+        bi.pszDisplayName = disp_buf
+        bi.lpszTitle = title
+        bi.ulFlags = 0x0001 | 0x0040
+        pidl = shell32.SHBrowseForFolderW(ctypes.byref(bi))
     if not pidl:
         return {"ok": False, "cancelled": True}
     try:
@@ -258,7 +311,11 @@ def _pick_via_tkinter():
     root = tk.Tk()
     root.withdraw()
     try:
-        sel = filedialog.askdirectory(title=title, initialdir=initial_dir or None, mustexist=True)
+        root.attributes("-topmost", True)
+    except Exception:
+        pass
+    try:
+        sel = filedialog.askdirectory(parent=root, title=title, initialdir=initial_dir or None, mustexist=True)
     finally:
         root.destroy()
     if not sel:
@@ -424,7 +481,11 @@ def _pick_directory_linux(title: str, initial_dir: str, timeout_sec: float, env:
     if not candidates:
         return {"ok": False, "fallback": "in_page_tree", "reason": "headless_environment"}
 
+    last_err_rc: Optional[int] = None
+    last_err_tool: str = ""
+    last_err_detail: str = ""
     for cmd in candidates:
+        tool_name = Path(cmd[0]).name
         try:
             proc = subprocess.run(
                 cmd,
@@ -437,15 +498,44 @@ def _pick_directory_linux(title: str, initial_dir: str, timeout_sec: float, env:
             )
         except subprocess.TimeoutExpired:
             return {"ok": False, "cancelled": True, "reason": "picker_timeout"}
-        except Exception:
+        except Exception as exc:
+            last_err_tool = tool_name
+            last_err_detail = str(exc)[:240]
             continue
 
-        if proc.returncode == 0 and (proc.stdout or "").strip():
-            selected = proc.stdout.strip().splitlines()[-1].strip()
-            return {"ok": True, "path": _normalize_selected_dir(selected)}
-        if proc.returncode == 1:
+        rc = int(proc.returncode)
+        if rc == 0:
+            out_txt = (proc.stdout or "").strip()
+            if out_txt:
+                selected = out_txt.splitlines()[-1].strip()
+                return {"ok": True, "path": _normalize_selected_dir(selected)}
             return {"ok": False, "cancelled": True}
+        if rc == 1:
+            return {"ok": False, "cancelled": True}
+        # rc > 1 (GTK/DBus/X11 error or invalid CLI flag) or signal death (rc < 0):
+        # fall back to in-page folder tree with explicit diagnostic instead of misreporting cancel.
+        last_err_rc = rc
+        last_err_tool = tool_name
+        last_err_detail = (proc.stderr or proc.stdout or "").strip()[:240]
 
+    if last_err_rc is not None:
+        err_msg = f"{last_err_tool} exited with code {last_err_rc}"
+        if last_err_detail:
+            err_msg = f"{err_msg}: {last_err_detail}"
+        return {
+            "ok": False,
+            "fallback": "in_page_tree",
+            "reason": f"picker_error:{last_err_rc}",
+            "returncode": last_err_rc,
+            "error": err_msg,
+        }
+    if last_err_detail:
+        return {
+            "ok": False,
+            "fallback": "in_page_tree",
+            "reason": "picker_error",
+            "error": f"{last_err_tool}: {last_err_detail}" if last_err_tool else last_err_detail,
+        }
     return {"ok": False, "fallback": "in_page_tree", "reason": "headless_environment"}
 
 

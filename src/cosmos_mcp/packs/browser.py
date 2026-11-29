@@ -28,6 +28,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import platform
 import queue
 import re
 import secrets
@@ -37,7 +38,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 from urllib.parse import unquote, urlsplit
 import urllib.request
 
@@ -938,7 +939,13 @@ def validate_outbound_http_url(
 
     if literal_ip is not None:
         eff_ip = getattr(literal_ip, "ipv4_mapped", None) or literal_ip
-        if eff_ip.is_link_local or eff_ip.is_unspecified or eff_ip.is_multicast:
+        ip_str_low = str(eff_ip).lower()
+        if (
+            eff_ip.is_link_local
+            or eff_ip.is_unspecified
+            or eff_ip.is_multicast
+            or ip_str_low in ("100.100.100.200", "169.254.169.254", "169.254.170.2", "fd00:ec2::254", "fe80::a9fe:a9fe")
+        ):
             raise PermissionError(
                 f"[LOCALPC SSRF GUARD] ({ERR_SSRF_BLOCKED}): Link-local / metadata / unspecified IP `{eff_ip}` is blocked."
             )
@@ -993,24 +1000,242 @@ def _validate_browser_url_pair(
         return None, f"[LOCALPC SSRF GUARD]: {exc}"
 
 
-def _ensure_win32_no_window_popen_for_playwright() -> None:
-    """Ensure Playwright's Windows node driver subprocess spawns with `CREATE_NO_WINDOW`."""
+_POPEN_NO_WINDOW_LOCK = threading.Lock()
+_POPEN_NO_WINDOW_THREADS: Dict[int, int] = {}
+_POPEN_ORIG_INIT: Optional[Any] = None
+
+
+@contextlib.contextmanager
+def _win32_playwright_no_window_scope() -> Iterator[None]:
+    """Temporarily ensure Playwright's Win32 driver subprocess spawns with `CREATE_NO_WINDOW` on the current thread only."""
     if sys.platform != "win32":
+        yield
         return
-    if getattr(subprocess.Popen, "_cosmos_no_window_patched", False):
-        return
-    orig_init = subprocess.Popen.__init__
+    global _POPEN_ORIG_INIT
+    tid = threading.get_ident()
+    with _POPEN_NO_WINDOW_LOCK:
+        prev_depth = _POPEN_NO_WINDOW_THREADS.get(tid, 0)
+        _POPEN_NO_WINDOW_THREADS[tid] = prev_depth + 1
+        if _POPEN_ORIG_INIT is None:
+            orig_init = subprocess.Popen.__init__
+            _POPEN_ORIG_INIT = orig_init
 
-    def _patched_init(self: Any, *args: Any, **kwargs: Any) -> None:
-        if not getattr(self, "_cosmos_skip_no_window", False) and not kwargs.pop("_cosmos_allow_gui_window", False):
-            if not kwargs.get("creationflags"):
-                kwargs["creationflags"] = CREATE_NO_WINDOW
+            def _scoped_init(self: Any, *args: Any, **kwargs: Any) -> None:
+                allow_gui = bool(kwargs.pop("_cosmos_allow_gui_window", False))
+                cur_tid = threading.get_ident()
+                if (
+                    cur_tid in _POPEN_NO_WINDOW_THREADS
+                    and not getattr(self, "_cosmos_skip_no_window", False)
+                    and not allow_gui
+                ):
+                    if not kwargs.get("creationflags"):
+                        kwargs["creationflags"] = CREATE_NO_WINDOW
+                    else:
+                        kwargs["creationflags"] = int(kwargs["creationflags"]) | CREATE_NO_WINDOW
+                orig_init(self, *args, **kwargs)
+
+            subprocess.Popen.__init__ = _scoped_init  # type: ignore[method-assign]
+    try:
+        yield
+    finally:
+        with _POPEN_NO_WINDOW_LOCK:
+            rem = _POPEN_NO_WINDOW_THREADS.get(tid, 0) - 1
+            if rem <= 0:
+                _POPEN_NO_WINDOW_THREADS.pop(tid, None)
             else:
-                kwargs["creationflags"] = int(kwargs["creationflags"]) | CREATE_NO_WINDOW
-        orig_init(self, *args, **kwargs)
+                _POPEN_NO_WINDOW_THREADS[tid] = rem
+            if not _POPEN_NO_WINDOW_THREADS and _POPEN_ORIG_INIT is not None:
+                subprocess.Popen.__init__ = _POPEN_ORIG_INIT  # type: ignore[method-assign]
+                _POPEN_ORIG_INIT = None
 
-    _patched_init._cosmos_no_window_patched = True  # type: ignore[attr-defined]
-    subprocess.Popen.__init__ = _patched_init  # type: ignore[method-assign]
+
+def validate_subresource_ssrf_url(
+    candidate_url: str,
+    *,
+    ssrf_ctx: Mapping[str, Any],
+    explicit_proxy: Optional[str] = None,
+    resolver: Optional[DnsResolverFn] = None,
+) -> Tuple[Optional[str], Optional[str]]:
+    """Validate document or subresource URL against SSRF / private-LAN / cloud-metadata / control-plane rules."""
+    raw = str(candidate_url or "").strip()
+    if not raw or raw.lower() == "about:blank":
+        return raw or "about:blank", None
+    scheme_low = urlsplit(raw).scheme.lower()
+    if scheme_low in ("data", "blob", "about"):
+        return raw, None
+    proxy_cfg = resolve_browser_proxy_settings(explicit_proxy)
+    return _validate_browser_url_pair(
+        raw,
+        mcp_port=int(ssrf_ctx.get("mcp_port") or 0),
+        blocked_local_ports=ssrf_ctx.get("blocked_local_ports") or (),
+        mcp_public_url=str(ssrf_ctx.get("mcp_public_url") or ""),
+        is_remote_session=bool(ssrf_ctx.get("is_remote_session", False)),
+        allow_loopback_dev=bool(ssrf_ctx.get("allow_loopback_dev", True)),
+        guard=ssrf_ctx.get("guard"),
+        proxy_url=proxy_cfg.get("server") or None,
+        resolver=resolver,
+    )
+
+
+def _is_posix_pid_alive(pid: int) -> bool:
+    if int(pid or 0) <= 0:
+        return False
+    if sys.platform == "win32":
+        from cosmos_mcp.core.proc import verify_pid_alive
+
+        return bool(verify_pid_alive(int(pid))[0])
+    proc_stat = Path(f"/proc/{int(pid)}/stat")
+    if proc_stat.is_file():
+        with contextlib.suppress(OSError):
+            stat_txt = proc_stat.read_text(encoding="utf-8", errors="replace")
+            rparen = stat_txt.rfind(")")
+            if rparen >= 0:
+                after = stat_txt[rparen + 1 :].strip().split()
+                if after and after[0] == "Z":
+                    return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _has_live_posix_browser_holding_profile(profile_dir: Path) -> bool:
+    if sys.platform == "win32":
+        return False
+    prof_s = str(profile_dir.resolve())
+    if not prof_s:
+        return False
+    browser_tokens = ("chrome", "msedge", "chromium", "headless_shell", "microsoft edge", "google chrome")
+    proc_root = Path("/proc")
+    if sys.platform.startswith("linux") and proc_root.is_dir():
+        my_pid = os.getpid()
+        with contextlib.suppress(OSError):
+            for entry in proc_root.iterdir():
+                if not entry.name.isdigit():
+                    continue
+                pid_i = int(entry.name)
+                if pid_i <= 1 or pid_i == my_pid:
+                    continue
+                with contextlib.suppress(OSError):
+                    raw_cmd = (entry / "cmdline").read_bytes()
+                    if not raw_cmd:
+                        continue
+                    cmd_s = raw_cmd.replace(b"\x00", b" ").decode("utf-8", errors="replace")
+                    cmd_low = cmd_s.lower()
+                    if prof_s in cmd_s and any(bt in cmd_low for bt in browser_tokens):
+                        if _is_posix_pid_alive(pid_i):
+                            return True
+        return False
+
+    ps_bin = shutil.which("ps") or "/bin/ps"
+    if os.path.isfile(ps_bin):
+        with contextlib.suppress(Exception):
+            res = subprocess.run(
+                [ps_bin, "-ax", "-o", "pid=,command="],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=2.0,
+            )
+            if res.returncode == 0:
+                my_pid = os.getpid()
+                for ln in (res.stdout or "").splitlines():
+                    parts = ln.strip().split(None, 1)
+                    if len(parts) < 2 or not parts[0].isdigit():
+                        continue
+                    pid_i = int(parts[0])
+                    if pid_i == my_pid:
+                        continue
+                    cmd_s = parts[1]
+                    cmd_low = cmd_s.lower()
+                    if prof_s in cmd_s and any(bt in cmd_low for bt in browser_tokens):
+                        return True
+    return False
+
+
+def cleanup_stale_profile_singleton_locks(
+    profile_dir: Path,
+    *,
+    live_holder_checker: Optional[Callable[[Path], bool]] = None,
+    local_pid_checker: Optional[Callable[[int], bool]] = None,
+    local_hostnames: Optional[Iterable[str]] = None,
+) -> List[str]:
+    """Safely remove dangling Chromium `SingletonLock` / `SingletonSocket` / `SingletonCookie` on Linux/macOS."""
+    prof_res = Path(profile_dir)
+    if not prof_res.exists():
+        return []
+    lock_names = ("SingletonLock", "SingletonSocket", "SingletonCookie")
+    present: List[Path] = [prof_res / nm for nm in lock_names if os.path.lexists(str(prof_res / nm))]
+    if not present:
+        return []
+
+    eff_holder = live_holder_checker or _has_live_posix_browser_holding_profile
+    eff_pid_alive = local_pid_checker or _is_posix_pid_alive
+    if local_hostnames is not None:
+        host_set = {str(h or "").strip().lower() for h in local_hostnames if str(h or "").strip()}
+    else:
+        host_set = set()
+        for raw_h in (socket.gethostname(), platform.node()):
+            clean_h = str(raw_h or "").strip().lower()
+            if clean_h:
+                host_set.add(clean_h)
+                host_set.add(clean_h.split(".", 1)[0])
+        if sys.platform != "darwin":
+            with contextlib.suppress(Exception):
+                fq = socket.getfqdn().strip().lower()
+                if fq:
+                    host_set.add(fq)
+                    host_set.add(fq.split(".", 1)[0])
+
+    singleton_lock = prof_res / "SingletonLock"
+    lock_target = ""
+    if os.path.islink(str(singleton_lock)):
+        with contextlib.suppress(OSError):
+            lock_target = os.readlink(str(singleton_lock)).strip()
+
+    is_stale = False
+    if lock_target and "-" in lock_target:
+        host_part, pid_part = lock_target.rsplit("-", 1)
+        host_low = host_part.strip().lower()
+        host_short = host_low.split(".", 1)[0] if host_low else ""
+        if pid_part.isdigit():
+            lock_pid = int(pid_part)
+            same_host = bool(host_low and (host_low in host_set or (host_short and host_short in host_set)))
+            if same_host:
+                if eff_pid_alive(lock_pid):
+                    return []
+                if not eff_holder(prof_res):
+                    is_stale = True
+            else:
+                if not eff_holder(prof_res):
+                    is_stale = True
+        elif not eff_holder(prof_res):
+            is_stale = True
+    else:
+        if not eff_holder(prof_res):
+            is_stale = True
+
+    if not is_stale:
+        return []
+
+    removed: List[str] = []
+    for p in present:
+        try:
+            os.unlink(str(p))
+            removed.append(p.name)
+        except OSError:
+            continue
+    return removed
+
+
+_cleanup_stale_profile_singleton_locks = cleanup_stale_profile_singleton_locks
 
 
 def _mark_managed_profile_dir(profile_dir: Path) -> None:
@@ -1192,32 +1417,34 @@ class _HeadlessCdpPage:
             resolved_prof.mkdir(parents=True, exist_ok=True)
         self.profile_dir = resolved_prof
         _mark_managed_profile_dir(self.profile_dir)
+        if sys.platform != "win32":
+            cleanup_stale_profile_singleton_locks(self.profile_dir)
         self._url_validator = url_validator
         self._proxy_settings = dict(proxy_settings or resolve_browser_proxy_settings())
         self._download_dir: Optional[Path] = download_dir.resolve() if download_dir else None
         self.recent_downloads: List[Dict[str, Any]] = []
         self._downloads_by_guid: Dict[str, Dict[str, Any]] = {}
+        self.blocked_subresource_urls: List[Dict[str, str]] = []
 
         dt_file = self.profile_dir / "DevToolsActivePort"
-        if dt_file.is_file():
+        if dt_file.exists() or dt_file.is_symlink():
             with contextlib.suppress(OSError):
-                dt_file.write_text("", encoding="utf-8")
-
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as ep_sock:
-            ep_sock.bind(("127.0.0.1", 0))
-            req_port = int(ep_sock.getsockname()[1])
-        self.cdp_port: int = req_port
+                os.remove(str(dt_file))
+        self.cdp_port: int = 0
 
         clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PYTHON", "CHROME_"))}
         argv: List[str] = [
             browser_exe,
             "--headless=new",
             "--remote-debugging-address=127.0.0.1",
-            f"--remote-debugging-port={req_port}",
+            "--remote-debugging-port=0",
             f"--user-data-dir={self.profile_dir}",
             "--window-size=1280,800",
             "--no-first-run",
             "--no-default-browser-check",
+            "--hide-crash-restore-bubble",
+            "--edge-skip-compat-layer-relaunch",
+            "--do-not-de-elevate",
             "--disable-popup-blocking",
             "--disable-background-networking",
             "--disable-sync",
@@ -1301,17 +1528,26 @@ class _HeadlessCdpPage:
         init_target_id = ""
         first_empty_list_at: Optional[float] = None
         deadline = time.monotonic() + poll_timeout_sec
+        stderr_ws_re = re.compile(r"DevTools listening on ws://(?:127\.0\.0\.1|localhost|\[::1\]):(\d+)", re.IGNORECASE)
         while time.monotonic() < deadline:
             rc = self._proc.poll()
             if rc is not None and rc != 0:
                 self.close()
                 err_b = self._stderr_path.read_text(encoding="utf-8", errors="replace") if self._stderr_path.is_file() else ""
                 raise RuntimeError(f"Headless browser exited prematurely ({rc}): {err_b[-240:]}")
-            cand_ports = [req_port]
+            cand_ports: List[int] = []
             if dt_file.is_file():
-                lines = [ln.strip() for ln in dt_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
-                if lines and lines[0].isdigit() and int(lines[0]) > 0 and int(lines[0]) not in cand_ports:
-                    cand_ports.insert(0, int(lines[0]))
+                with contextlib.suppress(OSError):
+                    lines = [ln.strip() for ln in dt_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()]
+                    if lines and lines[0].isdigit() and int(lines[0]) > 0:
+                        cand_ports.append(int(lines[0]))
+            if self._stderr_path.is_file():
+                with contextlib.suppress(OSError):
+                    err_txt = self._stderr_path.read_text(encoding="utf-8", errors="replace")
+                    for m_ws in stderr_ws_re.finditer(err_txt):
+                        p_ws = int(m_ws.group(1))
+                        if p_ws > 0 and p_ws not in cand_ports:
+                            cand_ports.append(p_ws)
             for cp in cand_ports:
                 list_http_ok = False
                 with contextlib.suppress(Exception):
@@ -1387,7 +1623,13 @@ class _HeadlessCdpPage:
         with contextlib.suppress(Exception):
             self._cdp_call(
                 "Fetch.enable",
-                {"patterns": [{"urlPattern": "*", "resourceType": "Document", "requestStage": "Request"}]},
+                {
+                    "patterns": [
+                        {"urlPattern": "http://*", "requestStage": "Request"},
+                        {"urlPattern": "https://*", "requestStage": "Request"},
+                        {"urlPattern": "file://*", "requestStage": "Request"},
+                    ]
+                },
                 timeout=3.0,
                 record_events=False,
             )
@@ -1486,14 +1728,18 @@ class _HeadlessCdpPage:
                 if params.get("filePath"):
                     rec2["saved_path"] = str(params["filePath"])
 
+    def set_url_validator(self, validator: Optional[Callable[[str], Tuple[Optional[str], Optional[str]]]]) -> None:
+        self._url_validator = validator
+
     def _handle_fetch_paused_inline(self, params: Dict[str, Any]) -> None:
-        """Synchronously gate every top-level/frame `Document` request & 302 redirect hop BEFORE socket connect."""
+        """Synchronously gate every `Document` AND non-document subresource request BEFORE socket connect."""
         if self._ws is None:
             return
         req_id = str(params.get("requestId") or "")
         if not req_id:
             return
         req_url = str((params.get("request") or {}).get("url") or "")
+        res_type = str(params.get("resourceType") or "")
         err_u: Optional[str] = None
         if req_url and req_url != "about:blank" and self._url_validator is not None:
             _, err_u = self._url_validator(req_url)
@@ -1501,7 +1747,14 @@ class _HeadlessCdpPage:
         self._rpc_seq += 1
         with contextlib.suppress(Exception):
             if err_u:
-                self._last_ssrf_block_error = err_u
+                if res_type == "Document":
+                    self._last_ssrf_block_error = err_u
+                else:
+                    self.blocked_subresource_urls.append(
+                        {"url": req_url, "resource_type": res_type or "Other", "error": err_u}
+                    )
+                    if len(self.blocked_subresource_urls) > 64:
+                        del self.blocked_subresource_urls[:32]
                 self._ws.send_json(
                     {
                         "id": cid,
@@ -1803,11 +2056,7 @@ class _HeadlessCdpPage:
                 m_ev = ev_item.get("method")
                 p_ev = ev_item.get("params") or {}
                 if m_ev == "Network.requestWillBeSent":
-                    is_doc = (
-                        p_ev.get("type") == "Document"
-                        or "redirectResponse" in p_ev
-                        or (expected_fid and p_ev.get("frameId") == expected_fid)
-                    )
+                    is_doc = p_ev.get("type") == "Document"
                     if is_doc:
                         r_url = str((p_ev.get("request") or {}).get("url") or "")
                         if r_url and r_url != "about:blank":
@@ -2019,27 +2268,27 @@ class _IsolatedBrowserWorker:
             "allow_loopback_dev": True,
             "download_dir": "",
         }
+        self._task_ssrf_ctx: Dict[str, Any] = dict(self.active_ssrf_ctx)
         self.last_cdp_port: int = 0
         self.last_browser_pid: int = 0
         self.active_backend: str = ""
         self.pw_downloads: List[Dict[str, Any]] = []
+        self.blocked_subresource_urls: List[Dict[str, str]] = []
         self._route_installed = False
         self._alive = True
         self._thread = threading.Thread(target=self._loop, name=f"cosmos-bw-{self.profile_dir.name}", daemon=True)
         self._thread.start()
 
-    def _validate_from_ctx(self, candidate_url: str) -> Tuple[Optional[str], Optional[str]]:
-        sc = self.active_ssrf_ctx
-        proxy_cfg = resolve_browser_proxy_settings(self.explicit_proxy)
-        return _validate_browser_url_pair(
+    def _validate_from_ctx(
+        self,
+        candidate_url: str,
+        ssrf_ctx: Optional[Mapping[str, Any]] = None,
+    ) -> Tuple[Optional[str], Optional[str]]:
+        sc = ssrf_ctx if ssrf_ctx is not None else self._task_ssrf_ctx
+        return validate_subresource_ssrf_url(
             candidate_url,
-            mcp_port=int(sc.get("mcp_port") or 0),
-            blocked_local_ports=sc.get("blocked_local_ports") or (),
-            mcp_public_url=str(sc.get("mcp_public_url") or ""),
-            is_remote_session=bool(sc.get("is_remote_session", False)),
-            allow_loopback_dev=bool(sc.get("allow_loopback_dev", True)),
-            guard=sc.get("guard"),
-            proxy_url=proxy_cfg.get("server") or None,
+            ssrf_ctx=sc,
+            explicit_proxy=self.explicit_proxy,
         )
 
     def _loop(self) -> None:
@@ -2063,7 +2312,7 @@ class _IsolatedBrowserWorker:
                         with contextlib.suppress(Exception):
                             dl.cancel()
                         return
-                dl_root_s = str(self.active_ssrf_ctx.get("download_dir") or "").strip()
+                dl_root_s = str(self._task_ssrf_ctx.get("download_dir") or "").strip()
                 if not dl_root_s:
                     return
                 dl_root = Path(dl_root_s).resolve()
@@ -2085,10 +2334,10 @@ class _IsolatedBrowserWorker:
 
         pw_cdp_sessions: Dict[int, Tuple[Any, Tuple[str, ...]]] = {}
 
-        def _sync_pw_page_network_guards(pw_ctx: Any, pw_page: Any) -> None:
+        def _sync_pw_page_network_guards(pw_ctx: Any, pw_page: Any, ssrf_ctx: Optional[Mapping[str, Any]] = None) -> None:
             if isinstance(pw_ctx, _HeadlessCdpPage):
                 return
-            sc_now = self.active_ssrf_ctx
+            sc_now = ssrf_ctx if ssrf_ctx is not None else self._task_ssrf_ctx
             blp_tup = tuple(int(x) for x in (sc_now.get("blocked_local_ports") or ()) if int(x or 0) > 0)
             mcp_p = int(sc_now.get("mcp_port") or 0)
             mcp_pub_s = str(sc_now.get("mcp_public_url") or "")
@@ -2141,12 +2390,17 @@ class _IsolatedBrowserWorker:
                 sess.send("Network.setBlockedURLs", {"urls": patterns})
                 pw_cdp_sessions[pid_k] = (sess, pat_tup)
 
-        def _apply_pw_cdp_download_dir(pw_ctx: Any, pw_page: Any, dl_dir: Optional[Path]) -> None:
+        def _apply_pw_cdp_download_dir(
+            pw_ctx: Any,
+            pw_page: Any,
+            dl_dir: Optional[Path],
+            ssrf_ctx: Optional[Mapping[str, Any]] = None,
+        ) -> None:
             nonlocal last_dl_dir_str
             if isinstance(pw_ctx, _HeadlessCdpPage):
                 return
             _bind_pw_page_download(pw_page)
-            _sync_pw_page_network_guards(pw_ctx, pw_page)
+            _sync_pw_page_network_guards(pw_ctx, pw_page, ssrf_ctx=ssrf_ctx)
             if dl_dir is None:
                 return
             dl_s = str(dl_dir.resolve())
@@ -2157,30 +2411,55 @@ class _IsolatedBrowserWorker:
             if self._route_installed or isinstance(pw_ctx, _HeadlessCdpPage):
                 return
 
+            def _on_pw_route(route: Any, request: Any = None) -> None:
+                req_obj = request if request is not None else getattr(route, "request", None)
+                req_url = str(getattr(req_obj, "url", "") or "")
+                res_type = str(getattr(req_obj, "resource_type", "") or "")
+                _, err_r = self._validate_from_ctx(req_url, self._task_ssrf_ctx)
+                if err_r:
+                    self.blocked_subresource_urls.append(
+                        {"url": req_url, "resource_type": res_type or "other", "error": err_r}
+                    )
+                    if len(self.blocked_subresource_urls) > 64:
+                        del self.blocked_subresource_urls[:32]
+                    with contextlib.suppress(Exception):
+                        route.abort("blockedbyclient")
+                    return
+                with contextlib.suppress(Exception):
+                    route.continue_()
+
             def _on_new_pw_page(new_p: Any) -> None:
                 _bind_pw_page_download(new_p)
-                _sync_pw_page_network_guards(pw_ctx, new_p)
+                _sync_pw_page_network_guards(pw_ctx, new_p, ssrf_ctx=self._task_ssrf_ctx)
 
             with contextlib.suppress(Exception):
+                pw_ctx.route("**/*", _on_pw_route)
+            with contextlib.suppress(Exception):
                 pw_ctx.on("page", _on_new_pw_page)
-                self._route_installed = True
+            self._route_installed = True
 
         def _set_active_page(new_page: Any) -> None:
             nonlocal page
             page = new_page
-            dl_raw = str(self.active_ssrf_ctx.get("download_dir") or "").strip()
+            dl_raw = str(self._task_ssrf_ctx.get("download_dir") or "").strip()
             dl_p = Path(dl_raw).resolve() if dl_raw else None
             if ctx is not None and not isinstance(ctx, _HeadlessCdpPage):
-                _apply_pw_cdp_download_dir(ctx, page, dl_p)
+                _apply_pw_cdp_download_dir(ctx, page, dl_p, ssrf_ctx=self._task_ssrf_ctx)
 
-        def _ensure_page() -> Tuple[Any, Any]:
+        def _ensure_page(ssrf_ctx: Optional[Dict[str, Any]] = None) -> Tuple[Any, Any]:
             nonlocal pw, ctx, page, last_dl_dir_str
-            sc = self.active_ssrf_ctx
+            sc = dict(ssrf_ctx) if ssrf_ctx is not None else dict(self.active_ssrf_ctx)
+            self._task_ssrf_ctx = sc
+            self.active_ssrf_ctx = dict(sc)
             dl_raw = str(sc.get("download_dir") or "").strip()
             dl_dir = Path(dl_raw).resolve() if dl_raw else None
+            scoped_validator: Callable[[str], Tuple[Optional[str], Optional[str]]] = (
+                lambda cand_u, _snap=dict(sc): self._validate_from_ctx(cand_u, _snap)
+            )
 
             if page is not None and not page.is_closed():
                 if isinstance(page, _HeadlessCdpPage):
+                    page.set_url_validator(scoped_validator)
                     page.apply_cdp_blocked_urls(
                         int(sc.get("mcp_port") or 0),
                         str(sc.get("mcp_public_url") or ""),
@@ -2192,57 +2471,62 @@ class _IsolatedBrowserWorker:
                     if dl_dir is not None and page._download_dir != dl_dir:
                         page.configure_download_dir(dl_dir)
                 else:
-                    _apply_pw_cdp_download_dir(ctx, page, dl_dir)
+                    _apply_pw_cdp_download_dir(ctx, page, dl_dir, ssrf_ctx=sc)
                 return ctx, page
 
             self._route_installed = False
             last_dl_dir_str = ""
             _mark_managed_profile_dir(self.profile_dir)
+            if sys.platform != "win32":
+                cleanup_stale_profile_singleton_locks(self.profile_dir)
             proxy_cfg = resolve_browser_proxy_settings(self.explicit_proxy)
             pw_err: Optional[BaseException] = None
 
             if self.backend_mode != "cdp":
                 try:
-                    _ensure_win32_no_window_popen_for_playwright()
                     from playwright.sync_api import sync_playwright  # type: ignore
 
-                    if pw is None:
-                        pw = sync_playwright().start()
-                    if ctx is None:
-                        common_args = [
-                            "--no-first-run",
-                            "--no-default-browser-check",
-                            "--disable-background-networking",
-                            "--disable-sync",
-                            "--disable-gpu",
-                            "--mute-audio",
-                        ]
-                        pw_kwargs: Dict[str, Any] = {
-                            "user_data_dir": str(self.profile_dir),
-                            "headless": True,
-                            "accept_downloads": True,
-                            "viewport": {"width": 1280, "height": 800},
-                            "args": common_args,
-                        }
-                        if dl_dir is not None:
-                            dl_dir.mkdir(parents=True, exist_ok=True)
-                            pw_kwargs["downloads_path"] = str(dl_dir)
-                        if proxy_cfg.get("server"):
-                            pw_kwargs["proxy"] = {
-                                "server": proxy_cfg["server"],
-                                "bypass": proxy_cfg["bypass_comma"],
+                    with _win32_playwright_no_window_scope():
+                        if pw is None:
+                            pw = sync_playwright().start()
+                        if ctx is None:
+                            common_args = [
+                                "--no-first-run",
+                                "--no-default-browser-check",
+                                "--hide-crash-restore-bubble",
+                                "--edge-skip-compat-layer-relaunch",
+                                "--do-not-de-elevate",
+                                "--disable-background-networking",
+                                "--disable-sync",
+                                "--disable-gpu",
+                                "--mute-audio",
+                            ]
+                            pw_kwargs: Dict[str, Any] = {
+                                "user_data_dir": str(self.profile_dir),
+                                "headless": True,
+                                "accept_downloads": True,
+                                "viewport": {"width": 1280, "height": 800},
+                                "args": common_args,
                             }
-                        try:
-                            ctx = pw.chromium.launch_persistent_context(**pw_kwargs)
-                        except Exception:
-                            sys_bin = find_system_chromium_binary()
-                            if not sys_bin:
-                                raise
-                            ctx = pw.chromium.launch_persistent_context(executable_path=sys_bin, **pw_kwargs)
+                            if dl_dir is not None:
+                                dl_dir.mkdir(parents=True, exist_ok=True)
+                                pw_kwargs["downloads_path"] = str(dl_dir)
+                            if proxy_cfg.get("server"):
+                                pw_kwargs["proxy"] = {
+                                    "server": proxy_cfg["server"],
+                                    "bypass": proxy_cfg["bypass_comma"],
+                                }
+                            try:
+                                ctx = pw.chromium.launch_persistent_context(**pw_kwargs)
+                            except Exception:
+                                sys_bin = find_system_chromium_binary()
+                                if not sys_bin:
+                                    raise
+                                ctx = pw.chromium.launch_persistent_context(executable_path=sys_bin, **pw_kwargs)
                     _install_pw_route_guard(ctx)
                     pages = [p for p in ctx.pages if not p.is_closed()]
                     page = pages[0] if pages else ctx.new_page()
-                    _apply_pw_cdp_download_dir(ctx, page, dl_dir)
+                    _apply_pw_cdp_download_dir(ctx, page, dl_dir, ssrf_ctx=sc)
                     self.active_backend = "playwright"
                     return ctx, page
                 except BaseException as exc:
@@ -2275,7 +2559,7 @@ class _IsolatedBrowserWorker:
                         self.profile_dir,
                         bin_cand,
                         proxy_settings=proxy_cfg,
-                        url_validator=self._validate_from_ctx,
+                        url_validator=scoped_validator,
                         download_dir=dl_dir,
                     )
                     cdp_page.apply_cdp_blocked_urls(
@@ -2428,6 +2712,8 @@ def _launch_managed_login_window_non_activating(
     """Launch isolated managed profile in a non-activating window without stealing Win32 foreground focus."""
     prof_res = profile_dir.resolve()
     _mark_managed_profile_dir(prof_res)
+    if sys.platform != "win32":
+        cleanup_stale_profile_singleton_locks(prof_res)
     proxy_cfg = dict(proxy_settings or resolve_browser_proxy_settings())
     clean_env = {k: v for k, v in os.environ.items() if not k.upper().startswith(("PYTHON", "CHROME_"))}
 
@@ -2951,17 +3237,17 @@ class BrowserPackPlugin:
             }
 
         worker = self._get_or_create_worker(profile_dir)
-        call_ssrf_ctx: Dict[str, Any] = {
+        local_ssrf_ctx: Dict[str, Any] = {
             "mcp_port": mcp_port,
             "blocked_local_ports": self._blocked_local_ports,
             "mcp_public_url": mcp_pub,
             "is_remote_session": is_rem,
+            "is_closure_scoped": True,
             "allow_loopback_dev": eff_allow_lb,
             "guard": self.guard,
             "state_root": str(eff_sr),
             "download_dir": str(dl_dir),
         }
-        worker.active_ssrf_ctx = dict(call_ssrf_ctx)
 
         def _verify_post_nav_url(page: Any) -> Optional[str]:
             cur_u = str(page.url or "").strip()
@@ -3002,11 +3288,15 @@ class BrowserPackPlugin:
             return [{k: v for k, v in d.items() if not k.startswith("_")} for d in worker.pw_downloads[-10:]]
 
         def _task(
-            handles: Tuple[Callable[[], Tuple[Any, Any]], Callable[[], bool], Callable[[Any], None]],
+            handles: Tuple[Callable[..., Tuple[Any, Any]], Callable[[], bool], Callable[[Any], None]],
         ) -> Dict[str, Any]:
-            worker.active_ssrf_ctx = dict(call_ssrf_ctx)
+            task_ctx = dict(local_ssrf_ctx)
+            worker.active_ssrf_ctx = dict(task_ctx)
             ensure_page_fn, _, set_active_page_fn = handles
-            ctx_obj, page = ensure_page_fn()
+            try:
+                ctx_obj, page = ensure_page_fn(task_ctx)
+            except TypeError:
+                ctx_obj, page = ensure_page_fn()
             if is_rem and act in ("click", "fill", "select", "scroll"):
                 pre_err = _verify_post_nav_url(page)
                 if pre_err:
@@ -3487,8 +3777,10 @@ __all__ = [
     "BROWSER_USE_INPUT_SCHEMA",
     "BrowserPackPlugin",
     "PackPlugin",
+    "cleanup_stale_profile_singleton_locks",
     "close_all_browser_sessions",
     "find_system_chromium_binary",
     "resolve_browser_proxy_settings",
     "validate_outbound_http_url",
+    "validate_subresource_ssrf_url",
 ]

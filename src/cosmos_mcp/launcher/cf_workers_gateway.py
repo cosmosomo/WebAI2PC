@@ -50,6 +50,7 @@ FRAME_REQ_HEAD = 0x10
 FRAME_REQ_BODY = 0x11
 FRAME_REQ_END = 0x12
 FRAME_REQ_CANCEL = 0x13
+FRAME_REQ_CANCEL_ALT = 0x04
 FRAME_RES_HEAD = 0x20
 FRAME_RES_BODY = 0x21
 FRAME_RES_END = 0x22
@@ -58,6 +59,9 @@ FRAME_HEADER_LEN = 17
 REQ_BODY_CHUNK_BYTES = 128 * 1024  # 128 KiB
 RES_BODY_CHUNK_BYTES = 64 * 1024   # 64 KiB
 MAX_BUFFERED_REQ_BYTES = 32 * 1024 * 1024  # 32 MiB cap per multiplexed request
+MAX_CONCURRENT_INFLIGHT_REQUESTS = 64
+MAX_GLOBAL_BUFFERED_REQ_BYTES = 64 * 1024 * 1024  # 64 MiB global cap across all half-open requests
+HALF_OPEN_STREAM_TIMEOUT_SEC = 60.0
 RECONNECT_HOLD_WINDOW_SEC = 9.0
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
@@ -611,15 +615,27 @@ export class CosmosRelayDO extends DurableObject {
           }
         }
       } catch (_) {
-        if (this.pendingMap.has(reqIdHex) && !entry.headResolved) {
+        if (this.pendingMap.has(reqIdHex)) {
           clearEntryTimer();
           this.pendingMap.delete(reqIdHex);
-          entry.headResolved = true;
-          entry.resolveHead(
-            isHealthz
-              ? offlineHealthzResponse()
-              : new Response('{"error":"request_stream_aborted"}', { status: 502 })
-          );
+          const activeWs = this._getDeviceSocket();
+          if (activeWs) {
+            try {
+              activeWs.send(packFrame(FRAME_REQ_CANCEL, reqIdBytes, null));
+            } catch (_) {}
+          }
+          if (!entry.headResolved) {
+            entry.headResolved = true;
+            entry.resolveHead(
+              isHealthz
+                ? offlineHealthzResponse()
+                : new Response('{"error":"request_stream_aborted"}', { status: 502 })
+            );
+          } else if (entry.controller) {
+            try {
+              entry.controller.close();
+            } catch (_) {}
+          }
         }
       }
     })();
@@ -955,6 +971,27 @@ def master_seed_secret_path(state_root: Path, prefix: str = "pc") -> Path:
     return Path(state_root).expanduser().resolve() / "secrets" / fn
 
 
+def _build_gateway_proxy_opener(
+    proxy_url: str,
+    *,
+    ssl_context: Optional[ssl.SSLContext] = None,
+) -> Optional[urllib.request.OpenerDirector]:
+    clean_p = (proxy_url or "").strip()
+    if not clean_p:
+        return None
+    with contextlib.suppress(Exception):
+        from cosmos_mcp.core.net_power import build_proxy_opener
+
+        return build_proxy_opener(clean_p, ssl_context=ssl_context)
+    if clean_p.lower().startswith(("http://", "https://")):
+        ctx = ssl_context or ssl.create_default_context()
+        return urllib.request.build_opener(
+            urllib.request.ProxyHandler({"http": clean_p, "https": clean_p}),
+            urllib.request.HTTPSHandler(context=ctx),
+        )
+    return None
+
+
 def probe_public_gateway_online(base_url: str = "", timeout_sec: float = 1.5) -> Dict[str, Any]:
     """Probe `<base_url>/healthz` via system proxy and verify HTTP 200/503 JSON gateway signature."""
     clean_base = str(base_url or "").strip().rstrip("/")
@@ -992,14 +1029,11 @@ def probe_public_gateway_online(base_url: str = "", timeout_sec: float = 1.5) ->
         )
     else:
         sys_proxy = _detect_system_proxy(parsed.scheme or "https", target_host=host_low)
-        if sys_proxy and sys_proxy.lower().startswith(("http://", "https://")):
-            openers.append(
-                urllib.request.build_opener(
-                    urllib.request.ProxyHandler({"http": sys_proxy, "https": sys_proxy}),
-                    urllib.request.HTTPSHandler(context=ctx),
-                )
-            )
-        openers.append(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx)))
+        proxy_op = _build_gateway_proxy_opener(sys_proxy, ssl_context=ctx)
+        if proxy_op is not None:
+            openers.append(proxy_op)
+        if not (sys_proxy and sys_proxy.lower().startswith(("socks5://", "socks5h://", "socks://"))):
+            openers.append(urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx)))
         openers.append(
             urllib.request.build_opener(
                 urllib.request.ProxyHandler({}),
@@ -1784,13 +1818,9 @@ def _build_cf_api_openers(api_base_url: str) -> List[urllib.request.OpenerDirect
     ctx = ssl.create_default_context()
     https_handler = urllib.request.HTTPSHandler(context=ctx)
     proxy = _detect_system_proxy("https", target_host=host)
-    if proxy and proxy.lower().startswith(("http://", "https://")):
-        openers.append(
-            urllib.request.build_opener(
-                urllib.request.ProxyHandler({"http": proxy, "https": proxy}),
-                https_handler,
-            )
-        )
+    proxy_op = _build_gateway_proxy_opener(proxy, ssl_context=ctx)
+    if proxy_op is not None:
+        openers.append(proxy_op)
     openers.append(urllib.request.build_opener(urllib.request.ProxyHandler({}), https_handler))
     return openers
 
@@ -2624,39 +2654,44 @@ def _create_threadsafe_ws_client(
             if n == 0:
                 return b""
             if n > self.max_frame_bytes:
+                self.force_abort()
                 raise ValueError(f"Requested {n} bytes exceeds max_frame_bytes ({self.max_frame_bytes})")
-            while len(self._rx_buf) < n:
-                if self.closed or self._abort_evt.is_set():
-                    raise ConnectionError("WebSocket closed")
-                sock = self.sock
-                if sock is None:
-                    raise ConnectionError("WebSocket is not connected")
+            try:
+                while len(self._rx_buf) < n:
+                    if self.closed or self._abort_evt.is_set():
+                        raise ConnectionError("WebSocket closed")
+                    sock = self.sock
+                    if sock is None:
+                        raise ConnectionError("WebSocket is not connected")
 
-                has_buffered_tls = isinstance(sock, ssl.SSLSocket) and sock.pending() > 0
-                if not has_buffered_tls:
-                    try:
-                        rlist, _, _ = select.select([sock], [], [], 0.2)
-                        if not rlist:
+                    has_buffered_tls = isinstance(sock, ssl.SSLSocket) and sock.pending() > 0
+                    if not has_buffered_tls:
+                        try:
+                            rlist, _, _ = select.select([sock], [], [], 0.2)
+                            if not rlist:
+                                if self.closed or self._abort_evt.is_set():
+                                    raise ConnectionError("WebSocket aborted")
+                                if (time.monotonic() - self.last_rx_mono) >= self.idle_timeout_sec:
+                                    raise TimeoutError(f"WebSocket idle > {self.idle_timeout_sec}s without Pong/frame")
+                                continue
+                        except (ValueError, OSError):
                             if self.closed or self._abort_evt.is_set():
-                                raise ConnectionError("WebSocket aborted")
-                            if (time.monotonic() - self.last_rx_mono) >= self.idle_timeout_sec:
-                                raise TimeoutError(f"WebSocket idle > {self.idle_timeout_sec}s without Pong/frame")
-                            continue
-                    except (ValueError, OSError):
-                        if self.closed or self._abort_evt.is_set():
-                            raise ConnectionError("WebSocket socket closed")
+                                raise ConnectionError("WebSocket socket closed")
 
-                need = n - len(self._rx_buf)
-                try:
-                    chunk = sock.recv(min(65536, max(4096, need)))
-                except (socket.timeout, TimeoutError):
-                    if (time.monotonic() - self.last_rx_mono) >= self.idle_timeout_sec:
-                        raise
-                    continue
-                if not chunk:
-                    raise ConnectionError("WebSocket EOF from remote peer")
-                self.last_rx_mono = time.monotonic()
-                self._rx_buf.extend(chunk)
+                    need = n - len(self._rx_buf)
+                    try:
+                        chunk = sock.recv(min(65536, max(4096, need)))
+                    except (socket.timeout, TimeoutError):
+                        if (time.monotonic() - self.last_rx_mono) >= self.idle_timeout_sec:
+                            raise
+                        continue
+                    if not chunk:
+                        raise ConnectionError("WebSocket EOF from remote peer")
+                    self.last_rx_mono = time.monotonic()
+                    self._rx_buf.extend(chunk)
+            except BaseException:
+                self.force_abort()
+                raise
 
             out = bytes(self._rx_buf[:n])
             del self._rx_buf[:n]
@@ -2685,13 +2720,18 @@ class _MultiplexedLocalRequest:
         method: str,
         path_qs: str,
         headers: List[Tuple[str, str]],
+        *,
+        now_mono: Optional[float] = None,
     ) -> None:
+        ts = time.monotonic() if now_mono is None else float(now_mono)
         self.req_id = req_id
         self.method = method
         self.path_qs = path_qs
         self.headers = headers
         self.body_chunks: List[bytes] = []
         self.body_total = 0
+        self.created_mono = ts
+        self.last_activity_mono = ts
         self.dispatched = False
         self.cancelled = False
         self.finished = False
@@ -2711,6 +2751,7 @@ class _MultiplexedLocalRequest:
             conn = self.conn
             self.conn = None
             self.body_chunks.clear()
+            self.body_total = 0
         if conn is not None:
             with contextlib.suppress(Exception):
                 if conn.sock is not None:
@@ -2780,6 +2821,9 @@ class WorkersDevRelaySupervisor:
     """Supervises outbound `443 WSS` binary multiplexing relay to Cloudflare DO or VPS Hub."""
 
     _allow_verified_node_rpc: bool = False
+    MAX_CONCURRENT_INFLIGHT_REQUESTS: int = MAX_CONCURRENT_INFLIGHT_REQUESTS
+    MAX_GLOBAL_BUFFERED_REQ_BYTES: int = MAX_GLOBAL_BUFFERED_REQ_BYTES
+    HALF_OPEN_STREAM_TIMEOUT_SEC: float = HALF_OPEN_STREAM_TIMEOUT_SEC
 
     def __init__(
         self,
@@ -2797,6 +2841,9 @@ class WorkersDevRelaySupervisor:
         write_timeout_sec: float = 5.0,
         backoff_schedule: Sequence[float] = (1.0, 2.0, 5.0, 15.0),
         max_workers: int = 16,
+        max_concurrent_inflight: int = MAX_CONCURRENT_INFLIGHT_REQUESTS,
+        max_global_buffered_bytes: int = MAX_GLOBAL_BUFFERED_REQ_BYTES,
+        half_open_timeout_sec: float = HALF_OPEN_STREAM_TIMEOUT_SEC,
         local_timeout_sec: float = 95.0,
         route_watch_interval_sec: float = 1.0,
         ssl_context: Optional[ssl.SSLContext] = None,
@@ -2844,6 +2891,9 @@ class WorkersDevRelaySupervisor:
         self.write_timeout_sec = max(0.2, float(write_timeout_sec))
         self.backoff_schedule = tuple(float(x) for x in backoff_schedule) or (1.0, 2.0, 5.0, 15.0)
         self.max_workers = max(2, int(max_workers))
+        self.max_concurrent_inflight = max(1, int(max_concurrent_inflight))
+        self.max_global_buffered_bytes = max(1024, int(max_global_buffered_bytes))
+        self.half_open_timeout_sec = max(0.5, float(half_open_timeout_sec))
         self.local_timeout_sec = max(5.0, float(local_timeout_sec))
         self.route_watch_interval_sec = max(0.05, float(route_watch_interval_sec))
         self.ssl_context = ssl_context
@@ -3112,6 +3162,9 @@ class WorkersDevRelaySupervisor:
                     return
                 if cur_ip:
                     prev_ip = cur_ip
+
+            # Sweep half-open streams exceeding 60s inactivity so orphaned fragments cannot pin RAM
+            self._sweep_stale_half_open_requests(now_mono)
 
             # Enforce 45s dead-connection timeout
             if (now_mono - ws.last_rx_mono) >= self.idle_timeout_sec:
@@ -3388,17 +3441,104 @@ class WorkersDevRelaySupervisor:
             if not self._send_binary_tunnel_frame(frm):
                 return
 
+    def _send_inflight_error_response(
+        self,
+        req_id: bytes,
+        status: int,
+        error_code: str,
+        detail: str,
+        *,
+        extra_headers: Optional[Sequence[Tuple[str, str]]] = None,
+    ) -> None:
+        if not isinstance(req_id, (bytes, bytearray)) or len(req_id) != 16:
+            return
+        hdrs: List[List[str]] = [["content-type", "application/json; charset=utf-8"]]
+        if extra_headers:
+            for hk, hv in extra_headers:
+                hdrs.append([str(hk), str(hv)])
+        head_b = json.dumps(
+            {"status": int(status), "headers": hdrs},
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        body_b = json.dumps(
+            {"ok": False, "error": error_code, "detail": detail},
+            ensure_ascii=False,
+        ).encode("utf-8")
+        rid = bytes(req_id)
+        self._send_binary_tunnel_frame(pack_tunnel_frame(FRAME_RES_HEAD, rid, head_b))
+        self._send_binary_tunnel_frame(pack_tunnel_frame(FRAME_RES_BODY, rid, body_b))
+        self._send_binary_tunnel_frame(pack_tunnel_frame(FRAME_RES_END, rid, b""))
+
+    def _current_global_buffered_req_bytes_unlocked(self) -> int:
+        inflight = getattr(self, "_inflight", None)
+        if not isinstance(inflight, dict):
+            return 0
+        total = 0
+        for st in inflight.values():
+            if not getattr(st, "dispatched", False) and not getattr(st, "cancelled", False):
+                total += max(0, int(getattr(st, "body_total", 0) or 0))
+        return total
+
+    def _sweep_stale_half_open_requests(self, now_mono: Optional[float] = None) -> int:
+        lock = getattr(self, "_lock", None)
+        inflight = getattr(self, "_inflight", None)
+        if lock is None or not isinstance(inflight, dict):
+            return 0
+        now_m = time.monotonic() if now_mono is None else float(now_mono)
+        timeout_s = float(getattr(self, "half_open_timeout_sec", HALF_OPEN_STREAM_TIMEOUT_SEC) or HALF_OPEN_STREAM_TIMEOUT_SEC)
+        expired: List[Tuple[bytes, _MultiplexedLocalRequest]] = []
+        with lock:
+            if not inflight:
+                return 0
+            for rid, st in list(inflight.items()):
+                if getattr(st, "dispatched", False) or getattr(st, "cancelled", False):
+                    continue
+                last_act = float(getattr(st, "last_activity_mono", getattr(st, "created_mono", now_m)))
+                if (now_m - last_act) >= timeout_s:
+                    popped = inflight.pop(rid, None)
+                    if popped is not None:
+                        expired.append((rid, popped))
+        for rid, st in expired:
+            st.cancel()
+            self._send_inflight_error_response(
+                rid,
+                408,
+                "half_open_stream_timeout",
+                f"Half-open multiplexed request stream exceeded {timeout_s:.1f}s timeout.",
+            )
+        return len(expired)
+
     def _handle_inbound_frame(self, raw_msg: bytes) -> None:
         if len(raw_msg) < FRAME_HEADER_LEN:
             return
         ftype, req_id, payload = unpack_tunnel_frame(raw_msg)
+        now_m = time.monotonic()
 
         if ftype == FRAME_REQ_HEAD:
+            self._sweep_stale_half_open_requests(now_m)
+            max_inflight = int(
+                getattr(self, "max_concurrent_inflight", MAX_CONCURRENT_INFLIGHT_REQUESTS)
+                or MAX_CONCURRENT_INFLIGHT_REQUESTS
+            )
             with self._lock:
                 existing = self._inflight.get(req_id)
                 if (existing is not None and existing.dispatched) or (req_id in self._completed_req_ids):
                     # Deduplicate DO replay if request is already executing or just completed on local server
                     return
+                if existing is None and len(self._inflight) >= max_inflight:
+                    over_cap = True
+                else:
+                    over_cap = False
+            if over_cap:
+                self._send_inflight_error_response(
+                    req_id,
+                    503,
+                    "too_many_inflight_requests",
+                    f"Concurrent multiplexed request limit ({max_inflight}) exceeded.",
+                    extra_headers=(("retry-after", "1"),),
+                )
+                return
             try:
                 meta = json.loads(payload.decode("utf-8"))
             except Exception:
@@ -3406,27 +3546,69 @@ class WorkersDevRelaySupervisor:
             method = str(meta.get("method") or "GET").upper()
             path_qs = str(meta.get("path_qs") or "/")
             headers = self._normalize_req_headers(meta.get("headers"))
-            req_state = _MultiplexedLocalRequest(req_id, method, path_qs, headers)
+            req_state = _MultiplexedLocalRequest(req_id, method, path_qs, headers, now_mono=now_m)
+            prev_partial: Optional[_MultiplexedLocalRequest] = None
+            over_cap_race = False
             with self._lock:
-                self._inflight[req_id] = req_state
+                cur_existing = self._inflight.get(req_id)
+                if (cur_existing is not None and cur_existing.dispatched) or (req_id in self._completed_req_ids):
+                    return
+                if cur_existing is None and len(self._inflight) >= max_inflight:
+                    over_cap_race = True
+                else:
+                    if cur_existing is not None and not cur_existing.dispatched:
+                        prev_partial = cur_existing
+                    self._inflight[req_id] = req_state
+            if prev_partial is not None:
+                prev_partial.cancel()
+            if over_cap_race:
+                self._send_inflight_error_response(
+                    req_id,
+                    503,
+                    "too_many_inflight_requests",
+                    f"Concurrent multiplexed request limit ({max_inflight}) exceeded.",
+                    extra_headers=(("retry-after", "1"),),
+                )
             return
 
         if ftype == FRAME_REQ_BODY:
+            self._sweep_stale_half_open_requests(now_m)
+            max_global_bytes = int(
+                getattr(self, "max_global_buffered_bytes", MAX_GLOBAL_BUFFERED_REQ_BYTES)
+                or MAX_GLOBAL_BUFFERED_REQ_BYTES
+            )
+            exceeded_reason: Optional[str] = None
+            to_cancel: Optional[_MultiplexedLocalRequest] = None
             with self._lock:
                 req_state = self._inflight.get(req_id)
-            if req_state is None or req_state.cancelled or req_state.dispatched:
-                return
-            if req_state.body_total + len(payload) > MAX_BUFFERED_REQ_BYTES:
-                req_state.cancel()
-                with self._lock:
-                    self._inflight.pop(req_id, None)
+                if req_state is None or req_state.cancelled or req_state.dispatched:
+                    return
+                global_buffered = self._current_global_buffered_req_bytes_unlocked()
+                if req_state.body_total + len(payload) > MAX_BUFFERED_REQ_BYTES:
+                    exceeded_reason = "per_request_limit"
+                    to_cancel = self._inflight.pop(req_id, None)
+                elif global_buffered + len(payload) > max_global_bytes:
+                    exceeded_reason = "global_buffer_limit"
+                    to_cancel = self._inflight.pop(req_id, None)
+                else:
+                    req_state.body_chunks.append(payload)
+                    req_state.body_total += len(payload)
+                    req_state.last_activity_mono = now_m
+                    return
+            if to_cancel is not None:
+                to_cancel.cancel()
+            if exceeded_reason == "per_request_limit":
                 err_head = json.dumps({"status": 413, "headers": [["content-type", "text/plain"]]}).encode("utf-8")
                 self._send_binary_tunnel_frame(pack_tunnel_frame(FRAME_RES_HEAD, req_id, err_head))
                 self._send_binary_tunnel_frame(pack_tunnel_frame(FRAME_RES_BODY, req_id, b"Payload Too Large"))
                 self._send_binary_tunnel_frame(pack_tunnel_frame(FRAME_RES_END, req_id, b""))
-                return
-            req_state.body_chunks.append(payload)
-            req_state.body_total += len(payload)
+            elif exceeded_reason == "global_buffer_limit":
+                self._send_inflight_error_response(
+                    req_id,
+                    413,
+                    "global_buffer_limit_exceeded",
+                    f"Global buffered request body limit ({max_global_bytes} bytes) exceeded.",
+                )
             return
 
         if ftype == FRAME_REQ_END:
@@ -3436,7 +3618,7 @@ class WorkersDevRelaySupervisor:
                 ex = self._executor
                 if req_state is None:
                     cached_entry = self._completed_res_cache.get(req_id)
-                    if cached_entry is not None and (time.monotonic() - cached_entry[0]) <= 30.0 and ex is not None:
+                    if cached_entry is not None and (now_m - cached_entry[0]) <= 30.0 and ex is not None:
                         cached_frames_to_replay = list(cached_entry[1])
                 if cached_frames_to_replay is not None and ex is not None:
                     ex.submit(self._replay_cached_completed_response, cached_frames_to_replay)
@@ -3444,12 +3626,14 @@ class WorkersDevRelaySupervisor:
                 if req_state is None or req_state.cancelled or req_state.dispatched or ex is None:
                     return
                 req_state.dispatched = True
-            body_bytes = b"".join(req_state.body_chunks)
-            req_state.body_chunks.clear()
+                req_state.last_activity_mono = now_m
+                body_bytes = b"".join(req_state.body_chunks)
+                req_state.body_chunks.clear()
+                req_state.body_total = 0
             ex.submit(self._execute_local_http, req_state, body_bytes)
             return
 
-        if ftype == FRAME_REQ_CANCEL:
+        if ftype in (FRAME_REQ_CANCEL, FRAME_REQ_CANCEL_ALT):
             with self._lock:
                 req_state = self._inflight.pop(req_id, None)
             if req_state is not None:
@@ -3571,11 +3755,16 @@ __all__ = [
     "FRAME_HEADER_LEN",
     "FRAME_REQ_BODY",
     "FRAME_REQ_CANCEL",
+    "FRAME_REQ_CANCEL_ALT",
     "FRAME_REQ_END",
     "FRAME_REQ_HEAD",
     "FRAME_RES_BODY",
     "FRAME_RES_END",
     "FRAME_RES_HEAD",
+    "HALF_OPEN_STREAM_TIMEOUT_SEC",
+    "MAX_BUFFERED_REQ_BYTES",
+    "MAX_CONCURRENT_INFLIGHT_REQUESTS",
+    "MAX_GLOBAL_BUFFERED_REQ_BYTES",
     "MSG_DISCONNECT_NET_OFFLINE_ZH",
     "MSG_DISCONNECT_PROXY_DEAD_ZH",
     "MSG_DISCONNECT_REMOTE_UNREACHABLE_ZH",
