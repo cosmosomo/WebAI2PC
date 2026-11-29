@@ -58,6 +58,7 @@ jobs:
         python-version: ["3.11", "3.12"]
     env:
       PYTHONDONTWRITEBYTECODE: "1"
+      PYTHONUNBUFFERED: "1"
       PYTHONUTF8: "1"
       LOCALPC_NO_BROWSER: "1"
       COSMOS_NO_TRAY: "1"
@@ -83,19 +84,19 @@ jobs:
 
       - name: Run full test suite (Windows / Python 3.12)
         if: runner.os == 'Windows' && matrix.python-version == '3.12'
-        run: python -B -m pytest -p no:cacheprovider -q tests/
+        run: python -B -m pytest -p no:cacheprovider -ra -v tests/
 
       - name: Run backend & contract test suite (Windows / Python 3.11)
         if: runner.os == 'Windows' && matrix.python-version != '3.12'
-        run: python -B -m pytest -p no:cacheprovider -q --ignore=tests/test_studio_ui_hygiene.py --ignore=tests/test_multigw_studio_ui.py --ignore=tests/test_dogma_studio_conn_fixes.py -k "not headless and not login_window and not studio_ui and not studio_e2e" tests/
+        run: python -B -m pytest -p no:cacheprovider -ra -v --ignore=tests/test_studio_ui_hygiene.py --ignore=tests/test_multigw_studio_ui.py --ignore=tests/test_dogma_studio_conn_fixes.py -k "not headless and not login_window and not studio_ui and not studio_e2e" tests/
 
       - name: Run full test suite (POSIX / Python 3.12)
         if: runner.os != 'Windows' && matrix.python-version == '3.12'
-        run: python -B -m pytest -p no:cacheprovider -q -k "not test_longest_prefix_readonly_parent_rw_child_and_l3_hook" tests/
+        run: python -B -m pytest -p no:cacheprovider -ra -v -k "not test_longest_prefix_readonly_parent_rw_child_and_l3_hook" tests/
 
       - name: Run backend & contract test suite (POSIX / Python 3.11)
         if: runner.os != 'Windows' && matrix.python-version != '3.12'
-        run: python -B -m pytest -p no:cacheprovider -q --ignore=tests/test_studio_ui_hygiene.py --ignore=tests/test_multigw_studio_ui.py --ignore=tests/test_dogma_studio_conn_fixes.py -k "not headless and not login_window and not studio_ui and not studio_e2e and not test_longest_prefix_readonly_parent_rw_child_and_l3_hook" tests/
+        run: python -B -m pytest -p no:cacheprovider -ra -v --ignore=tests/test_studio_ui_hygiene.py --ignore=tests/test_multigw_studio_ui.py --ignore=tests/test_dogma_studio_conn_fixes.py -k "not headless and not login_window and not studio_ui and not studio_e2e and not test_longest_prefix_readonly_parent_rw_child_and_l3_hook" tests/
 
   ci-gate:
     name: CI Gate

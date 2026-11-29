@@ -616,6 +616,10 @@ def test_06_srvus_supervisor_does_not_suicide_slow_handshake_and_stops_within_20
         assert sup.public_url == "https://slowhand99.srv.us"
         assert len(spawned) == 1
 
+        # Allow _run_loop to re-enter blocking readline() on proc.stdout so stop()
+        # exercises the concurrent reader-thread + terminate() path without deadlocking.
+        time.sleep(0.05)
+
         # Explicit stop() must terminate ssh within <= 0.2s
         t0 = time.monotonic()
         sup.stop(timeout_sec=0.2)
@@ -624,6 +628,12 @@ def test_06_srvus_supervisor_does_not_suicide_slow_handshake_and_stops_within_20
         assert elapsed_stop <= 0.25
     finally:
         sup.stop(timeout_sec=0.2)
+        for p in spawned:
+            for s in (p._w_sock, p._r_sock):
+                try:
+                    s.close()
+                except OSError:
+                    pass
 
 
 def test_07_local_ingress_shim_64_concurrency_cap_and_10s_header_timeout_and_fake_ip_doh(

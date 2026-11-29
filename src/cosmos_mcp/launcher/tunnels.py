@@ -2117,20 +2117,24 @@ class SrvUsSshTunnelSupervisor:
 
                 if proc.stdout is not None:
                     _rotate_tunnel_log_if_needed(log_file)
-                    with log_file.open("a", encoding="utf-8", errors="replace") as lf:
-                        for raw_line in proc.stdout:
-                            lf.write(raw_line)
-                            lf.flush()
-                            clean_ln = _ANSI_ESCAPE_RE.sub("", raw_line).strip()
-                            if clean_ln:
-                                tail_lines.append(clean_ln)
-                                if len(tail_lines) > 4:
-                                    tail_lines.pop(0)
-                            m = SRVUS_URL_RE.search(clean_ln)
-                            if m:
-                                self._handle_discovered_url(m.group(0))
-                            if self._stop_event.is_set():
-                                break
+                    try:
+                        with log_file.open("a", encoding="utf-8", errors="replace") as lf:
+                            for raw_line in proc.stdout:
+                                lf.write(raw_line)
+                                lf.flush()
+                                clean_ln = _ANSI_ESCAPE_RE.sub("", raw_line).strip()
+                                if clean_ln:
+                                    tail_lines.append(clean_ln)
+                                    if len(tail_lines) > 4:
+                                        tail_lines.pop(0)
+                                m = SRVUS_URL_RE.search(clean_ln)
+                                if m:
+                                    self._handle_discovered_url(m.group(0))
+                                if self._stop_event.is_set():
+                                    break
+                    finally:
+                        with contextlib.suppress(Exception):
+                            proc.stdout.close()
                 wait_fn = getattr(proc, "wait", None)
                 rc = wait_fn(timeout=1.0) if callable(wait_fn) else 0
                 if not self.public_url and not self._stop_event.is_set():
@@ -2273,12 +2277,14 @@ class SrvUsSshTunnelSupervisor:
             self._ingress_shim = None
         if shim is not None:
             shim.stop()
+        stdout_obj = None
         if proc is not None:
             pid = getattr(proc, "pid", None)
             stdout_obj = getattr(proc, "stdout", None)
-            if stdout_obj is not None and hasattr(stdout_obj, "close"):
-                with contextlib.suppress(Exception):
-                    stdout_obj.close()
+            # Terminate/kill the child BEFORE closing proc.stdout: closing a
+            # BufferedReader/TextIOWrapper from another thread while _run_loop is
+            # blocked in `for raw_line in proc.stdout:` deadlocks on CPython's
+            # internal _io.BufferedReader lock until EOF arrives from the child.
             term_budget = min(0.08, max(0.02, float(timeout_sec) * 0.25))
             try:
                 term_fn = getattr(proc, "terminate", None)
@@ -2313,6 +2319,13 @@ class SrvUsSshTunnelSupervisor:
             job_h.close()
         if self._thread is not None and self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=min(0.10, max(0.02, float(timeout_sec))))
+        if (
+            stdout_obj is not None
+            and hasattr(stdout_obj, "close")
+            and (self._thread is None or not self._thread.is_alive())
+        ):
+            with contextlib.suppress(Exception):
+                stdout_obj.close()
 
 
 # ---------------------------------------------------------------------------
