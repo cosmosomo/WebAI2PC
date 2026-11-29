@@ -1503,7 +1503,7 @@ def test_stage4b_budget_cap_12288_codefence_annotations_512k_stream_multirepo_an
     (proj_other_win / "AGENTS.md").write_text("# Other Window Project\nOTHER_WIN_SENTINEL_888\n", encoding="utf-8")
     (proj_other_win / "o1.py").write_text("o = 1\n", encoding="utf-8")
 
-    assert _strip_win_ext_prefix(r"\\?\E:\program\AGENTS.md") == r"E:\program\AGENTS.md"
+    assert _strip_win_ext_prefix(r"\\?\D:\workspace\AGENTS.md") == r"D:\workspace\AGENTS.md"
     assert _strip_win_ext_prefix(r"\\?\UNC\srv01\share\AGENTS.md") == r"\\srv01\share\AGENTS.md"
 
     st_dir = tmp_path / "state_s4b"
