@@ -850,14 +850,14 @@ def test_10_browser_singleton_lock_cleanup_and_scoped_popen_and_port0_flags(
     for nm in ("SingletonLock", "SingletonSocket", "SingletonCookie"):
         (prof_dead / nm).write_text("stub", encoding="utf-8")
 
-    fake_links = {str(prof_dead / "SingletonLock"): "my-laptop-999999"}
+    fake_links = {str(prof_dead / "SingletonLock"): "devhost-box-999999"}
     monkeypatch.setattr(os.path, "islink", lambda p: str(p) in fake_links)
     monkeypatch.setattr(os, "readlink", lambda p: fake_links[str(p)])
 
     # Live local PID -> MUST NOT delete SingletonLock!
     kept = browser_pack.cleanup_stale_profile_singleton_locks(
         prof_dead,
-        local_hostnames=("my-laptop",),
+        local_hostnames=("devhost-box",),
         local_pid_checker=lambda pid: pid == 999999,
         live_holder_checker=lambda _p: False,
     )
@@ -867,7 +867,7 @@ def test_10_browser_singleton_lock_cleanup_and_scoped_popen_and_port0_flags(
     # Dead local PID -> safely cleans all 3 lock artifacts!
     removed_dead = browser_pack.cleanup_stale_profile_singleton_locks(
         prof_dead,
-        local_hostnames=("my-laptop",),
+        local_hostnames=("devhost-box",),
         local_pid_checker=lambda _pid: False,
         live_holder_checker=lambda _p: False,
     )
