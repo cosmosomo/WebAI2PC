@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import importlib.util
 import io
+import os
 import struct
 import subprocess
 import sys
@@ -10,6 +11,7 @@ import zlib
 from pathlib import Path
 
 from PIL import Image
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 BUILD_RELEASE_PATH = REPO_ROOT / "scripts" / "build_release.py"
@@ -121,16 +123,37 @@ def test_image_integrity_and_metadata_gate(monkeypatch):
     assert len(trunc_issues) >= 1
 
 
-def test_git_diff_range_scanner_catches_added_secret_and_internal_ref(tmp_path: Path):
+def test_git_diff_range_scanner_catches_added_secret_and_internal_ref(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
     br = _load_build_release()
-    subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "config", "user.name", "Test"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=tmp_path, check=True)
+    # Poison outer GIT_DIR to prove test git subprocesses strip inherited hook `GIT_*` env vars!
+    poison_git_dir = tmp_path / "poison_outer_git_dir"
+    monkeypatch.setenv("GIT_DIR", str(poison_git_dir))
+    clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    git_cflags = 0x08000000 if sys.platform == "win32" else 0
+    repo_dir = tmp_path / "isolated_repo"
+    repo_dir.mkdir(parents=True, exist_ok=True)
 
-    f = tmp_path / "README.md"
+    def _git(*args: str) -> None:
+        subprocess.run(
+            ["git", *args],
+            cwd=repo_dir,
+            env=clean_git_env,
+            stdin=subprocess.DEVNULL,
+            creationflags=git_cflags,
+            check=True,
+        )
+
+    _git("init", "-q")
+    _git("config", "user.name", "Test")
+    _git("config", "user.email", "test@example.com")
+
+    f = repo_dir / "README.md"
     f.write_text("# Clean baseline\n", encoding="utf-8")
-    subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=tmp_path, check=True)
+    _git("add", "README.md")
+    _git("commit", "-q", "-m", "base")
 
     f.write_text(
         "# Updated\n"
@@ -138,10 +161,11 @@ def test_git_diff_range_scanner_catches_added_secret_and_internal_ref(tmp_path: 
         + "ref = " + "HUB-" + "EXP-1234ABCD\n",
         encoding="utf-8",
     )
-    subprocess.run(["git", "add", "README.md"], cwd=tmp_path, check=True)
-    subprocess.run(["git", "commit", "-q", "-m", "leak"], cwd=tmp_path, check=True)
+    _git("add", "README.md")
+    _git("commit", "-q", "-m", "leak")
 
-    errs = br.scan_git_diff_range(tmp_path, "HEAD~1..HEAD")
+    assert not poison_git_dir.exists()
+    errs = br.scan_git_diff_range(repo_dir, "HEAD~1..HEAD")
     assert any("github_token" in e for e in errs), errs
     assert any("internal_agent_or_worktree_ref" in e for e in errs), errs
 

@@ -365,7 +365,15 @@ def test_autostart_prefers_python_embed_and_packaging_gates(tmp_path: Path) -> N
         run_ctl=False,
     )
     assert auto_res["ok"] is True
-    assert os.path.normcase(str(embed_pyw)) in os.path.normcase(fake_reg[auto_res["entry_name"]])
+    reg_cmd_path = fake_reg[auto_res["entry_name"]].strip().strip('"')
+    if sys.platform == "win32":
+        assert Path(reg_cmd_path).resolve() == Path(auto_res["script_path"]).resolve()
+    else:
+        assert os.path.normcase(str(auto_res["script_path"])) == os.path.normcase(reg_cmd_path)
+    assert os.path.normcase(str(embed_pyw)) == os.path.normcase(str(auto_res["target_argv"][0]))
+    assert os.path.normcase(str(embed_pyw)) in os.path.normcase(
+        Path(auto_res["script_path"]).read_text(encoding="utf-8")
+    )
 
     repo_root = Path(__file__).resolve().parents[1]
     pyproj = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))

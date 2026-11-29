@@ -21,6 +21,7 @@ from pathlib import Path
 import struct
 import subprocess
 import sys
+from typing import Optional
 import zipfile
 import zlib
 
@@ -63,7 +64,13 @@ def _make_minimal_docx_bytes(paragraph_text: str) -> bytes:
     return buf.getvalue()
 
 
-def _build_dispatcher_bundle(ws_roots: list[Path], state_dir: Path, tier: str = "tier3_workspace_dev"):
+def _build_dispatcher_bundle(
+    ws_roots: list[Path],
+    state_dir: Path,
+    tier: str = "tier3_workspace_dev",
+    *,
+    project_rules_mode: Optional[str] = "auto",
+):
     state_dir.mkdir(parents=True, exist_ok=True)
     guard = WorkspaceGuard(
         workspace_roots=ws_roots,
@@ -77,6 +84,7 @@ def _build_dispatcher_bundle(ws_roots: list[Path], state_dir: Path, tier: str = 
         tier_key=tier,
         state_root=state_dir,
         cfg_path=cfg_p,
+        project_rules_mode=project_rules_mode,
         guard=guard,
     )
     pm = proc_ops.ProcessManager(guard=guard, state_root=state_dir)
@@ -95,6 +103,8 @@ def _build_dispatcher_bundle(ws_roots: list[Path], state_dir: Path, tier: str = 
 
 
 def test_auto_inject_ctx_rev_tools_schema_and_four_way_stateless_capsule(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("COSMOS_PROJECT_RULES_MODE", raising=False)
+    monkeypatch.delenv("COSMOS_MCP_PROJECT_RULES_MODE", raising=False)
     monkeypatch.delenv("COSMOS_AUTO_INJECT_PROJECT_RULES", raising=False)
     monkeypatch.delenv("COSMOS_DISABLE_PROJECT_RULES", raising=False)
 
@@ -167,21 +177,16 @@ def test_auto_inject_ctx_rev_tools_schema_and_four_way_stateless_capsule(tmp_pat
     assert "_project_instructions" not in r_case_a
     assert "_project_rules_ref" not in r_case_a
 
-    # Case C2: Shared `sess:tok:*` already injected without a ticket and `ctx_rev` omitted (cached `tools/list` 2nd window / compacted chat)
+    # Case C2: Shared `sess:tok:*` already SEEN without a ticket and `ctx_rev` omitted -> 0-byte silent!
     fake_now[0] += 5.0
     r_case_c_ref, err_c = asyncio.run(
         disp1.call_tool_raw("pc_find_files", {"path": str(proj_a)}, session_hint="tok:shared_u1")
     )
     assert not err_c
     assert "_project_instructions" not in r_case_c_ref
-    assert list(r_case_c_ref.keys())[:2] == ["ctx_rev", "_project_rules_ref"]
-    assert r_case_c_ref["ctx_rev"] == rev_a_v1
-    ref_obj = r_case_c_ref["_project_rules_ref"]
-    assert ref_obj["ctx_rev"] == rev_a_v1
-    assert Path(ref_obj["paths"][0]).resolve() == (proj_a / "AGENTS.md").resolve()
-    assert ref_obj["action_if_unseen"] == (
-        "If these project rules are not in your current chat context, call pc_read_file on paths before editing"
-    )
+    assert "_project_rules_ref" not in r_case_c_ref
+    assert "_project_rules_hint" not in r_case_c_ref
+    assert "ctx_rev" not in r_case_c_ref
 
     # Case B1: Switching sub-project (`proj_b`) with old `ctx_rev != rules_rev` -> injects at key #0 & updates `ctx_rev`!
     r_case_b_switch, err_bs = asyncio.run(
@@ -212,15 +217,16 @@ def test_auto_inject_ctx_rev_tools_schema_and_four_way_stateless_capsule(tmp_pat
     assert rev_a_v2 != rev_a_v1
     assert "RULE_ALPHA_V2_UPDATED" in r_case_b_edit["_project_instructions"][0]["content"]
 
-    # Multimodal image `read_file`: Case Cseen attaches `_project_rules_ref` + `ctx_rev` in first text metadata block, Case A omits ref
+    # Multimodal image `read_file`: Case Cseen is 0-byte silent (no ref/ctx_rev overhead), Case A echoes `ctx_rev`
     fake_now[0] += 5.0
     img_c, err_ic = asyncio.run(
         disp1.call_tool_raw("pc_read_file", {"path": str(proj_a / "icon.png")}, session_hint="tok:shared_u1")
     )
     assert not err_ic and isinstance(img_c, list)
     meta_c = json.loads(img_c[0]["text"])
-    assert list(meta_c.keys())[:2] == ["ctx_rev", "_project_rules_ref"]
-    assert meta_c["ctx_rev"] == rev_a_v2
+    assert "ctx_rev" not in meta_c
+    assert "_project_rules_ref" not in meta_c
+    assert "_project_instructions" not in meta_c
 
     img_a, err_ia = asyncio.run(
         disp1.call_tool_raw(
@@ -258,8 +264,10 @@ def test_auto_inject_ctx_rev_tools_schema_and_four_way_stateless_capsule(tmp_pat
     assert r_probe_paths["ctx_rev"] == rev_sub
     assert "_project_instructions" not in r_probe_paths
 
-    # Case D: Disabling `auto_inject_project_rules` immediately stops `_project_instructions`, `_project_rules_ref`, and `ctx_rev`!
+    # Case D: Disabling `auto_inject_project_rules` (`-> project_rules_mode="off"`) immediately stops all rules & hints!
     pol1.persist_changes(auto_inject_project_rules=False)
+    assert pol1.project_rules_mode == "off"
+    assert pol1.auto_inject_project_rules is False
     r_case_d, _ = asyncio.run(
         disp1.call_tool_raw(
             "pc_read_file",
@@ -268,8 +276,34 @@ def test_auto_inject_ctx_rev_tools_schema_and_four_way_stateless_capsule(tmp_pat
         )
     )
     assert "_project_instructions" not in r_case_d
+    assert "_project_rules_hint" not in r_case_d
     assert "_project_rules_ref" not in r_case_d
     assert "ctx_rev" not in r_case_d
+
+    # Case E: Out-of-the-box system default is `project_rules_mode == "hint"` (0 body, <220-char hint once, step 2 silent, L3 pull works)
+    disp_def, pol_def, _ = _build_dispatcher_bundle([ws], tmp_path / "st_default_hint", project_rules_mode=None)
+    assert pol_def.project_rules_mode == "hint"
+    assert pol_def.auto_inject_project_rules is False
+    r_hint_1, _ = asyncio.run(
+        disp_def.call_tool_raw("pc_read_file", {"path": str(proj_a / "mod.py")}, session_hint="tok:hint_u1")
+    )
+    assert "_project_instructions" not in r_hint_1
+    assert list(r_hint_1.keys())[0] == "_project_rules_hint"
+    assert len(r_hint_1["_project_rules_hint"]) < 220
+    assert "\n" not in r_hint_1["_project_rules_hint"]
+    assert "AGENTS.md" in r_hint_1["_project_rules_hint"]
+
+    r_hint_2, _ = asyncio.run(
+        disp_def.call_tool_raw("pc_find_files", {"path": str(proj_a)}, session_hint="tok:hint_u1")
+    )
+    assert "_project_instructions" not in r_hint_2
+    assert "_project_rules_hint" not in r_hint_2
+
+    r_hint_l3, _ = asyncio.run(
+        disp_def.call_tool_raw("pc_get_status", {"rules_path": str(proj_a)}, session_hint="tok:hint_u1")
+    )
+    assert r_hint_l3["project_rules_mode"] == "hint"
+    assert "RULE_ALPHA_V2_UPDATED" in r_hint_l3["_project_instructions"][0]["content"]
 
 
 # ---------------------------------------------------------------------------
@@ -643,11 +677,13 @@ def test_studio_tools_i18n_ux_toast_tree_primary_l4_reboot_dual_stop_and_readmes
     assert 'class="btn-link-subtle" id="pick-local-folder-btn"' in html_txt
     assert html_txt.index('id="open-tree-picker-btn"') < html_txt.index('id="pick-local-folder-btn"')
 
-    # 4) `reset_l4_on_reboot` & dual stop buttons + `ZH_TO_EN` parity
+    # 4) `project_rules_mode` 3-state UI, `reset_l4_on_reboot` & dual stop buttons + `ZH_TO_EN` parity
     for zh_phrase in (
         "项目上下文与规范",
-        "自动附带项目规范说明（AGENTS.md / AGENT.md / CLAUDE.md）",
-        "首次访问项目目录自动附带规范（同目录按序命中首个文件，子目录局部规范叠加，支持无状态 ctx_rev 跨窗口防漏）；跑纯净盲测时可关闭",
+        "项目规范传递模式（AGENTS.md / AGENT.md / CLAUDE.md）",
+        "轻量提醒，AI 主动读取（默认）",
+        "首触自动附带全文",
+        "完全关闭（不注入也不提醒）",
         "重启后若上次为全盘开发（L4）自动回落工作区开发（L3）",
         "仅本次停止",
         "停止并关闭开机自启",

@@ -89,10 +89,13 @@ except ImportError:
     get_current_request_gateway = None  # type: ignore[assignment]
 
 from cosmos_mcp.core.config import (
+    DEFAULT_PROJECT_RULES_MODE,
     DEFAULT_REDIRECT_HOSTS,
     DEFAULT_TIER,
     PRODUCT_VERSION,
     KillSignalWatchdog,
+    normalize_project_rules_mode,
+    resolve_env_project_rules_mode,
     LiveRuntimePolicy,
     ensure_initialized,
     normalize_prefix,
@@ -1133,16 +1136,16 @@ def _mount_l1_capabilities(
             eff_port = 0
         if eff_port <= 0:
             eff_port = int(getattr(policy, "port", 0) or 8096)
-        env_air = (
-            os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-            or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
-            or ""
-        ).strip()
-        eff_auto_inject = (
-            parse_bool_flag(env_air, default=True)
-            if env_air
-            else bool(getattr(policy, "auto_inject_project_rules", True))
-        )
+        env_rm = resolve_env_project_rules_mode()
+        if env_rm is not None:
+            eff_rules_mode = env_rm
+        elif hasattr(policy, "project_rules_mode"):
+            eff_rules_mode = normalize_project_rules_mode(getattr(policy, "project_rules_mode", DEFAULT_PROJECT_RULES_MODE))
+        elif hasattr(policy, "auto_inject_project_rules"):
+            eff_rules_mode = "auto" if bool(getattr(policy, "auto_inject_project_rules", False)) else "off"
+        else:
+            eff_rules_mode = DEFAULT_PROJECT_RULES_MODE
+        eff_auto_inject = eff_rules_mode == "auto"
         return {
             "port": eff_port,
             "prefix": policy.eff_prefix,
@@ -1153,6 +1156,7 @@ def _mount_l1_capabilities(
             "workspace_roots": [str(p) for p in policy.workspace_roots],
             "readonly_workspace_roots": [str(p) for p in getattr(policy, "readonly_workspace_roots", ())],
             "scan_host_global_skills": bool(getattr(policy, "scan_host_global_skills", False)),
+            "project_rules_mode": eff_rules_mode,
             "auto_inject_project_rules": eff_auto_inject,
             "tray_enabled": bool(getattr(policy, "tray_enabled", True)),
             "reset_l4_on_reboot": bool(getattr(policy, "reset_l4_on_reboot", True)),
@@ -1507,11 +1511,32 @@ def _hydrate_extra_policy_fields(
             pass
 
 
+def _resolve_boot_project_rules_mode(
+    pre_cfg: Mapping[str, Any],
+    *,
+    project_rules_mode: Optional[str] = None,
+    auto_inject_project_rules: Optional[bool] = None,
+) -> str:
+    if project_rules_mode is not None and str(project_rules_mode).strip() != "":
+        return normalize_project_rules_mode(project_rules_mode, strict=True)
+    if auto_inject_project_rules is not None:
+        return "auto" if parse_bool_flag(auto_inject_project_rules, default=False) else "off"
+    env_rm = resolve_env_project_rules_mode()
+    if env_rm is not None:
+        return env_rm
+    if "project_rules_mode" in pre_cfg and str(pre_cfg.get("project_rules_mode") or "").strip() != "":
+        return normalize_project_rules_mode(pre_cfg.get("project_rules_mode"))
+    if "auto_inject_project_rules" in pre_cfg and pre_cfg.get("auto_inject_project_rules") is not None:
+        return "auto" if parse_bool_flag(pre_cfg.get("auto_inject_project_rules"), default=False) else "off"
+    return DEFAULT_PROJECT_RULES_MODE
+
+
 def create_standalone_app(
     *,
     product_root: Optional[Path] = None, state_dir: str = "", public_url: str = "",
     host: str = "127.0.0.1", port: int = 8096, workspace: str = "", workspace_roots: Any = None,
     readonly_workspace_roots: Any = None, scan_host_global_skills: Optional[bool] = None,
+    project_rules_mode: Optional[str] = None,
     auto_inject_project_rules: Optional[bool] = None,
     tray_enabled: Optional[bool] = None, tool_prefix: str = "",
     tier: str = "", reset_password: bool = False, prefix: str = "pc", device_label: str = "",
@@ -1568,19 +1593,10 @@ def create_standalone_app(
         if scan_host_global_skills is not None
         else parse_bool_flag(pre_cfg.get("scan_host_global_skills"), default=False)
     )
-    env_air_boot = (
-        os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-        or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
-        or ""
-    ).strip()
-    eff_auto_inject_rules = (
-        parse_bool_flag(auto_inject_project_rules, default=True)
-        if auto_inject_project_rules is not None
-        else (
-            parse_bool_flag(env_air_boot, default=True)
-            if env_air_boot
-            else parse_bool_flag(pre_cfg.get("auto_inject_project_rules"), default=True)
-        )
+    eff_project_rules_mode = _resolve_boot_project_rules_mode(
+        pre_cfg,
+        project_rules_mode=project_rules_mode,
+        auto_inject_project_rules=auto_inject_project_rules,
     )
     eff_tray = (
         parse_bool_flag(tray_enabled, default=True)
@@ -1594,12 +1610,14 @@ def create_standalone_app(
         ("tool_prefix", eff_tool_prefix),
         ("readonly_workspace_roots", eff_ro_roots),
         ("scan_host_global_skills", eff_scan_host),
-        ("auto_inject_project_rules", eff_auto_inject_rules),
+        ("project_rules_mode", eff_project_rules_mode),
         ("tray_enabled", eff_tray),
         ("tunnel_mode", eff_tunnel_mode),
     ):
         if k in init_params:
             init_extra[k] = v
+    if "project_rules_mode" not in init_params and "auto_inject_project_rules" in init_params:
+        init_extra["auto_inject_project_rules"] = eff_project_rules_mode == "auto"
 
     creds = ensure_initialized(
         product_root=state_root, public_url=raw_pub_candidate, port=port, cli_state_dir=str(state_root),
@@ -1624,7 +1642,7 @@ def create_standalone_app(
         tier_key=eff_tier, workspace=eff_ws, workspace_roots=workspace_roots,
         readonly_workspace_roots=eff_ro_roots,
         scan_host_global_skills=eff_scan_host,
-        auto_inject_project_rules=eff_auto_inject_rules,
+        project_rules_mode=eff_project_rules_mode,
         tray_enabled=eff_tray,
         tool_prefix=eff_tool_prefix,
         cfg_path=cfg_path, state_root=state_root, auth_path=Path(creds["auth_path"]),
@@ -1911,19 +1929,7 @@ def create_jsonrpc_lite_server(
         tier_key=eff_tier, workspace=eff_ws,
         readonly_workspace_roots=pre_cfg.get("readonly_workspace_roots"),
         scan_host_global_skills=eff_scan_host,
-        auto_inject_project_rules=(
-            parse_bool_flag(
-                os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-                or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES"),
-                default=True,
-            )
-            if (
-                os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-                or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
-                or ""
-            ).strip()
-            else parse_bool_flag(pre_cfg.get("auto_inject_project_rules"), default=True)
-        ),
+        project_rules_mode=_resolve_boot_project_rules_mode(pre_cfg),
         tray_enabled=parse_bool_flag(pre_cfg.get("tray_enabled"), default=True),
         tool_prefix=eff_tool_prefix,
         cfg_path=cfg_path, state_root=state_root,
@@ -1999,19 +2005,7 @@ def run_stdio_mode(
         workspace=eff_ws,
         readonly_workspace_roots=pre_cfg.get("readonly_workspace_roots"),
         scan_host_global_skills=eff_scan_host,
-        auto_inject_project_rules=(
-            parse_bool_flag(
-                os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-                or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES"),
-                default=True,
-            )
-            if (
-                os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-                or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
-                or ""
-            ).strip()
-            else parse_bool_flag(pre_cfg.get("auto_inject_project_rules"), default=True)
-        ),
+        project_rules_mode=_resolve_boot_project_rules_mode(pre_cfg),
         tray_enabled=parse_bool_flag(pre_cfg.get("tray_enabled"), default=True),
         tool_prefix=eff_tool_prefix,
         cfg_path=cfg_path, state_root=state_root, auth_path=state_root / "secrets" / "auth.json",

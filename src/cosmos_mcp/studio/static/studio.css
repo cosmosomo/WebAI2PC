@@ -5409,6 +5409,54 @@ html[data-theme="dark"] .header-perm-pill[data-safety-mode="readonly"] {
   opacity: 0.85;
 }
 
+.setting-row.setting-row-rules-mode {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 10px;
+  cursor: default;
+}
+
+.rules-mode-seg {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 4px;
+  padding: 3px;
+  border-radius: 9px;
+  background: var(--segmented-track);
+}
+
+.rules-mode-seg-btn {
+  appearance: none;
+  border: none;
+  border-radius: 7px;
+  padding: 7px 10px;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.35;
+  color: var(--text-secondary);
+  background: transparent;
+  cursor: pointer;
+  text-align: center;
+  transition: background 0.14s ease, color 0.14s ease, box-shadow 0.14s ease;
+}
+
+.rules-mode-seg-btn:hover {
+  color: var(--text);
+}
+
+.rules-mode-seg-btn.active {
+  background: var(--surface);
+  color: var(--text);
+  font-weight: 600;
+  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.08);
+}
+
+@media (max-width: 640px) {
+  .rules-mode-seg {
+    grid-template-columns: 1fr;
+  }
+}
+
 .pat-form-row .flex-input {
   min-width: 180px;
   font-size: 12.5px;

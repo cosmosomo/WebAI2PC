@@ -1369,30 +1369,40 @@ def test_auth_pane_and_state_revision_static_invariants() -> None:
 
 
 def test_tools_pane_auto_inject_rules_and_i18n_alignment() -> None:
-    """Verify `#settings-pane-tools` places `#auto-inject-rules-box` in top group, `studio.js` binds it, and `ZH_TO_EN` covers its copy."""
+    """Verify `#settings-pane-tools` places `#auto-inject-rules-box` 3-state control in top group, `studio.js` binds `project_rules_mode`, and `ZH_TO_EN` covers its copy."""
     index_txt = (REPO_ROOT / "src" / "cosmos_mcp" / "studio" / "static" / "index.html").read_text(encoding="utf-8")
     js_txt = (REPO_ROOT / "src" / "cosmos_mcp" / "studio" / "static" / "studio.js").read_text(encoding="utf-8")
     bp_txt = (REPO_ROOT / "src" / "cosmos_mcp" / "studio" / "static" / "brand-packs.js").read_text(encoding="utf-8")
 
     zh_group = "项目上下文与规范"
-    zh_title = "自动附带项目规范说明（AGENTS.md / AGENT.md / CLAUDE.md）"
-    zh_sub = "首次访问项目目录自动附带规范（同目录按序命中首个文件，子目录局部规范叠加，支持无状态 ctx_rev 跨窗口防漏）；跑纯净盲测时可关闭"
+    zh_title = "项目规范传递模式（AGENTS.md / AGENT.md / CLAUDE.md）"
+    zh_sub = "默认仅在首次触碰含规范文件的项目目录时单行轻量提醒路径，由 AI 按需主动读取；也可切换为首次访问直接自动附带规范全文，或在纯净盲测时完全关闭"
 
     assert 'id="project-rules-settings-group"' in index_txt
     assert 'id="auto-inject-rules-box"' in index_txt
-    assert 'id="chk-auto-inject-rules"' in index_txt
+    assert 'id="project-rules-mode-group"' in index_txt
+    assert 'data-rules-mode="hint"' in index_txt
+    assert 'data-rules-mode="auto"' in index_txt
+    assert 'data-rules-mode="off"' in index_txt
     assert zh_group in index_txt
     assert zh_title in index_txt
     assert zh_sub in index_txt
     assert index_txt.index('id="project-rules-settings-group"') < index_txt.index("安全确认与扩展包")
 
-    assert "chk-auto-inject-rules" in js_txt
+    assert "data-rules-mode" in js_txt
+    assert "project_rules_mode" in js_txt
     assert "auto_inject_project_rules" in js_txt
     assert "wb-project-rules-jump-btn" in js_txt
 
-    assert f'"{zh_group}":' in bp_txt
-    assert f'"{zh_title}":' in bp_txt
-    assert f'"{zh_sub}":' in bp_txt
+    for phrase in (
+        zh_group,
+        zh_title,
+        zh_sub,
+        "轻量提醒，AI 主动读取（默认）",
+        "首触自动附带全文",
+        "完全关闭（不注入也不提醒）",
+    ):
+        assert f'"{phrase}":' in bp_txt
 
 
 def test_settings_auth_pane_live_controls_pat_state_revision_and_env_locks(tmp_path: Path) -> None:

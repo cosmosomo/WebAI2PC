@@ -1306,22 +1306,36 @@
     if ($("chk-redact-project-secrets")) {
       $("chk-redact-project-secrets").checked = redactVal;
     }
-    var autoRulesVal =
-      tc.auto_inject_project_rules !== undefined
-        ? Boolean(tc.auto_inject_project_rules)
+    var rawRulesMode =
+      tc.project_rules_mode !== undefined
+        ? String(tc.project_rules_mode)
+        : state.project_rules_mode !== undefined
+        ? String(state.project_rules_mode)
+        : tc.auto_inject_project_rules !== undefined
+        ? (tc.auto_inject_project_rules ? "auto" : "off")
         : state.auto_inject_project_rules !== undefined
-        ? Boolean(state.auto_inject_project_rules)
-        : true;
+        ? (state.auto_inject_project_rules ? "auto" : "off")
+        : "hint";
+    var rulesMode = rawRulesMode === "auto" || rawRulesMode === "off" ? rawRulesMode : "hint";
+    document.querySelectorAll("[data-rules-mode]").forEach(function (btn) {
+      var m = btn.getAttribute("data-rules-mode");
+      var isAct = m === rulesMode;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-checked", isAct ? "true" : "false");
+    });
     if ($("chk-auto-inject-rules")) {
-      $("chk-auto-inject-rules").checked = autoRulesVal;
+      $("chk-auto-inject-rules").checked = rulesMode === "auto";
     }
     if ($("wb-project-rules-status-text")) {
-      $("wb-project-rules-status-text").textContent = autoRulesVal
-        ? "项目规范：自动附带已开启"
-        : "项目规范：自动附带已关闭";
+      $("wb-project-rules-status-text").textContent =
+        rulesMode === "auto"
+          ? "项目规范：自动附带全文"
+          : rulesMode === "off"
+          ? "项目规范：已完全关闭"
+          : "项目规范：轻量提醒（默认）";
     }
     if ($("wb-project-rules-jump-btn")) {
-      $("wb-project-rules-jump-btn").classList.toggle("is-off", !autoRulesVal);
+      $("wb-project-rules-jump-btn").classList.toggle("is-off", rulesMode === "off");
     }
 
     var lbChk = $("chk-allow-loopback-dev");
@@ -5652,9 +5666,17 @@
       });
     }
 
+    document.querySelectorAll("[data-rules-mode]").forEach(function (btn) {
+      btn.addEventListener("click", function () {
+        var m = btn.getAttribute("data-rules-mode");
+        if (!m) return;
+        pushToolsSafetySwitches({ project_rules_mode: m });
+      });
+    });
+
     if ($("chk-auto-inject-rules")) {
       $("chk-auto-inject-rules").addEventListener("change", function () {
-        pushToolsSafetySwitches({ auto_inject_project_rules: $("chk-auto-inject-rules").checked });
+        pushToolsSafetySwitches({ project_rules_mode: $("chk-auto-inject-rules").checked ? "auto" : "off" });
       });
     }
 

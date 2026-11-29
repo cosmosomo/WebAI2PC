@@ -167,7 +167,7 @@ class _ReadableHTMLParser(HTMLParser):
         fence_head = f"```{lang}" if lang else "```"
         idx = len(self._code_blocks)
         self._code_blocks.append(f"{fence_head}\n{body}\n```")
-        return f"\n\x00COSMOS_CODE_BLOCK_{idx}\x00\n"
+        return "\n\x00COSMOS_CODE_BLOCK_" + str(idx) + "\x00\n"
 
     def handle_starttag(self, tag: str, attrs: List[Tuple[str, Optional[str]]]) -> None:
         tl = tag.lower()

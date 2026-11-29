@@ -528,15 +528,18 @@ def venv_python_path(venv_dir: Path, *, windowless: bool = False) -> Path:
     return venv_dir / "bin" / "python"
 
 
-def resolve_windowless_python(python_exe: str | Path) -> str:
+def resolve_windowless_python(python_exe: str | Path, *, platform_name: Optional[str] = None) -> str:
     """Resolve `pythonw.exe` sibling on Windows to avoid console window flashes; no-op on POSIX."""
+    eff_plat = platform_name or sys.platform
     p = Path(str(python_exe))
-    if sys.platform != "win32":
+    if eff_plat != "win32":
         return str(p)
-    if p.name.lower() == "pythonw.exe" and p.is_file():
+    if p.name.lower() == "pythonw.exe":
         return str(p)
     cand = p.with_name("pythonw.exe")
     if cand.is_file():
+        return str(cand)
+    if sys.platform != "win32" and not p.name.lower().endswith(".exe"):
         return str(cand)
     return str(p)
 

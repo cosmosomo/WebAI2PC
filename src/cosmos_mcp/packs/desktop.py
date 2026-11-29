@@ -3335,8 +3335,9 @@ def _scroll_window_offscreen(
     msg_id = 0x020E if eff_dir in ("left", "right") else 0x020A  # WM_MOUSEHWHEEL or WM_MOUSEWHEEL
 
     with _align_thread_dpi_to_window(int(target_hwnd)):
-        ok_sm, _ = _send_int_msg_timeout_win32(target_hwnd, msg_id, wparam, lparam_screen, timeout_ms=180)
-        if not ok_sm:
+        ctypes.set_last_error(0)
+        ok_sm, _ = _send_int_msg_timeout_win32(target_hwnd, msg_id, wparam, lparam_screen, timeout_ms=500)
+        if not ok_sm and ctypes.get_last_error() != 1460:
             _post_message_64safe(target_hwnd, msg_id, wparam, lparam_screen)
 
     return {

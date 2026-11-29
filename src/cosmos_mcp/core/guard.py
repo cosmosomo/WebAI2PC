@@ -301,9 +301,20 @@ def strip_file_uri(raw_s: str) -> str:
     return "/" + rest.lstrip("/")
 
 
+def _strip_win_extended_prefix(path_str: str) -> str:
+    """Strip Windows `\\\\?\\` / `\\\\.\\` and `\\\\?\\UNC\\` extended-length device prefixes."""
+    if len(path_str) >= 4 and path_str[:4] in ("\\\\?\\", "\\\\.\\"):
+        rest = path_str[4:]
+        if rest[:4].upper() == "UNC\\":
+            return "\\\\" + rest[4:]
+        if len(rest) >= 2 and rest[1] == ":":
+            return rest
+    return path_str
+
+
 def _win32_long_path(path_str: str) -> str:
     if sys.platform != "win32" or "~" not in path_str:
-        return path_str
+        return _strip_win_extended_prefix(path_str)
     try:
         kernel32 = ctypes.windll.kernel32
         GetLongPathNameW = kernel32.GetLongPathNameW
@@ -314,19 +325,19 @@ def _win32_long_path(path_str: str) -> str:
             buf = ctypes.create_unicode_buffer(needed + 2)
             written = GetLongPathNameW(path_str, buf, needed + 2)
             if 0 < written <= needed + 2:
-                return buf.value
+                return _strip_win_extended_prefix(buf.value)
     except Exception:
         pass
-    return path_str
+    return _strip_win_extended_prefix(path_str)
 
 
 def canonical_realpath(raw_p: Union[str, Path]) -> Path:
     """Resolve `~`, symlinks/junctions, and Windows 8.3 short names even when leaf segments do not exist yet."""
-    s = strip_file_uri(str(raw_p or "").strip())
+    s = _strip_win_extended_prefix(strip_file_uri(str(raw_p or "").strip()))
     if not s:
         return Path("")
-    expanded = os.path.expanduser(os.path.expandvars(s))
-    norm_s = os.path.normpath(os.path.abspath(expanded))
+    expanded = _strip_win_extended_prefix(os.path.expanduser(os.path.expandvars(s)))
+    norm_s = _strip_win_extended_prefix(os.path.normpath(os.path.abspath(expanded)))
     if sys.platform == "win32":
         drv, tail = os.path.splitdrive(norm_s)
         if tail:
@@ -350,10 +361,10 @@ def canonical_realpath(raw_p: Union[str, Path]) -> Path:
             base_real = Path(_win32_long_path(os.path.realpath(str(probe))))
             for seg in reversed(missing_tail):
                 base_real = base_real / seg
-            return Path(os.path.normpath(str(base_real)))
-        return Path(os.path.realpath(norm_s))
+            return Path(_strip_win_extended_prefix(os.path.normpath(str(base_real))))
+        return Path(_strip_win_extended_prefix(os.path.realpath(norm_s)))
     except Exception:
-        return Path(norm_s)
+        return Path(_strip_win_extended_prefix(norm_s))
 
 
 def _is_under_prefix(cand_low: str, prefix_low: str) -> bool:

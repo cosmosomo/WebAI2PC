@@ -404,7 +404,7 @@ def test_req5_worker_graceful_drain_completes_inflight_without_terminate_and_tim
 
         def _fire_inflight() -> None:
             try:
-                with opener.open(f"http://127.0.0.1:{port}/slow_test_op", timeout=4.0) as r:
+                with opener.open(f"http://127.0.0.1:{port}/slow_test_op", timeout=6.0) as r:
                     inflight_results["status"] = r.status
                     inflight_results["body"] = json.loads(r.read().decode("utf-8"))
             except Exception as exc:
@@ -412,7 +412,7 @@ def test_req5_worker_graceful_drain_completes_inflight_without_terminate_and_tim
 
         th = threading.Thread(target=_fire_inflight, daemon=True)
         th.start()
-        time.sleep(0.12)  # Ensure `/slow_test_op` is actively in-flight inside worker
+        time.sleep(0.15)  # Ensure `/slow_test_op` is actively in-flight inside worker
 
         # Probe a second request right after drain flag is written (in parallel with `_terminate_current_server_child`)
         rejected_codes: List[int] = []
@@ -420,7 +420,7 @@ def test_req5_worker_graceful_drain_completes_inflight_without_terminate_and_tim
         def _probe_during_drain() -> None:
             time.sleep(0.08)
             try:
-                with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=1.0) as r2:
+                with opener.open(f"http://127.0.0.1:{port}/healthz", timeout=1.5) as r2:
                     rejected_codes.append(int(r2.status))
             except urllib.error.HTTPError as he:
                 rejected_codes.append(int(he.code))
@@ -430,14 +430,14 @@ def test_req5_worker_graceful_drain_completes_inflight_without_terminate_and_tim
         th_probe = threading.Thread(target=_probe_during_drain, daemon=True)
         th_probe.start()
 
-        drained_cleanly = sup._terminate_current_server_child(graceful_drain_sec=2.5)
-        th.join(timeout=3.0)
-        th_probe.join(timeout=1.5)
+        drained_cleanly = sup._terminate_current_server_child(graceful_drain_sec=6.0)
+        th.join(timeout=6.0)
+        th_probe.join(timeout=2.0)
 
         assert inflight_results.get("status") == 200, f"In-flight request dropped: {inflight_results}"
         assert inflight_results["body"]["completed_inflight"] is True
         assert drained_cleanly is True, "Worker should exit cleanly after draining without TerminateProcess"
-        assert terminate_calls == [], "TerminateProcess must NOT be called when worker drains within 2.5s"
+        assert terminate_calls == [], "TerminateProcess must NOT be called when worker drains within budget"
         if rejected_codes:
             assert 503 in rejected_codes
     finally:

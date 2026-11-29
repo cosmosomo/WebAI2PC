@@ -422,9 +422,11 @@ def scan_image_bytes_integrity_and_metadata(
 def scan_git_diff_range(repo_root: Path, diff_range: str) -> List[str]:
     """Scan added lines in `git diff --unified=0 <diff_range>` for secrets, PII paths, and internal IDs."""
     errors: List[str] = []
+    clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     res = subprocess.run(
         ["git", "diff", "--unified=0", diff_range],
         cwd=repo_root,
+        env=clean_git_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,

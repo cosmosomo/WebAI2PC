@@ -44,8 +44,10 @@ except ImportError:
     Response = Any  # type: ignore[assignment,misc]
 
 from cosmos_mcp.core.config import (
+    DEFAULT_PROJECT_RULES_MODE,
     DEFAULT_PUBLIC_GATEWAY_BASE,
     PRODUCT_VERSION,
+    PROJECT_RULES_MODES,
     UNAMBIGUOUS_PW_ALPHABET,
     LiveRuntimePolicy,
     apply_endpoint_secret_to_url,
@@ -60,11 +62,13 @@ from cosmos_mcp.core.config import (
     load_encrypted_connection_password,
     load_endpoint_secret,
     normalize_prefix,
+    normalize_project_rules_mode,
     parse_bool_flag,
     parse_pack_spec,
     parse_strict_annotation_mode,
     parse_strict_tier,
     parse_strict_toolset_profile,
+    resolve_env_project_rules_mode,
     resolve_service_cfg_path,
     save_endpoint_secret,
     strip_endpoint_secret_from_url,
@@ -1752,6 +1756,7 @@ def _persist_extra_studio_config(
     readonly_workspace_roots: Optional[Sequence[Any]] = None,
     scan_host_global_skills: Optional[bool] = None,
     redact_project_secrets: Optional[bool] = None,
+    project_rules_mode: Optional[str] = None,
     auto_inject_project_rules: Optional[bool] = None,
     allow_loopback_dev: Optional[bool] = None,
     protect_dotenv_files: Optional[bool] = None,
@@ -1801,8 +1806,12 @@ def _persist_extra_studio_config(
         persist_kwargs["scan_host_global_skills"] = parse_bool_flag(scan_host_global_skills, default=False)
     if redact_project_secrets is not None:
         persist_kwargs["redact_project_secrets"] = parse_bool_flag(redact_project_secrets, default=False)
-    if auto_inject_project_rules is not None:
-        persist_kwargs["auto_inject_project_rules"] = parse_bool_flag(auto_inject_project_rules, default=True)
+    if project_rules_mode is not None:
+        norm_prm = normalize_project_rules_mode(project_rules_mode, strict=True)
+        persist_kwargs["project_rules_mode"] = norm_prm
+    elif auto_inject_project_rules is not None:
+        want_bool = parse_bool_flag(auto_inject_project_rules, default=False)
+        persist_kwargs["project_rules_mode"] = "auto" if want_bool else "off"
     if allow_loopback_dev is not None:
         persist_kwargs["allow_loopback_dev"] = parse_bool_flag(allow_loopback_dev, default=True)
     if protect_dotenv_files is not None:
@@ -1922,6 +1931,7 @@ _AUTHORITATIVE_POLICY_ONLY_KEYS: frozenset[str] = frozenset(
         "approval_popups",
         "keep_awake",
         "scan_host_global_skills",
+        "project_rules_mode",
         "auto_inject_project_rules",
         "tray_enabled",
         "tool_prefix",
@@ -2332,7 +2342,8 @@ def _compute_studio_state_revision(
         "tray_enabled": bool(getattr(policy, "tray_enabled", True)),
         "scan_host_global_skills": bool(getattr(policy, "scan_host_global_skills", False)),
         "redact_project_secrets": bool(getattr(policy, "redact_project_secrets", False)),
-        "auto_inject_project_rules": bool(getattr(policy, "auto_inject_project_rules", True)),
+        "project_rules_mode": str(getattr(policy, "project_rules_mode", DEFAULT_PROJECT_RULES_MODE) or DEFAULT_PROJECT_RULES_MODE),
+        "auto_inject_project_rules": bool(getattr(policy, "auto_inject_project_rules", False)),
         "allow_loopback_dev": bool(getattr(policy, "allow_loopback_dev", True)),
         "protect_dotenv_files": bool(getattr(policy, "protect_dotenv_files", False)),
         "protect_host_credentials": bool(getattr(policy, "protect_host_credentials", True)),
@@ -3301,8 +3312,20 @@ def _build_studio_state_payload(
     ro_ws_roots = [str(p) for p in getattr(policy, "readonly_workspace_roots", ())]
     scan_host_global = bool(getattr(policy, "scan_host_global_skills", False))
     redact_proj_secrets_val = bool(getattr(policy, "redact_project_secrets", False))
-    auto_inject_rules_val = bool(getattr(policy, "auto_inject_project_rules", True))
+    env_prm = resolve_env_project_rules_mode()
+    if env_prm is not None:
+        project_rules_mode_val = env_prm
+    elif hasattr(policy, "project_rules_mode"):
+        project_rules_mode_val = normalize_project_rules_mode(
+            getattr(policy, "project_rules_mode", DEFAULT_PROJECT_RULES_MODE)
+        )
+    elif hasattr(policy, "auto_inject_project_rules"):
+        project_rules_mode_val = "auto" if bool(getattr(policy, "auto_inject_project_rules", False)) else "off"
+    else:
+        project_rules_mode_val = DEFAULT_PROJECT_RULES_MODE
+    auto_inject_rules_val = project_rules_mode_val == "auto"
     proj_rules_state: Dict[str, Any] = {
+        "project_rules_mode": project_rules_mode_val,
         "auto_inject_project_rules": auto_inject_rules_val,
         "tracked_sessions_count": 0,
         "tracked_rules_count": 0,
@@ -3316,6 +3339,8 @@ def _build_studio_state_payload(
         if callable(_snap_fn):
             with contextlib.suppress(Exception):
                 proj_rules_state = dict(_snap_fn(policy))
+                proj_rules_state["project_rules_mode"] = project_rules_mode_val
+                proj_rules_state["auto_inject_project_rules"] = auto_inject_rules_val
             break
     allow_loopback_val = bool(getattr(policy, "allow_loopback_dev", True))
     protect_dotenv_val = bool(getattr(policy, "protect_dotenv_files", False))
@@ -3446,6 +3471,7 @@ def _build_studio_state_payload(
         "readonly_workspace_roots": ro_ws_roots,
         "scan_host_global_skills": scan_host_global,
         "redact_project_secrets": redact_proj_secrets_val,
+        "project_rules_mode": project_rules_mode_val,
         "auto_inject_project_rules": auto_inject_rules_val,
         "project_rules_state": proj_rules_state,
         "web_compat_mode": web_compat_mode,
@@ -3582,6 +3608,7 @@ def _build_studio_state_payload(
             "web_compat_mode": web_compat_mode,
             "scan_host_global_skills": scan_host_global,
             "redact_project_secrets": redact_proj_secrets_val,
+            "project_rules_mode": project_rules_mode_val,
             "auto_inject_project_rules": auto_inject_rules_val,
             "allow_loopback_dev": allow_loopback_val,
             "protect_dotenv_files": protect_dotenv_val,
@@ -4857,14 +4884,22 @@ def mount_standalone_status_ui(
                     f"项目通用密钥字面量脱敏已{'开启' if want_redact else '关闭（仅脱敏本服务自身凭据）'}"
                 )
 
-            if "auto_inject_project_rules" in data:
-                want_auto_rules = parse_bool_flag(data.get("auto_inject_project_rules"), default=True)
-                _persist_extra_studio_config(policy, auto_inject_project_rules=want_auto_rules)
-                auto_rules_toast = (
-                    "项目目录规范文件自动注入已开启（自动识别 AGENTS.md / AGENT.md / CLAUDE.md）"
-                    if want_auto_rules
-                    else "项目目录规范文件自动注入已关闭（不自动附带 AGENTS.md / AGENT.md / CLAUDE.md）"
-                )
+            if "project_rules_mode" in data or "auto_inject_project_rules" in data:
+                if "project_rules_mode" in data and data.get("project_rules_mode") is not None:
+                    try:
+                        target_rules_mode = normalize_project_rules_mode(data.get("project_rules_mode"), strict=True)
+                    except ValueError as exc:
+                        return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+                else:
+                    want_auto_rules = parse_bool_flag(data.get("auto_inject_project_rules"), default=False)
+                    target_rules_mode = "auto" if want_auto_rules else "off"
+                _persist_extra_studio_config(policy, project_rules_mode=target_rules_mode)
+                if target_rules_mode == "hint":
+                    auto_rules_toast = "项目规范模式已设为：轻量提醒，AI 主动读取（AGENTS.md / AGENT.md / CLAUDE.md）"
+                elif target_rules_mode == "auto":
+                    auto_rules_toast = "项目目录规范文件自动注入已开启（自动识别 AGENTS.md / AGENT.md / CLAUDE.md）"
+                else:
+                    auto_rules_toast = "项目目录规范文件自动注入已关闭（不自动附带 AGENTS.md / AGENT.md / CLAUDE.md）"
                 messages.append(auto_rules_toast)
             if "scan_host_global_skills" in data:
                 want_scan = parse_bool_flag(data.get("scan_host_global_skills"), default=False)

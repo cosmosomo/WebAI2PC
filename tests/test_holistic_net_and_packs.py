@@ -11,11 +11,13 @@ import ast
 import base64
 import hashlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import importlib.util
 import json
 import os
 from pathlib import Path
 import shutil
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -45,6 +47,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_00_modified_modules_ast_stdlib_and_py310_fstring_clean() -> None:
+    pf_spec = importlib.util.spec_from_file_location(
+        "ci_preflight_fstr_check",
+        REPO_ROOT / "scripts" / "ci_preflight.py",
+    )
+    assert pf_spec is not None and pf_spec.loader is not None
+    pf_mod = importlib.util.module_from_spec(pf_spec)
+    sys.modules[pf_spec.name] = pf_mod
+    pf_spec.loader.exec_module(pf_mod)
+
     target_rels = (
         "src/cosmos_mcp/core/net_power.py",
         "src/cosmos_mcp/core/web.py",
@@ -58,12 +69,9 @@ def test_00_modified_modules_ast_stdlib_and_py310_fstring_clean() -> None:
         fp = REPO_ROOT / rel
         src = fp.read_text(encoding="utf-8")
         tree = ast.parse(src, filename=rel)
+        compat_errs = [e for e in pf_mod.check_python_source_compat(src, rel) if "[PY311-FSTRING]" in e]
+        assert not compat_errs, f"Backslash inside f-string expression in {rel}: {compat_errs}"
         for node in ast.walk(tree):
-            if isinstance(node, ast.JoinedStr):
-                for val in node.values:
-                    if isinstance(val, ast.FormattedValue):
-                        seg = ast.get_source_segment(src, val) or ""
-                        assert "\\" not in seg, f"Backslash inside f-string expression in {rel}:{val.lineno}: {seg}"
             if rel.startswith("src/cosmos_mcp/core/"):
                 if isinstance(node, ast.Import):
                     for alias in node.names:
@@ -378,6 +386,9 @@ def test_03_dns_rebinding_ip_pinning_eliminates_second_dns_lookup_for_http_and_h
     connected_endpoints.clear()
 
     class _FakeSSLContext:
+        verify_mode = ssl.CERT_NONE
+        check_hostname = False
+
         def wrap_socket(self, sock: Any, server_hostname: Optional[str] = None) -> Any:
             wrapped_sni.append(str(server_hostname or ""))
             return sock
@@ -533,9 +544,10 @@ def test_06_srvus_supervisor_does_not_suicide_slow_handshake_and_stops_within_20
     class _SlowSshProc:
         def __init__(self) -> None:
             self.pid = 43210
-            r_fd, w_fd = os.pipe()
-            self.stdout = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace")
-            self._w_fp = os.fdopen(w_fd, "w", encoding="utf-8")
+            r_sock, w_sock = socket.socketpair()
+            self._r_sock = r_sock
+            self._w_sock = w_sock
+            self.stdout = r_sock.makefile("r", encoding="utf-8", errors="replace")
             self._rc: Optional[int] = None
             threading.Thread(target=self._emit_banner_late, daemon=True).start()
 
@@ -543,8 +555,7 @@ def test_06_srvus_supervisor_does_not_suicide_slow_handshake_and_stops_within_20
             time.sleep(0.50)
             if self._rc is None:
                 try:
-                    self._w_fp.write("Connected: https://slowhand99.srv.us\n")
-                    self._w_fp.flush()
+                    self._w_sock.sendall(b"Connected: https://slowhand99.srv.us\n")
                 except OSError:
                     pass
 
@@ -561,7 +572,11 @@ def test_06_srvus_supervisor_does_not_suicide_slow_handshake_and_stops_within_20
             self._rc = -15
             term_called.set()
             try:
-                self._w_fp.close()
+                self._w_sock.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            try:
+                self._w_sock.close()
             except OSError:
                 pass
 

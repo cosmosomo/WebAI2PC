@@ -44,9 +44,11 @@ def _run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
     if sys.platform == "win32":
         ctypes.windll.kernel32.SetErrorMode(0x8003)
         flags = CREATE_NO_WINDOW
+    clean_git_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     return subprocess.run(
         ["git", *args],
         cwd=str(cwd),
+        env=clean_git_env,
         stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,

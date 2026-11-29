@@ -4673,7 +4673,7 @@ class StandaloneSupervisorLoop:
         except Exception:
             return False
 
-    def _terminate_current_server_child(self, *, graceful_drain_sec: float = 2.5) -> bool:
+    def _terminate_current_server_child(self, *, graceful_drain_sec: float = 4.0) -> bool:
         """Gracefully drain in-flight requests up to `graceful_drain_sec` before falling back to `TerminateProcess`.
 
         Returns `True` if the child exited cleanly during graceful drain without hard termination.

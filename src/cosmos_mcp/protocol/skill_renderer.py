@@ -7,7 +7,14 @@ from typing import Dict, Iterable, List, Optional, Sequence
 
 from cosmos_mcp.protocol.dispatcher import KernelDispatcher, SafetyBand, ToolSpec
 from cosmos_mcp.protocol.ergonomics import find_directory_rule_doc
-from cosmos_mcp.core.config import LiveRuntimePolicy, PRODUCT_VERSION, normalize_prefix
+from cosmos_mcp.core.config import (
+    DEFAULT_PROJECT_RULES_MODE,
+    LiveRuntimePolicy,
+    PRODUCT_VERSION,
+    normalize_prefix,
+    normalize_project_rules_mode,
+    resolve_env_project_rules_mode,
+)
 
 _TIER_NAME_ZH: Dict[str, str] = {
     "tier1_readonly": "L1 只读浏览档",
@@ -30,7 +37,7 @@ def _format_action_clause_zh(spec: ToolSpec, *, tier_allow_edit: bool) -> str:
     if actions:
         joined = "、".join(f'`{spec.action_param}="{a}"`' for a in actions)
         return f"（支持 {joined}）"
-    params = [p for p in spec.parameter_names() if p != "caller"][:4]
+    params = [p for p in spec.parameter_names() if p not in ("caller", "session_id")][:4]
     if params:
         return "（参数：" + "、".join(f"`{p}`" for p in params) + "）"
     return ""
@@ -41,7 +48,7 @@ def _format_action_clause_en(spec: ToolSpec, *, tier_allow_edit: bool) -> str:
     if actions:
         joined = ", ".join(f'`{spec.action_param}="{a}"`' for a in actions)
         return f" (supports {joined})"
-    params = [p for p in spec.parameter_names() if p != "caller"][:4]
+    params = [p for p in spec.parameter_names() if p not in ("caller", "session_id")][:4]
     if params:
         return " (params: " + ", ".join(f"`{p}`" for p in params) + ")"
     return ""
@@ -219,24 +226,62 @@ def build_server_instructions(
                 f"tutorials/Cloudflare/Studio setup & opening local config UI via {p}get_status(guide='cloudflare'|'permissions'|'all', open_page='gateways'|'studio'|'tutorials')"
             )
 
-    env_air = (
-        os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-        or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
-        or ""
-    ).strip()
-    auto_rules_on = (
-        env_air.lower() not in ("0", "false", "no", "off")
-        if env_air
-        else bool(getattr(pol, "auto_inject_project_rules", True))
-    )
-    if auto_rules_on and pol.workspace_roots:
+    env_rm = resolve_env_project_rules_mode()
+    if env_rm is not None:
+        rules_mode = env_rm
+    elif hasattr(pol, "project_rules_mode"):
+        rules_mode = normalize_project_rules_mode(getattr(pol, "project_rules_mode", DEFAULT_PROJECT_RULES_MODE))
+    elif hasattr(pol, "auto_inject_project_rules"):
+        rules_mode = "auto" if bool(getattr(pol, "auto_inject_project_rules", False)) else "off"
+    else:
+        rules_mode = DEFAULT_PROJECT_RULES_MODE
+
+    if rules_mode != "off" and pol.workspace_roots:
         primary_ws = Path(pol.workspace_roots[0])
         guard_obj = getattr(pol, "guard", None)
-        rule_doc = find_directory_rule_doc(primary_ws, guard=guard_obj)
-        if rule_doc is not None:
-            clauses.append(
-                f"project rules ({rule_doc.name}) present in primary workspace and auto-injected once per session"
-            )
+        ws_roots_list = [Path(r) for r in pol.workspace_roots]
+        ws_norms = set()
+        for r_item in ws_roots_list:
+            try:
+                ws_norms.add(os.path.normcase(str(r_item.resolve())).rstrip("\\/"))
+            except OSError:
+                pass
+        rule_doc = find_directory_rule_doc(
+            primary_ws,
+            guard=guard_obj,
+            explicit_ws_norms=ws_norms,
+            ws_roots=ws_roots_list,
+            restrict_to_ws=bool(getattr(pol, "restrict_to_workspace", True)),
+            project_root=primary_ws,
+        )
+        if rules_mode == "auto":
+            if rule_doc is not None:
+                reload_hint = (
+                    f"; only call {p}get_status(rules_path='<dir>') if compacted, on _project_instructions_ref, or to inspect a directory rule tree"
+                    if "get_status" in by_name
+                    else ""
+                )
+                clauses.append(
+                    f"project rules ({rule_doc.name}) auto-inject once on first touch (no need to pre-call){reload_hint}"
+                )
+            elif "get_status" in by_name:
+                clauses.append(
+                    f"project rules auto-inject once on first touch (no need to pre-call); only call {p}get_status(rules_path='<dir>') if compacted, on _project_instructions_ref, or to inspect a directory rule tree"
+                )
+        elif rules_mode == "hint":
+            rule_label = rule_doc.name if rule_doc is not None else "AGENTS.md/CLAUDE.md"
+            if "get_status" in by_name and "read_file" in by_name:
+                clauses.append(
+                    f"load project rules ({rule_label}) on demand via {p}get_status(rules_path='<dir>') or {p}read_file before editing unfamiliar repos"
+                )
+            elif "get_status" in by_name:
+                clauses.append(
+                    f"load project rules ({rule_label}) on demand via {p}get_status(rules_path='<dir>') before editing unfamiliar repos"
+                )
+            elif "read_file" in by_name:
+                clauses.append(
+                    f"load project rules ({rule_label}) on demand via {p}read_file before editing unfamiliar repos"
+                )
 
     if not clauses:
         return header

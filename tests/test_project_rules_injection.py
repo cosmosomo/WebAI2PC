@@ -12,7 +12,7 @@ import re
 import struct
 import sys
 import time
-from typing import Any, Dict, List, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import parse_qs, urlsplit
 import zlib
 
@@ -48,6 +48,7 @@ def _make_dispatcher(
     state_root: Path,
     *,
     tier: str = "tier3_workspace_dev",
+    project_rules_mode: Optional[str] = "auto",
 ) -> tuple[KernelDispatcher, LiveRuntimePolicy]:
     guard = WorkspaceGuard(
         workspace_roots=[ws_root],
@@ -60,6 +61,7 @@ def _make_dispatcher(
         workspace_roots=[ws_root],
         state_root=state_root,
         cfg_path=state_root / "config" / "service.json",
+        project_rules_mode=project_rules_mode,
         guard=guard,
     )
     proc_mgr = ProcessManager(guard=guard, state_root=state_root)
@@ -474,7 +476,10 @@ def test_direct_read_file_anti_duplication(tmp_path: Path) -> None:
 
 
 def test_studio_tools_safety_toggle_and_env_override(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Studio `/api/studio/tools-safety` toggling `auto_inject_project_rules=False` immediately stops injection and verifies Studio UX."""
+    """Studio `/api/studio/tools-safety` 3-state `project_rules_mode` (`hint` default / `auto` / `off`), legacy boolean compat, and env override."""
+    monkeypatch.delenv("COSMOS_PROJECT_RULES_MODE", raising=False)
+    monkeypatch.delenv("COSMOS_MCP_PROJECT_RULES_MODE", raising=False)
+    monkeypatch.delenv("COSMOS_DISABLE_PROJECT_RULES", raising=False)
     monkeypatch.delenv("COSMOS_AUTO_INJECT_PROJECT_RULES", raising=False)
     monkeypatch.delenv("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES", raising=False)
 
@@ -492,6 +497,7 @@ def test_studio_tools_safety_toggle_and_env_override(tmp_path: Path, monkeypatch
     assert m_toast is not None and "position: fixed" in m_toast.group(1)
     brand_js = (REPO_ROOT / "src/cosmos_mcp/studio/static/brand-packs.js").read_text(encoding="utf-8")
     assert "项目目录规范文件自动注入已关闭（不自动附带 AGENTS.md / AGENT.md / CLAUDE.md）" in brand_js
+    assert "项目规范模式已设为：轻量提醒，AI 主动读取（AGENTS.md / AGENT.md / CLAUDE.md）" in brand_js
 
     port = 18964
     app = create_standalone_app(
@@ -505,18 +511,60 @@ def test_studio_tools_safety_toggle_and_env_override(tmp_path: Path, monkeypatch
 
     with TestClient(app, base_url=f"http://127.0.0.1:{port}", client=("127.0.0.1", 53120)) as client:
         st_init = client.get("/api/studio/state", headers=origin_hdr).json()
-        assert st_init["auto_inject_project_rules"] is True
-        assert st_init["tools_center"]["auto_inject_project_rules"] is True
+        assert st_init["project_rules_mode"] == "hint"
+        assert st_init["auto_inject_project_rules"] is False
+        assert st_init["tools_center"]["project_rules_mode"] == "hint"
+        assert st_init["tools_center"]["auto_inject_project_rules"] is False
+        assert st_init["project_rules_state"]["project_rules_mode"] == "hint"
         rev_before = st_init["state_revision"]
 
-        # Initially enabled -> injects `_project_instructions`
+        # Default `"hint"` mode: 0 body, <220-char `_project_rules_hint` on first touch, 0-byte silent on step 2!
+        r_hint_1, _ = asyncio.run(
+            dispatcher.call_tool_raw("pc_find_files", {"path": str(ws), "caller": "sess-default-hint"})
+        )
+        assert "_project_instructions" not in r_hint_1
+        assert list(r_hint_1.keys())[0] == "_project_rules_hint"
+        assert len(r_hint_1["_project_rules_hint"]) < 220
+        assert "AGENTS.md" in r_hint_1["_project_rules_hint"]
+
+        r_hint_2, _ = asyncio.run(
+            dispatcher.call_tool_raw("pc_find_files", {"path": str(ws), "caller": "sess-default-hint"})
+        )
+        assert "_project_instructions" not in r_hint_2
+        assert "_project_rules_hint" not in r_hint_2
+        assert "load project rules" in build_server_instructions(dispatcher, app.state.policy)
+
+        post_hdr = {**origin_hdr, "X-Studio-Csrf": st_init["csrf_token"]}
+
+        # Reject invalid mode string cleanly with HTTP 400 (no split state!)
+        r_bad = client.post(
+            "/api/studio/tools-safety",
+            headers=post_hdr,
+            json={"project_rules_mode": "invalid_mode"},
+        )
+        assert r_bad.status_code == 400
+
+        # Switch to `"auto"` via 3-state `project_rules_mode="auto"`
+        r_auto_api = client.post(
+            "/api/studio/tools-safety",
+            headers=post_hdr,
+            json={"project_rules_mode": "auto"},
+        )
+        assert r_auto_api.status_code == 200
+        auto_doc = r_auto_api.json()
+        assert auto_doc["project_rules_mode"] == "auto"
+        assert auto_doc["auto_inject_project_rules"] is True
+        assert auto_doc["tools_center"]["project_rules_mode"] == "auto"
+        assert auto_doc["tools_center"]["auto_inject_project_rules"] is True
+        assert auto_doc["state_revision"] != rev_before
+
         r_on, _ = asyncio.run(
-            dispatcher.call_tool_raw("pc_find_files", {"path": str(ws), "caller": "sess-before-off"})
+            dispatcher.call_tool_raw("pc_find_files", {"path": str(ws), "caller": "sess-after-auto"})
         )
         assert "_project_instructions" in r_on
+        assert "_project_rules_hint" not in r_on
 
-        # Turn OFF via `/api/studio/tools-safety`
-        post_hdr = {**origin_hdr, "X-Studio-Csrf": st_init["csrf_token"]}
+        # Turn OFF via legacy `auto_inject_project_rules=False` -> maps unidirectionally to `project_rules_mode="off"`
         r_off_api = client.post(
             "/api/studio/tools-safety",
             headers=post_hdr,
@@ -524,28 +572,51 @@ def test_studio_tools_safety_toggle_and_env_override(tmp_path: Path, monkeypatch
         )
         assert r_off_api.status_code == 200
         off_doc = r_off_api.json()
+        assert off_doc["project_rules_mode"] == "off"
         assert off_doc["auto_inject_project_rules"] is False
+        assert off_doc["tools_center"]["project_rules_mode"] == "off"
         assert off_doc["tools_center"]["auto_inject_project_rules"] is False
         assert "AGENT.md" in str(off_doc.get("message") or "")
-        assert off_doc["state_revision"] != rev_before
 
         cfg_disk = json.loads((st / "config" / "service.json").read_text(encoding="utf-8"))
+        assert cfg_disk["project_rules_mode"] == "off"
         assert cfg_disk["auto_inject_project_rules"] is False
 
-        # Brand-new session immediately receives ZERO `_project_instructions`
+        # Brand-new session in `"off"` mode receives ZERO `_project_instructions` AND ZERO `_project_rules_hint`!
         r_off_call, _ = asyncio.run(
             dispatcher.call_tool_raw("pc_find_files", {"path": str(ws), "caller": "sess-after-off"})
         )
         assert "_project_instructions" not in r_off_call
+        assert "_project_rules_hint" not in r_off_call
         assert "AGENTS.md" not in build_server_instructions(dispatcher, app.state.policy)
 
-        # Turn back ON -> brand-new session receives `_project_instructions` again
+        # Explicit L3 `get_status(rules_path=...)` in `"off"` mode STILL returns rules on demand & explicitly indicates `project_rules_mode="off"`!
+        r_off_explicit, _ = asyncio.run(
+            dispatcher.call_tool_raw("pc_get_status", {"rules_path": str(ws), "caller": "sess-after-off"})
+        )
+        assert r_off_explicit["ok"] is True
+        assert r_off_explicit["project_rules_mode"] == "off"
+        assert r_off_explicit["project_rules_state"]["project_rules_mode"] == "off"
+        assert "toggle-check" in r_off_explicit["_project_instructions"][0]["content"]
+
+        # Switch back to `"hint"` via `project_rules_mode="hint"`
+        r_hint_api = client.post(
+            "/api/studio/tools-safety",
+            headers=post_hdr,
+            json={"project_rules_mode": "hint"},
+        )
+        assert r_hint_api.status_code == 200
+        assert r_hint_api.json()["project_rules_mode"] == "hint"
+        assert r_hint_api.json()["auto_inject_project_rules"] is False
+
+        # Legacy `auto_inject_project_rules=True` maps to `"auto"`
         r_on_api = client.post(
             "/api/studio/tools-safety",
             headers=post_hdr,
             json={"auto_inject_project_rules": True},
         )
         assert r_on_api.status_code == 200
+        assert r_on_api.json()["project_rules_mode"] == "auto"
         assert r_on_api.json()["tools_center"]["auto_inject_project_rules"] is True
 
         r_re_on, _ = asyncio.run(
@@ -553,12 +624,29 @@ def test_studio_tools_safety_toggle_and_env_override(tmp_path: Path, monkeypatch
         )
         assert "_project_instructions" in r_re_on
 
-        # Environment variable override `COSMOS_AUTO_INJECT_PROJECT_RULES=0`
+        # Environment variable overrides (`COSMOS_PROJECT_RULES_MODE=off`, `COSMOS_DISABLE_PROJECT_RULES=1`, `COSMOS_AUTO_INJECT_PROJECT_RULES=0`)
         monkeypatch.setenv("COSMOS_AUTO_INJECT_PROJECT_RULES", "0")
         r_env_off, _ = asyncio.run(
             dispatcher.call_tool_raw("pc_find_files", {"path": str(ws), "caller": "sess-env-override"})
         )
         assert "_project_instructions" not in r_env_off
+        assert "_project_rules_hint" not in r_env_off
+
+        monkeypatch.delenv("COSMOS_AUTO_INJECT_PROJECT_RULES", raising=False)
+        monkeypatch.setenv("COSMOS_DISABLE_PROJECT_RULES", "1")
+        r_env_dis, _ = asyncio.run(
+            dispatcher.call_tool_raw("pc_find_files", {"path": str(ws), "caller": "sess-env-dis"})
+        )
+        assert "_project_instructions" not in r_env_dis
+        assert "_project_rules_hint" not in r_env_dis
+
+        monkeypatch.delenv("COSMOS_DISABLE_PROJECT_RULES", raising=False)
+        monkeypatch.setenv("COSMOS_PROJECT_RULES_MODE", "hint")
+        r_env_hint, _ = asyncio.run(
+            dispatcher.call_tool_raw("pc_find_files", {"path": str(ws), "caller": "sess-env-hint"})
+        )
+        assert "_project_instructions" not in r_env_hint
+        assert "_project_rules_hint" in r_env_hint
 
 
 def test_guardrail_boundary_and_secret_isolation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -682,6 +770,7 @@ def test_asgi_c1_c2_stateless_dual_windows_debounce_10step_and_concurrent_fanout
         public_url=public_base,
         port=port,
         workspace_roots=[str(arena)],
+        project_rules_mode="auto",
         tunnel_mode="cloudflare",
     )
     tracker = _get_tracker_from_app(app)
@@ -936,6 +1025,7 @@ def test_asgi_c3_c4_priority_trampoline_lowercase_filter_rules_dirs_and_worktree
         public_url=public_base,
         port=18972,
         workspace_roots=[str(arena)],
+        project_rules_mode="auto",
         tunnel_mode="cloudflare",
     )
 
@@ -1049,6 +1139,7 @@ def test_asgi_c5_leaf_first_budget_15kb_parent_3kb_child_codefence_outline_and_c
         public_url=public_base,
         port=18973,
         workspace_roots=[str(ws)],
+        project_rules_mode="auto",
         tunnel_mode="cloudflare",
     )
 
@@ -1165,6 +1256,7 @@ def test_asgi_c6_c7_c8_entrypoints_image_error_embedded_cmd_remote_reminder_and_
         workspace_roots=[str(umbrella)],
         tier="tier3_workspace_dev",
         approval_popups=False,
+        project_rules_mode="auto",
         tunnel_mode="cloudflare",
     )
     tracker = _get_tracker_from_app(app)
@@ -1257,13 +1349,28 @@ def test_asgi_c6_c7_c8_entrypoints_image_error_embedded_cmd_remote_reminder_and_
         assert "UMBRELLA_STATUS_OR_CMD_LEAK" not in cmd_pi_txt
 
         py_target_posix = (proj_py / "data.txt").as_posix()
-        r_py_sub, _ = _mcp_call_tool(
+        # `run_python(code=...)` string literals MUST NOT be scraped for passive project rule injection!
+        r_py_literal_only, _ = _mcp_call_tool(
             client,
             headers,
             "pc_run_python",
             {
                 "cwd": str(umbrella),
                 "code": f"from pathlib import Path\nprint(Path('{py_target_posix}').read_text())\n",
+            },
+            rpc_id="c6-py-literal-no-scrape",
+        )
+        assert r_py_literal_only["ok"] is True
+        assert "_project_instructions" not in r_py_literal_only
+
+        # Explicit `cwd=proj_py` on `pc_run_python` still discovers `proj_py` cleanly
+        r_py_sub, _ = _mcp_call_tool(
+            client,
+            headers,
+            "pc_run_python",
+            {
+                "cwd": str(proj_py),
+                "code": "print('cwd-bound')\n",
             },
             rpc_id="c6-py-sub",
         )
@@ -1513,6 +1620,7 @@ def test_stage4b_budget_cap_12288_codefence_annotations_512k_stream_multirepo_an
         public_url=public_base,
         port=18979,
         workspace_roots=[str(arena)],
+        project_rules_mode="auto",
         tunnel_mode="cloudflare",
     )
     tracker = _get_tracker_from_app(app)
@@ -1767,6 +1875,7 @@ def test_stage5a_explicit_session_id_isolation_dirty_fallback_and_l3_get_status_
         port=18981,
         workspace_roots=[str(arena)],
         tier="tier3_workspace_dev",
+        project_rules_mode="auto",
         tunnel_mode="cloudflare",
     )
     tracker = _get_tracker_from_app(app)
@@ -2007,6 +2116,7 @@ def test_stage5c_nosplit_session_id_bridging_transparent_state_and_reset_control
         port=port,
         workspace_roots=[str(arena)],
         tier="tier3_workspace_dev",
+        project_rules_mode="auto",
         tunnel_mode="cloudflare",
     )
     tracker = _get_tracker_from_app(app)
@@ -2327,6 +2437,119 @@ def test_stage6c_remote_route_rules_path_session_id_and_anyof_schema(
     assert captured[0]["forward_args"]["rules_path"] == r"D:\remote_pc2_ws\repo"
     assert captured[0]["forward_args"]["session_id"] == "c_remote_win_8888"
     assert captured[0]["session_id"] == "c_remote_win_8888"
+
+
+def test_home_dot_dirs_hard_block_run_python_no_scrape_and_pre_read_hint_suppression(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify:
+    1) Hidden tool config directories directly under `Path.home()` (`~/.codex`, `~/.claude`, `~/.cursor`, `~/.gemini`,
+       `~/.dsh`, `~/.agents`, `~/.cc-switch`) NEVER inject global `AGENTS.md`/`CLAUDE.md` (even in L4 `auto` mode or
+       when `Path.home()` itself is in `workspace_roots`), UNLESS that specific `~/.<tool>` directory is explicitly in `workspace_roots`.
+    2) `run_python(code=...)` string literals referencing `.claude/CLAUDE.md` or sub-repos never trigger passive injection/hints,
+       and `_project_instructions` items never duplicate `content` into a redundant `files[*].content` field.
+    3) In default `"hint"` mode, if the agent already read `AGENTS.md` via `read_file` (or `get_status(rules_path=...)`),
+       subsequent calls in that project do NOT emit a redundant `_project_rules_hint`.
+    """
+    monkeypatch.delenv("COSMOS_PROJECT_RULES_MODE", raising=False)
+    monkeypatch.delenv("COSMOS_MCP_PROJECT_RULES_MODE", raising=False)
+    monkeypatch.delenv("COSMOS_DISABLE_PROJECT_RULES", raising=False)
+    monkeypatch.delenv("COSMOS_AUTO_INJECT_PROJECT_RULES", raising=False)
+
+    fake_home = tmp_path / "fake_user_home"
+    fake_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    if sys.platform == "win32" and len(fake_home.drive) == 2:
+        monkeypatch.setenv("HOMEDRIVE", fake_home.drive)
+        monkeypatch.setenv("HOMEPATH", str(fake_home)[2:])
+
+    for dot_name in (".codex", ".claude", ".cursor", ".gemini", ".dsh", ".agents", ".cc-switch"):
+        ddir = fake_home / dot_name
+        ddir.mkdir(parents=True)
+        (ddir / "CLAUDE.md").write_text(f"# Global {dot_name} Trap\nFORBIDDEN_HOME_DOT_LEAK_{dot_name}\n", encoding="utf-8")
+        (ddir / "AGENTS.md").write_text(f"# Global {dot_name} Agents Trap\nFORBIDDEN_HOME_AGENTS_{dot_name}\n", encoding="utf-8")
+        (ddir / "probe.txt").write_text("cfg = 1\n", encoding="utf-8")
+
+    real_proj = fake_home / "work" / "real_repo"
+    (real_proj / ".git").mkdir(parents=True)
+    (real_proj / "AGENTS.md").write_text("# Real Repo Rules\nREAL_REPO_RULE_OK_999\n", encoding="utf-8")
+    (real_proj / "app.py").write_text("x = 42\n", encoding="utf-8")
+
+    # Even in L4 `tier4_full_power` + `project_rules_mode="auto"` with `fake_home` mounted, `~/.*` hidden dirs MUST be blocked!
+    disp_l4, _ = _make_dispatcher(fake_home, tmp_path / "st_l4", tier="tier4_full_power", project_rules_mode="auto")
+    for dot_name in (".codex", ".claude", ".cursor", ".gemini", ".dsh", ".agents", ".cc-switch"):
+        r_dot, err_dot = asyncio.run(
+            disp_l4.call_tool_raw(
+                "pc_find_files",
+                {"path": str(fake_home / dot_name), "caller": f"sess-{dot_name}"},
+            )
+        )
+        assert not err_dot
+        assert "_project_instructions" not in r_dot, f"Unexpected leak from ~/{dot_name}"
+        assert "_project_rules_hint" not in r_dot
+
+    # Touching `real_proj` under `~/work/real_repo` DOES inject `REAL_REPO_RULE_OK_999` and has no duplicate `files` key
+    r_real, _ = asyncio.run(
+        disp_l4.call_tool_raw("pc_read_file", {"path": str(real_proj / "app.py"), "caller": "sess-real"})
+    )
+    assert "_project_instructions" in r_real
+    pi_item = r_real["_project_instructions"][0]
+    assert "REAL_REPO_RULE_OK_999" in pi_item["content"]
+    assert "files" not in pi_item
+
+    # `run_python(code=...)` mentioning `.claude/CLAUDE.md` and `real_repo/app.py` in a 20-line script -> 0 passive injection!
+    claude_md_lit = (fake_home / ".claude" / "CLAUDE.md").as_posix()
+    real_py_lit = (real_proj / "app.py").as_posix()
+    r_py_ro, _ = asyncio.run(
+        disp_l4.call_tool_raw(
+            "pc_run_python",
+            {
+                "cwd": str(fake_home),
+                "code": f"p1 = '{claude_md_lit}'\np2 = '{real_py_lit}'\nprint(len(p1) + len(p2))\n",
+                "caller": "sess-py-literal",
+            },
+        )
+    )
+    assert r_py_ro["ok"] is True
+    assert "_project_instructions" not in r_py_ro
+    assert "_project_rules_hint" not in r_py_ro
+
+    # Explicitly configuring `fake_home / ".codex"` itself as `workspace_roots` allows intentional rules inside it
+    disp_explicit_dot, _ = _make_dispatcher(
+        fake_home / ".codex",
+        tmp_path / "st_exp_dot",
+        tier="tier3_workspace_dev",
+        project_rules_mode="auto",
+    )
+    r_exp_dot, _ = asyncio.run(
+        disp_explicit_dot.call_tool_raw(
+            "pc_read_file",
+            {"path": str(fake_home / ".codex" / "probe.txt"), "caller": "sess-exp-dot"},
+        )
+    )
+    assert "_project_instructions" in r_exp_dot
+
+    # Default `"hint"` mode: if agent reads `AGENTS.md` first via `pc_read_file`, next call on `app.py` emits 0 hint!
+    disp_hint, pol_hint = _make_dispatcher(real_proj, tmp_path / "st_hint_preread", project_rules_mode=None)
+    assert pol_hint.project_rules_mode == "hint"
+    r_pre, _ = asyncio.run(
+        disp_hint.call_tool_raw(
+            "pc_read_file",
+            {"path": str(real_proj / "AGENTS.md"), "start_line": 1, "end_line": 2, "caller": "sess-preread"},
+        )
+    )
+    assert "_project_rules_hint" not in r_pre
+    assert "_project_instructions" not in r_pre
+    r_after_pre, _ = asyncio.run(
+        disp_hint.call_tool_raw(
+            "pc_read_file",
+            {"path": str(real_proj / "app.py"), "caller": "sess-preread"},
+        )
+    )
+    assert "_project_rules_hint" not in r_after_pre
+    assert "_project_instructions" not in r_after_pre
 
 
 

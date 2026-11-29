@@ -44,7 +44,7 @@ from cosmos_mcp.core.path_heal import heal_and_resolve_path, is_link_or_junction
 
 def _prepend_policy_notice_preserving_rules_top(payload: Dict[str, Any], notice: Any) -> Dict[str, Any]:
     top_part: Dict[str, Any] = {}
-    for rk in ("_project_instructions", "ctx_rev", "_project_rules_ref"):
+    for rk in ("_project_instructions", "ctx_rev", "_project_rules_ref", "_project_rules_hint"):
         if rk in payload:
             top_part[rk] = payload[rk]
     rest_part = {k: v for k, v in payload.items() if k not in top_part}
@@ -698,7 +698,16 @@ class KernelDispatcher:
             if isinstance(node, dict):
                 out: Dict[str, Any] = {}
                 for k, v in node.items():
-                    if k in ("error", "stderr", "hint", "suggestion", "diagnostic", "stdout", "_loop_guard_warning"):
+                    if k in (
+                        "error",
+                        "stderr",
+                        "hint",
+                        "suggestion",
+                        "diagnostic",
+                        "stdout",
+                        "_loop_guard_warning",
+                        "_project_rules_hint",
+                    ):
                         out[k] = _walk(v)
                     elif k == "_project_rules_ref" and isinstance(v, dict):
                         ref_cp = dict(v)

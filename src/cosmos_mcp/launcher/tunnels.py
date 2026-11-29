@@ -2444,7 +2444,10 @@ def probe_public_healthz_end_to_end(
                 try:
                     with op_cand.open(fresh_req, timeout=per_try_timeout) as resp:
                         code = int(getattr(resp, "status", 200))
-                        raw = resp.read(65536)
+                        try:
+                            raw = resp.read(65536)
+                        except TypeError:
+                            raw = resp.read()[:65536]
                     last_ue = None
                     proxy_gateway_http_err = None
                     break

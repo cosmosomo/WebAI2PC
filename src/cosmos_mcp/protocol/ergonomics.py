@@ -24,6 +24,12 @@ import threading
 import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
+from cosmos_mcp.core.config import (
+    DEFAULT_PROJECT_RULES_MODE,
+    normalize_project_rules_mode,
+    parse_bool_flag,
+    resolve_env_project_rules_mode,
+)
 from cosmos_mcp.core.contracts import ExecutionHook, SafetyBand, ToolCallContext
 from cosmos_mcp.core.fs_io import check_office_or_os_file_lock
 from cosmos_mcp.core.fs_tx import find_office_temp_lock_file
@@ -460,6 +466,17 @@ def _is_valid_rule_candidate(
         if not _is_path_within_roots(real_p, sym_bounds):
             return False
 
+    eff_ws_norms = explicit_ws_norms
+    if eff_ws_norms is None and eff_roots:
+        eff_ws_norms = set()
+        for rt in eff_roots:
+            try:
+                eff_ws_norms.add(_norm_clean_path(_clean_resolved_path(rt)))
+            except OSError:
+                pass
+    if _is_unmounted_home_dot_dir(real_p, eff_ws_norms) or _is_unmounted_home_dot_dir(dir_path, eff_ws_norms):
+        return False
+
     if raw_entry_name in PROJECT_RULE_CANONICAL_NAMES:
         return True
 
@@ -471,14 +488,6 @@ def _is_valid_rule_candidate(
         d_norm = _norm_clean_path(_clean_resolved_path(dir_path))
     except OSError:
         return False
-    eff_ws_norms = explicit_ws_norms
-    if eff_ws_norms is None and eff_roots:
-        eff_ws_norms = set()
-        for rt in eff_roots:
-            try:
-                eff_ws_norms.add(_norm_clean_path(_clean_resolved_path(rt)))
-            except OSError:
-                pass
     is_explicit_ws = bool(eff_ws_norms and d_norm in eff_ws_norms)
     if not (_has_git_marker(dir_path) or is_explicit_ws):
         return False
@@ -1070,8 +1079,38 @@ def _format_rule_doc_item(
     }
 
 
+def _is_unmounted_home_dot_dir(target_path: Path, explicit_ws_norms: Optional[Set[str]] = None) -> bool:
+    """Block hidden tool-config directories directly under `Path.home()` (`~/.*`, e.g. `~/.codex`, `~/.claude`, `~/.cursor`, `~/.gemini`, `~/.dsh`, `~/.agents`, `~/.cc-switch`) unless explicitly configured in `workspace_roots`."""
+    try:
+        resolved = _clean_resolved_path(target_path)
+    except OSError:
+        resolved = Path(_strip_win_ext_prefix(str(target_path)))
+    d_norm = _norm_clean_path(resolved)
+    if not d_norm:
+        return False
+    try:
+        home_p = _clean_resolved_path(Path.home())
+        home_norm = _norm_clean_path(home_p)
+    except Exception:
+        home_norm = ""
+    if not home_norm:
+        return False
+    sep = os.sep
+    if not d_norm.startswith(home_norm + sep):
+        return False
+    rest = d_norm[len(home_norm) + len(sep) :]
+    first_seg = rest.split(sep, 1)[0]
+    if not first_seg.startswith(".") or first_seg in (".", ".."):
+        return False
+    dot_root_norm = home_norm + sep + first_seg
+    ws_set = explicit_ws_norms or set()
+    if any(w == dot_root_norm or w.startswith(dot_root_norm + sep) for w in ws_set):
+        return False
+    return True
+
+
 def _is_unsafe_climb_boundary(dir_path: Path, explicit_ws_norms: Set[str]) -> bool:
-    """Block climbing into bare drive/FS roots (`C:\\` / `/`) or unmounted `Path.home()` / `~/.dsh`."""
+    """Block climbing into bare drive/FS roots (`C:\\` / `/`) or unmounted `Path.home()` / `~/.*`."""
     try:
         resolved = _clean_resolved_path(dir_path)
     except OSError:
@@ -1081,10 +1120,11 @@ def _is_unsafe_climb_boundary(dir_path: Path, explicit_ws_norms: Set[str]) -> bo
     d_norm = _norm_clean_path(resolved)
     if not d_norm:
         return True
+    if _is_unmounted_home_dot_dir(resolved, explicit_ws_norms):
+        return True
     try:
         home_p = _clean_resolved_path(Path.home())
         home_norm = _norm_clean_path(home_p)
-        dsh_norm = _norm_clean_path(home_p / ".dsh")
         users_parent_norm = (
             _norm_clean_path(home_p.parent)
             if home_p.parent != home_p
@@ -1092,13 +1132,8 @@ def _is_unsafe_climb_boundary(dir_path: Path, explicit_ws_norms: Set[str]) -> bo
         )
     except Exception:
         home_norm = ""
-        dsh_norm = ""
         users_parent_norm = ""
 
-    sep = os.sep
-    if dsh_norm and (d_norm == dsh_norm or d_norm.startswith(dsh_norm + sep)):
-        if not any(w == dsh_norm or w.startswith(dsh_norm + sep) for w in explicit_ws_norms):
-            return True
     if home_norm and d_norm == home_norm and home_norm not in explicit_ws_norms:
         return True
     if users_parent_norm and d_norm == users_parent_norm and users_parent_norm not in explicit_ws_norms:
@@ -1513,10 +1548,11 @@ def _parse_reset_rules_cache_arg(raw: Any) -> Tuple[bool, bool]:
     return (True, False)
 
 
-_TOP_RULES_BUNDLE_KEYS: Tuple[str, ...] = ("_project_instructions", "ctx_rev", "_project_rules_ref")
+_TOP_RULES_BUNDLE_KEYS: Tuple[str, ...] = ("_project_instructions", "_project_rules_hint", "ctx_rev", "_project_rules_ref")
 _ALL_RULES_SIDEBAND_KEYS: frozenset[str] = frozenset(
     {
         "_project_instructions",
+        "_project_rules_hint",
         "ctx_rev",
         "_project_rules_ref",
         "_project_instructions_ref",
@@ -1639,15 +1675,9 @@ class SessionSidebandTracker(ExecutionHook):
         session_key: str = "",
         caller: str = "",
     ) -> Dict[str, Any]:
-        """Return a lightweight, read-only snapshot of project rules toggle, tracked sessions, and cached docs."""
-        enabled, _ = self._is_auto_inject_rules_enabled()
-        if policy is not None and not (
-            os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-            or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
-            or os.environ.get("COSMOS_DISABLE_PROJECT_RULES")
-        ):
-            if hasattr(policy, "auto_inject_project_rules"):
-                enabled = bool(getattr(policy, "auto_inject_project_rules", enabled))
+        """Return a lightweight, read-only snapshot of `project_rules_mode`, tracked sessions, and cached docs."""
+        mode, _ = self._get_project_rules_mode(policy=policy)
+        enabled = mode == "auto"
 
         raw_sk = (session_key or "").strip()
         norm_caller = _normalize_explicit_session_id(caller)
@@ -1707,6 +1737,7 @@ class SessionSidebandTracker(ExecutionHook):
             doc_cache_entries = len(_RULE_DOC_CACHE)
 
         snap: Dict[str, Any] = {
+            "project_rules_mode": mode,
             "auto_inject_project_rules": bool(enabled),
             "tracked_sessions_count": tracked_sessions,
             "tracked_rules_count": total_tracked_rules,
@@ -2261,6 +2292,7 @@ class SessionSidebandTracker(ExecutionHook):
                             "rules_path": explicit_res["rules_path"],
                             "rules_found": True,
                             "rules_count": explicit_res["rules_count"],
+                            "project_rules_mode": explicit_res.get("project_rules_mode", DEFAULT_PROJECT_RULES_MODE),
                         }
                     else:
                         enriched = {
@@ -2269,6 +2301,7 @@ class SessionSidebandTracker(ExecutionHook):
                             "rules_found": False,
                             "rules_count": 0,
                             "rules_message": explicit_res.get("message", ""),
+                            "project_rules_mode": explicit_res.get("project_rules_mode", DEFAULT_PROJECT_RULES_MODE),
                         }
                     enriched["project_rules_state"] = self.snapshot_project_rules_state(
                         session_key=session_key if explicit_id else "",
@@ -2528,14 +2561,16 @@ class SessionSidebandTracker(ExecutionHook):
         result: Any,
         duration_ms: float,
     ) -> Any:
-        """Ensure `_project_instructions` / `ctx_rev` / `_project_rules_ref` is top-positioned on `route_mode == 'remote'` calls."""
+        """Ensure `_project_instructions` / `_project_rules_hint` / `ctx_rev` is top-positioned on `route_mode == 'remote'` calls."""
         _ = duration_ms
         if isinstance(result, dict):
-            enabled, _ = self._is_auto_inject_rules_enabled()
-            if not enabled:
+            mode, _ = self._get_project_rules_mode()
+            if mode == "off":
                 if any(k in result for k in _ALL_RULES_SIDEBAND_KEYS):
                     return {k: v for k, v in result.items() if k not in _ALL_RULES_SIDEBAND_KEYS}
                 return result
+            if mode == "hint" and "_project_instructions" in result:
+                result = {k: v for k, v in result.items() if k not in ("_project_instructions", "ctx_rev", "_project_rules_ref")}
             existing_bundle = {k: result[k] for k in _ALL_RULES_SIDEBAND_KEYS if k in result}
             if existing_bundle:
                 rest = {k: v for k, v in result.items() if k not in _ALL_RULES_SIDEBAND_KEYS}
@@ -2568,7 +2603,7 @@ class SessionSidebandTracker(ExecutionHook):
                 return _merge_rules_bundle_top(bundle, result)
         return result
 
-    def _is_auto_inject_rules_enabled(self) -> Tuple[bool, Dict[str, Any]]:
+    def _get_project_rules_mode(self, policy: Optional[Any] = None) -> Tuple[str, Dict[str, Any]]:
         pol_snap: Dict[str, Any] = {}
         if self._policy_getter is not None:
             try:
@@ -2578,29 +2613,34 @@ class SessionSidebandTracker(ExecutionHook):
             except Exception:
                 pol_snap = {}
 
-        dis_raw = (os.environ.get("COSMOS_DISABLE_PROJECT_RULES") or "").strip().lower()
-        if dis_raw in ("1", "true", "yes", "on"):
-            return False, pol_snap
+        env_mode = resolve_env_project_rules_mode()
+        if env_mode is not None:
+            return env_mode, pol_snap
 
-        env_raw = (
-            os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-            or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
-            or ""
-        ).strip()
-        if env_raw:
-            return env_raw.lower() not in ("0", "false", "no", "off"), pol_snap
+        if policy is not None:
+            if hasattr(policy, "project_rules_mode"):
+                return normalize_project_rules_mode(getattr(policy, "project_rules_mode", DEFAULT_PROJECT_RULES_MODE)), pol_snap
+            if hasattr(policy, "auto_inject_project_rules"):
+                return ("auto" if bool(getattr(policy, "auto_inject_project_rules", False)) else "off"), pol_snap
 
-        if "auto_inject_project_rules" in pol_snap:
+        if "project_rules_mode" in pol_snap and pol_snap["project_rules_mode"] is not None:
+            return normalize_project_rules_mode(pol_snap["project_rules_mode"]), pol_snap
+        if "auto_inject_project_rules" in pol_snap and pol_snap["auto_inject_project_rules"] is not None:
             val = pol_snap["auto_inject_project_rules"]
-            if isinstance(val, bool):
-                return val, pol_snap
-            return str(val).strip().lower() not in ("0", "false", "no", "off"), pol_snap
+            return ("auto" if parse_bool_flag(val, default=False) else "off"), pol_snap
 
         eff_pol = self._policy or getattr(self._guard, "policy", None)
-        if eff_pol is not None and hasattr(eff_pol, "auto_inject_project_rules"):
-            return bool(getattr(eff_pol, "auto_inject_project_rules", True)), pol_snap
+        if eff_pol is not None:
+            if hasattr(eff_pol, "project_rules_mode"):
+                return normalize_project_rules_mode(getattr(eff_pol, "project_rules_mode", DEFAULT_PROJECT_RULES_MODE)), pol_snap
+            if hasattr(eff_pol, "auto_inject_project_rules"):
+                return ("auto" if bool(getattr(eff_pol, "auto_inject_project_rules", False)) else "off"), pol_snap
 
-        return True, pol_snap
+        return DEFAULT_PROJECT_RULES_MODE, pol_snap
+
+    def _is_auto_inject_rules_enabled(self) -> Tuple[bool, Dict[str, Any]]:
+        mode, pol_snap = self._get_project_rules_mode()
+        return mode == "auto", pol_snap
 
     def _configured_workspace_roots(self, pol_snap: Dict[str, Any]) -> Tuple[List[Path], Set[str]]:
         raw_candidates: List[Any] = []
@@ -2814,19 +2854,20 @@ class SessionSidebandTracker(ExecutionHook):
             except Exception:
                 base_cwd = primary_ws
 
+        cwd_is_umbrella = False
+        if base_cwd is not None:
+            try:
+                c_norm = os.path.normcase(str(base_cwd.resolve())).rstrip("\\/")
+                cwd_is_umbrella = (c_norm in explicit_ws_norms) and not _has_git_marker(base_cwd)
+            except OSError:
+                cwd_is_umbrella = False
+
         cmd_part = str(ctx.arguments.get("command") or "")
-        code_part = str(ctx.arguments.get("code") or "")
-        if cmd_part or code_part:
-            cwd_is_default_or_umbrella = True
-            if cwd_raw and cwd_raw != "." and base_cwd is not None:
-                try:
-                    c_norm = os.path.normcase(str(base_cwd.resolve())).rstrip("\\/")
-                    cwd_is_default_or_umbrella = (c_norm in explicit_ws_norms) and not _has_git_marker(base_cwd)
-                except OSError:
-                    cwd_is_default_or_umbrella = False
+        if cmd_part.strip():
+            cwd_is_default_or_umbrella = (not cwd_raw or cwd_raw == ".") or cwd_is_umbrella
             if cwd_is_default_or_umbrella:
                 extracted_sub = self._extract_subpaths_from_command_or_code(
-                    f"{cmd_part}\n{code_part}",
+                    cmd_part,
                     base_cwd=base_cwd,
                     ws_roots=ws_roots,
                     explicit_ws_norms=explicit_ws_norms,
@@ -2835,6 +2876,9 @@ class SessionSidebandTracker(ExecutionHook):
                 if extracted_sub:
                     return extracted_sub
 
+        if base in ("run_command", "run_python", "bg_command", "batch_probe") and cwd_is_umbrella:
+            return []
+
         if cwd_raw and cwd_raw != ".":
             return [cwd_raw]
         if resolved_path and resolved_path != ".":
@@ -2842,6 +2886,55 @@ class SessionSidebandTracker(ExecutionHook):
         if primary_ws is not None and (had_dot_target or base in _DEFAULT_WORKSPACE_TARGET_TOOLS):
             return [str(primary_ws)]
         return []
+
+    @staticmethod
+    def _build_first_touch_rules_hint(
+        unseen_docs: Sequence[Tuple[Path, _CachedRuleDoc]],
+        *,
+        prefix: str = "pc",
+        exposed: Optional[Set[str]] = None,
+    ) -> str:
+        eff_p = (prefix or "").strip().rstrip("_")
+        p_tool = f"{eff_p}_" if eff_p else ""
+        clean_paths: List[str] = []
+        for _, doc in unseen_docs:
+            cp = _strip_win_ext_prefix(str(doc.path)).replace("\r", "").replace("\n", "")
+            if cp and cp not in clean_paths:
+                clean_paths.append(cp)
+        if not clean_paths:
+            return ""
+        proj_dir = _strip_win_ext_prefix(str(unseen_docs[0][0])).replace("\r", "").replace("\n", "")
+
+        def _short_tail(raw_s: str, max_len: int = 56) -> str:
+            if len(raw_s) <= max_len:
+                return raw_s
+            p_obj = Path(raw_s)
+            parts = p_obj.parts
+            tail = "/".join(parts[-2:]) if len(parts) >= 2 else p_obj.name
+            s_out = f".../{tail}"
+            return s_out if len(s_out) <= max_len else f".../{p_obj.name}"[:max_len]
+
+        def _render(p_disp: str, d_disp: str) -> str:
+            raw_msg = (
+                f"Project rule file(s) found: {p_disp}. "
+                f"Read and follow them via {p_tool}get_status(rules_path='{d_disp}') or {p_tool}read_file if relevant."
+            )
+            return sanitize_ghost_tool_mentions(raw_msg, exposed, prefix=prefix).replace("\r", " ").replace("\n", " ")
+
+        full_list = ", ".join(clean_paths[:2]) + (f" (+{len(clean_paths) - 2} more)" if len(clean_paths) > 2 else "")
+        cand = _render(full_list, proj_dir or "<dir>")
+        if len(cand) < 220:
+            return cand
+        cand2 = _render(full_list, "<dir>")
+        if len(cand2) < 220:
+            return cand2
+        first_only = clean_paths[0] + (f" (+{len(clean_paths) - 1} more)" if len(clean_paths) > 1 else "")
+        cand3 = _render(first_only, "<dir>")
+        if len(cand3) < 220:
+            return cand3
+        short_first = _short_tail(clean_paths[0], 54) + (f" (+{len(clean_paths) - 1} more)" if len(clean_paths) > 1 else "")
+        cand4 = _render(short_first, "<dir>")
+        return cand4[:218]
 
     @staticmethod
     def _build_lightweight_reminder(doc: _CachedRuleDoc, prefix: str = "pc") -> str:
@@ -3136,7 +3229,7 @@ class SessionSidebandTracker(ExecutionHook):
         Force-returns full project rules (ignoring prior `SEEN` state) while writing fetched `sha256`
         cursors into `SessionSidebandTracker` so subsequent L1 passive calls do not double-inject.
         """
-        _, pol_snap = self._is_auto_inject_rules_enabled()
+        mode_exp, pol_snap = self._get_project_rules_mode()
         eff_prefix = prefix or (self._guard.tool_prefix if self._guard is not None else "pc")
         ws_roots, explicit_ws_norms = self._configured_workspace_roots(pol_snap)
         primary_ws: Optional[Path] = ws_roots[0] if ws_roots else None
@@ -3217,10 +3310,11 @@ class SessionSidebandTracker(ExecutionHook):
                 "rules_path": clean_target_str,
                 "rules_found": False,
                 "rules_count": 0,
+                "project_rules_mode": mode_exp,
                 "message": f"No project rule files (AGENTS.md / CLAUDE.md / .claude/rules) found for `{clean_target_str}`.",
             }
 
-        auto_enabled, _ = self._is_auto_inject_rules_enabled()
+        auto_enabled = mode_exp == "auto"
         rules_rev = _compute_rules_rev(discovered_entries, repo_info_by_norm)
         is_explicit_cid = session_key.startswith("sess:cid:")
         eff_c = "" if is_explicit_cid else (caller or "").strip()
@@ -3283,6 +3377,7 @@ class SessionSidebandTracker(ExecutionHook):
             "rules_path": clean_target_str,
             "rules_found": True,
             "rules_count": len(injected_items),
+            "project_rules_mode": mode_exp,
             "_project_instructions": injected_items,
         }
         if auto_enabled:
@@ -3301,8 +3396,8 @@ class SessionSidebandTracker(ExecutionHook):
         exposed: Optional[Set[str]],
         is_ok: bool = True,
     ) -> Dict[str, Any]:
-        enabled, pol_snap = self._is_auto_inject_rules_enabled()
-        if not enabled:
+        mode, pol_snap = self._get_project_rules_mode()
+        if mode == "off":
             return {}
 
         ws_roots, explicit_ws_norms = self._configured_workspace_roots(pol_snap)
@@ -3356,8 +3451,8 @@ class SessionSidebandTracker(ExecutionHook):
         if is_full_direct_read and first_target_p is not None and first_target_p.exists():
             direct_read_phys = _physical_file_id(first_target_p)
 
-        # Case A & B: Caller explicitly passed non-empty `ctx_rev` -> 100% stateless deterministic resolution!
-        if client_ctx_rev:
+        # Case A & B (`mode == "auto"` ONLY): Caller explicitly passed non-empty `ctx_rev` -> 100% stateless deterministic resolution!
+        if mode == "auto" and client_ctx_rev:
             to_inject_rev: List[Tuple[Path, _CachedRuleDoc]] = []
             with self._lock:
                 now = float(self._clock())
@@ -3593,18 +3688,32 @@ class SessionSidebandTracker(ExecutionHook):
 
             for proj_root, c_doc, _tp in discovered_entries:
                 d_key = c_doc.doc_key
-                if is_full_direct_read and direct_read_phys is not None and c_doc.phys_id == direct_read_phys:
+                clean_doc_p = _strip_win_ext_prefix(str(c_doc.path))
+                norm_doc_p = self._norm_path(clean_doc_p)
+                already_read_in_session = bool(
+                    (is_full_direct_read and direct_read_phys is not None and c_doc.phys_id == direct_read_phys)
+                    or (
+                        mode == "hint"
+                        and norm_doc_p
+                        and (
+                            norm_doc_p in self._session_known_files.get(session_key, set())
+                            or (eff_c and (f"caller:{eff_c}", norm_doc_p) in self._read_timestamps)
+                        )
+                    )
+                )
+                if already_read_in_session:
                     rec_direct = {
                         "sha256": c_doc.sha256_16,
                         "last_inject_ts": 0.0,
-                        "path": _strip_win_ext_prefix(str(c_doc.path)),
+                        "path": clean_doc_p,
                         "name": c_doc.path.name,
                         "top_heading": c_doc.top_heading,
                     }
                     sess_map[d_key] = rec_direct
                     if caller_map is not None:
                         caller_map[d_key] = dict(rec_direct)
-                    direct_read_recorded.append(_strip_win_ext_prefix(str(c_doc.path)))
+                    if is_full_direct_read and direct_read_phys is not None and c_doc.phys_id == direct_read_phys:
+                        direct_read_recorded.append(clean_doc_p)
                     continue
 
                 entry = sess_map.get(d_key)
@@ -3662,33 +3771,31 @@ class SessionSidebandTracker(ExecutionHook):
         for dr_path in direct_read_recorded:
             self.record_read(session_key, eff_c, dr_path)
 
+        if mode == "hint":
+            if not to_inject:
+                return {}
+            hint_str = self._build_first_touch_rules_hint(
+                to_inject,
+                prefix=prefix,
+                exposed=exposed,
+            )
+            return {"_project_rules_hint": hint_str} if hint_str else {}
+
         if not to_inject:
             if is_full_direct_read and direct_read_recorded:
-                return {"ctx_rev": rules_rev}
-            eff_read_tool = f"{prefix}_read_file" if prefix else "read_file"
-            action_msg = sanitize_ghost_tool_mentions(
-                f"If these project rules are not in your current chat context, call {eff_read_tool} on paths before editing",
-                exposed,
-                prefix=prefix,
-            )
-            out_bundle: Dict[str, Any] = {
-                "ctx_rev": rules_rev,
-                "_project_rules_ref": {
-                    "ctx_rev": rules_rev,
-                    "paths": rule_paths,
-                    "action_if_unseen": action_msg,
-                },
-            }
+                return {}
             if burst_refs:
-                out_bundle["_project_instructions_ref"] = burst_refs
                 raw_ref_hint = (
                     f"Rules auto-loaded once on first touch; only call {prefix}_get_status(rules_path='<dir>') "
                     "if compacted or needing full rules."
                 )
-                out_bundle["_project_instructions_hint"] = sanitize_ghost_tool_mentions(raw_ref_hint, exposed, prefix=prefix)
-            elif reminder_text:
-                out_bundle["_project_instructions_reminder"] = reminder_text
-            return out_bundle
+                return {
+                    "_project_instructions_ref": burst_refs,
+                    "_project_instructions_hint": sanitize_ghost_tool_mentions(raw_ref_hint, exposed, prefix=prefix),
+                }
+            if reminder_text:
+                return {"_project_instructions_reminder": reminder_text}
+            return {}
 
         injected_items = self._format_injected_rule_items(
             to_inject,

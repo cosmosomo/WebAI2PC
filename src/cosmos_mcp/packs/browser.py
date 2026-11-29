@@ -59,6 +59,7 @@ from cosmos_mcp.core.net_power import (
     DnsResolverFn,
     StdlibWebSocketClient,
     detect_configured_proxy,
+    http_request,
     validate_public_http_url,
     validate_public_url,
 )
@@ -1679,15 +1680,13 @@ class _HeadlessCdpPage:
                 timeout=3.0,
                 record_events=False,
             )
-            ok_browser_dl = True
-        if not ok_browser_dl:
-            with contextlib.suppress(Exception):
-                self._cdp_call(
-                    "Page.setDownloadBehavior",
-                    {"behavior": "allow", "downloadPath": str(resolved)},
-                    timeout=3.0,
-                    record_events=False,
-                )
+        with contextlib.suppress(Exception):
+            self._cdp_call(
+                "Page.setDownloadBehavior",
+                {"behavior": "allow", "downloadPath": str(resolved)},
+                timeout=3.0,
+                record_events=False,
+            )
 
     def _record_download_event(self, method: str, params: Dict[str, Any]) -> None:
         dl_dir = self._download_dir
@@ -3292,7 +3291,7 @@ class BrowserPackPlugin:
                 return post_err
             return None
 
-        def _collect_downloads_list(page: Any) -> List[Dict[str, Any]]:
+        def _collect_downloads_list(page: Any, ctx_obj_ref: Any = None) -> List[Dict[str, Any]]:
             if isinstance(page, _HeadlessCdpPage):
                 page._pump_cdp_events(wait_sec=0.06)
                 return [dict(d) for d in page.recent_downloads[-10:]]
@@ -3301,8 +3300,42 @@ class BrowserPackPlugin:
             for rec in worker.pw_downloads:
                 dl_obj = rec.get("_dl_obj")
                 if dl_obj is not None and rec.get("state") != "completed":
+                    saved_ok = False
                     with contextlib.suppress(Exception):
                         dl_obj.save_as(str(rec["saved_path"]))
+                        saved_ok = Path(str(rec["saved_path"])).is_file()
+                    if not saved_ok:
+                        # Chromium `Fetch.enable` (installed by `ctx.route("**/*")`) cancels `Content-Disposition: attachment`
+                        # streams (`dl.failure() == "canceled"`). Fetch SSRF-validated download URL directly with session cookies.
+                        dl_u = str(rec.get("url") or "").strip()
+                        if dl_u.startswith(("http://", "https://")):
+                            _, dl_v_err = worker._validate_from_ctx(dl_u)
+                            if dl_v_err is None:
+                                req_hdrs: Dict[str, str] = {}
+                                if ctx_obj_ref is not None:
+                                    with contextlib.suppress(Exception):
+                                        cks = ctx_obj_ref.cookies([dl_u]) or []
+                                        ck_str = "; ".join(
+                                            f"{c['name']}={c['value']}"
+                                            for c in cks
+                                            if isinstance(c, dict) and c.get("name")
+                                        )
+                                        if ck_str:
+                                            req_hdrs["Cookie"] = ck_str
+                                with contextlib.suppress(Exception):
+                                    dl_resp = http_request(
+                                        dl_u,
+                                        headers=req_hdrs,
+                                        proxy_url=proxy_cfg.get("server") or None,
+                                        ssrf_check=bool(is_rem or not eff_allow_lb),
+                                        timeout=10.0,
+                                    )
+                                    if int(dl_resp.get("status") or 0) == 200:
+                                        dest_p = Path(str(rec["saved_path"]))
+                                        dest_p.parent.mkdir(parents=True, exist_ok=True)
+                                        dest_p.write_bytes(bytes(dl_resp.get("body_bytes") or b""))
+                                        saved_ok = dest_p.is_file()
+                    if saved_ok:
                         rec["state"] = "completed"
                         rec.pop("_dl_obj", None)
             return [{k: v for k, v in d.items() if not k.startswith("_")} for d in worker.pw_downloads[-10:]]
@@ -3397,7 +3430,7 @@ class BrowserPackPlugin:
                     "backend": worker.active_backend,
                     "profile_dir": str(profile_dir),
                     "download_dir": str(dl_dir),
-                    "downloads": _collect_downloads_list(page),
+                    "downloads": _collect_downloads_list(page, ctx_obj),
                     **snap,
                 }
 
@@ -3556,7 +3589,7 @@ class BrowserPackPlugin:
                     "picked_index_in_dom": clk_dict.get("picked_index_in_dom", 0),
                     "url": page.url,
                     "title": page.title(),
-                    "downloads": _collect_downloads_list(page),
+                    "downloads": _collect_downloads_list(page, ctx_obj),
                     "text_excerpt": (page.evaluate("() => (document.body ? document.body.innerText : '').slice(0, 1200)") or "").strip(),
                 }
 

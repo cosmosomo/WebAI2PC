@@ -935,13 +935,12 @@ def _resolve_lightweight_svg_fonts() -> List[str]:
         for posix_cand in (
             "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
             "/usr/share/fonts/TTF/DejaVuSans.ttf",
-            "/System/Library/Fonts/Helvetica.ttc",
             "/System/Library/Fonts/Supplemental/Arial.ttf",
+            "/System/Library/Fonts/Helvetica.ttc",
         ):
             if os.path.isfile(posix_cand):
                 found.append(posix_cand)
-                if len(found) >= 2:
-                    break
+                break
     _CACHED_SVG_FONT_FILES = found
     return list(found)
 

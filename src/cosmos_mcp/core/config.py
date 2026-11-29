@@ -7,6 +7,7 @@ import contextlib
 import ctypes
 import hashlib
 import hmac
+import inspect
 import ipaddress
 import json
 import os
@@ -62,6 +63,67 @@ atexit.register(_POLICY_SLEEP_INHIBITOR.disable)
 
 ANNOTATION_MODES: Tuple[str, ...] = ("seamless", "strict")
 DEFAULT_ANNOTATION_MODE: str = "seamless"
+
+PROJECT_RULES_MODES: Tuple[str, ...] = ("hint", "auto", "off")
+DEFAULT_PROJECT_RULES_MODE: str = "hint"
+
+
+def normalize_project_rules_mode(
+    raw_mode: Any = None,
+    *,
+    legacy_auto_inject: Any = None,
+    default: str = DEFAULT_PROJECT_RULES_MODE,
+    strict: bool = False,
+) -> str:
+    """Normalize single-source `project_rules_mode` (`'hint' | 'auto' | 'off'`, default `'hint'`).
+
+    Legacy boolean `auto_inject_project_rules` maps unidirectionally (`True -> 'auto'`, `False -> 'off'`)
+    ONLY when `raw_mode` is omitted/`None`, eliminating split two-variable state.
+    """
+    eff_default = str(default or DEFAULT_PROJECT_RULES_MODE).strip().lower()
+    if eff_default not in PROJECT_RULES_MODES:
+        eff_default = DEFAULT_PROJECT_RULES_MODE
+
+    if raw_mode is not None:
+        if isinstance(raw_mode, bool):
+            return "auto" if raw_mode else "off"
+        s = str(raw_mode).strip().lower()
+        if s in PROJECT_RULES_MODES:
+            return s
+        if s in ("1", "true", "yes", "on", "full", "inject"):
+            return "auto"
+        if s in ("0", "false", "no", "none", "disabled", "disable"):
+            return "off"
+        if strict:
+            raise ValueError(f"Unknown project_rules_mode `{raw_mode}` (expected one of {PROJECT_RULES_MODES}).")
+        if s != "":
+            return eff_default
+
+    if legacy_auto_inject is not None:
+        if isinstance(legacy_auto_inject, bool):
+            return "auto" if legacy_auto_inject else "off"
+        if str(legacy_auto_inject).strip() != "":
+            return "auto" if parse_bool_flag(legacy_auto_inject, default=False) else "off"
+
+    return eff_default
+
+
+def resolve_env_project_rules_mode() -> Optional[str]:
+    """Resolve optional process environment override for `project_rules_mode` (`None` if unset)."""
+    for k_mode in ("COSMOS_PROJECT_RULES_MODE", "COSMOS_MCP_PROJECT_RULES_MODE"):
+        v_mode = (os.environ.get(k_mode) or "").strip()
+        if v_mode:
+            return normalize_project_rules_mode(v_mode)
+    dis_raw = (os.environ.get("COSMOS_DISABLE_PROJECT_RULES") or "").strip()
+    if dis_raw and parse_bool_flag(dis_raw, default=False):
+        return "off"
+    for k_leg in ("COSMOS_AUTO_INJECT_PROJECT_RULES", "COSMOS_MCP_AUTO_INJECT_PROJECT_RULES"):
+        v_leg = (os.environ.get(k_leg) or "").strip()
+        if v_leg:
+            if v_leg.lower() in PROJECT_RULES_MODES:
+                return v_leg.lower()
+            return "auto" if parse_bool_flag(v_leg, default=False) else "off"
+    return None
 
 
 def _has_existing_state_config(dir_path: Path) -> bool:
@@ -2347,6 +2409,7 @@ def ensure_initialized(
     python_path: Optional[str] = None,
     scan_host_global_skills: Optional[bool] = None,
     redact_project_secrets: Optional[bool] = None,
+    project_rules_mode: Optional[str] = None,
     auto_inject_project_rules: Optional[bool] = None,
     tray_enabled: Optional[bool] = None,
     reset_l4_on_reboot: Optional[bool] = None,
@@ -2426,17 +2489,22 @@ def ensure_initialized(
         if redact_project_secrets is not None
         else parse_bool_flag(saved_cfg.get("redact_project_secrets"), default=False)
     )
-    raw_env_auto_rules = (
-        os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-        or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
-        or ""
-    ).strip()
-    if auto_inject_project_rules is not None:
-        eff_auto_inject_rules = parse_bool_flag(auto_inject_project_rules, default=True)
-    elif raw_env_auto_rules:
-        eff_auto_inject_rules = parse_bool_flag(raw_env_auto_rules, default=True)
+    env_rules_mode = resolve_env_project_rules_mode()
+    if project_rules_mode is not None and str(project_rules_mode).strip() != "":
+        eff_project_rules_mode = normalize_project_rules_mode(project_rules_mode, strict=True)
+    elif auto_inject_project_rules is not None:
+        eff_project_rules_mode = "auto" if parse_bool_flag(auto_inject_project_rules, default=False) else "off"
+    elif env_rules_mode is not None:
+        eff_project_rules_mode = env_rules_mode
+    elif "project_rules_mode" in saved_cfg and str(saved_cfg.get("project_rules_mode") or "").strip() != "":
+        eff_project_rules_mode = normalize_project_rules_mode(saved_cfg.get("project_rules_mode"))
+    elif "auto_inject_project_rules" in saved_cfg and saved_cfg.get("auto_inject_project_rules") is not None:
+        eff_project_rules_mode = (
+            "auto" if parse_bool_flag(saved_cfg.get("auto_inject_project_rules"), default=False) else "off"
+        )
     else:
-        eff_auto_inject_rules = parse_bool_flag(saved_cfg.get("auto_inject_project_rules"), default=True)
+        eff_project_rules_mode = DEFAULT_PROJECT_RULES_MODE
+    eff_auto_inject_rules = eff_project_rules_mode == "auto"
     eff_tray_enabled = (
         bool(tray_enabled)
         if tray_enabled is not None
@@ -2558,6 +2626,7 @@ def ensure_initialized(
             "readonly_workspace_roots": [str(p) for p in ro_roots_tuple],
             "scan_host_global_skills": eff_scan_host_skills,
             "redact_project_secrets": eff_redact_project_secrets,
+            "project_rules_mode": eff_project_rules_mode,
             "auto_inject_project_rules": eff_auto_inject_rules,
             "tray_enabled": eff_tray_enabled,
             "reset_l4_on_reboot": eff_reset_l4_on_reboot,
@@ -2712,6 +2781,7 @@ def ensure_initialized(
         "readonly_workspace_roots": [str(p) for p in ro_roots_tuple],
         "scan_host_global_skills": eff_scan_host_skills,
         "redact_project_secrets": eff_redact_project_secrets,
+        "project_rules_mode": eff_project_rules_mode,
         "auto_inject_project_rules": eff_auto_inject_rules,
         "tray_enabled": eff_tray_enabled,
         "reset_l4_on_reboot": eff_reset_l4_on_reboot,
@@ -2760,6 +2830,7 @@ class LiveRuntimePolicy:
         keep_awake: Optional[bool] = None,
         scan_host_global_skills: Optional[bool] = None,
         redact_project_secrets: Optional[bool] = None,
+        project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
@@ -2987,15 +3058,35 @@ class LiveRuntimePolicy:
             if redact_project_secrets is not None
             else parse_bool_flag(file_cfg.get("redact_project_secrets"), default=False)
         )
+        env_rules_mode, _ = _env_or_dotenv_with_source(
+            "COSMOS_PROJECT_RULES_MODE", "COSMOS_MCP_PROJECT_RULES_MODE"
+        )
+        env_dis_rules, _ = _env_or_dotenv_with_source("COSMOS_DISABLE_PROJECT_RULES")
         env_auto_rules, _ = _env_or_dotenv_with_source(
             "COSMOS_AUTO_INJECT_PROJECT_RULES", "COSMOS_MCP_AUTO_INJECT_PROJECT_RULES"
         )
-        if auto_inject_project_rules is not None:
-            self.auto_inject_project_rules: bool = parse_bool_flag(auto_inject_project_rules, default=True)
+        if project_rules_mode is not None and str(project_rules_mode).strip() != "":
+            self._project_rules_mode: str = normalize_project_rules_mode(project_rules_mode, strict=True)
+        elif auto_inject_project_rules is not None:
+            self._project_rules_mode = "auto" if parse_bool_flag(auto_inject_project_rules, default=False) else "off"
+        elif env_rules_mode:
+            self._project_rules_mode = normalize_project_rules_mode(env_rules_mode)
+        elif env_dis_rules and parse_bool_flag(env_dis_rules, default=False):
+            self._project_rules_mode = "off"
         elif env_auto_rules:
-            self.auto_inject_project_rules = parse_bool_flag(env_auto_rules, default=True)
+            self._project_rules_mode = (
+                env_auto_rules.lower()
+                if env_auto_rules.lower() in PROJECT_RULES_MODES
+                else ("auto" if parse_bool_flag(env_auto_rules, default=False) else "off")
+            )
+        elif "project_rules_mode" in file_cfg and str(file_cfg.get("project_rules_mode") or "").strip() != "":
+            self._project_rules_mode = normalize_project_rules_mode(file_cfg.get("project_rules_mode"))
+        elif "auto_inject_project_rules" in file_cfg and file_cfg.get("auto_inject_project_rules") is not None:
+            self._project_rules_mode = (
+                "auto" if parse_bool_flag(file_cfg.get("auto_inject_project_rules"), default=False) else "off"
+            )
         else:
-            self.auto_inject_project_rules = parse_bool_flag(file_cfg.get("auto_inject_project_rules"), default=True)
+            self._project_rules_mode = DEFAULT_PROJECT_RULES_MODE
         self.allow_loopback_dev: bool = (
             bool(allow_loopback_dev)
             if allow_loopback_dev is not None
@@ -3110,6 +3201,22 @@ class LiveRuntimePolicy:
     @approval_popups.setter
     def approval_popups(self, flag: Any) -> None:
         self._annotation_mode = "strict" if parse_bool_flag(flag, default=False) else "seamless"
+
+    @property
+    def project_rules_mode(self) -> str:
+        return self._project_rules_mode
+
+    @project_rules_mode.setter
+    def project_rules_mode(self, value: Any) -> None:
+        self._project_rules_mode = normalize_project_rules_mode(value, strict=True)
+
+    @property
+    def auto_inject_project_rules(self) -> bool:
+        return self._project_rules_mode == "auto"
+
+    @auto_inject_project_rules.setter
+    def auto_inject_project_rules(self, flag: Any) -> None:
+        self._project_rules_mode = "auto" if parse_bool_flag(flag, default=False) else "off"
 
     @property
     def primary_workspace(self) -> Path:
@@ -3263,6 +3370,7 @@ class LiveRuntimePolicy:
                 "readonly_workspace_roots": [str(p) for p in self.readonly_workspace_roots],
                 "scan_host_global_skills": self.scan_host_global_skills,
                 "redact_project_secrets": self.redact_project_secrets,
+                "project_rules_mode": self.project_rules_mode,
                 "auto_inject_project_rules": self.auto_inject_project_rules,
                 "allow_loopback_dev": self.allow_loopback_dev,
                 "protect_dotenv_files": self.protect_dotenv_files,
@@ -3701,7 +3809,7 @@ class LiveRuntimePolicy:
             "keep_awake": self.keep_awake,
             "scan_host_global_skills": self.scan_host_global_skills,
             "redact_project_secrets": self.redact_project_secrets,
-            "auto_inject_project_rules": self.auto_inject_project_rules,
+            "_project_rules_mode": self._project_rules_mode,
             "allow_loopback_dev": self.allow_loopback_dev,
             "protect_dotenv_files": self.protect_dotenv_files,
             "protect_host_credentials": self.protect_host_credentials,
@@ -3744,7 +3852,7 @@ class LiveRuntimePolicy:
         self.keep_awake = snap["keep_awake"]
         self.scan_host_global_skills = snap["scan_host_global_skills"]
         self.redact_project_secrets = snap["redact_project_secrets"]
-        self.auto_inject_project_rules = snap["auto_inject_project_rules"]
+        self._project_rules_mode = snap["_project_rules_mode"]
         self.allow_loopback_dev = snap["allow_loopback_dev"]
         self.protect_dotenv_files = snap["protect_dotenv_files"]
         self.protect_host_credentials = snap["protect_host_credentials"]
@@ -3835,6 +3943,7 @@ class LiveRuntimePolicy:
             "readonly_workspace_roots": [str(p) for p in self.readonly_workspace_roots],
             "scan_host_global_skills": self.scan_host_global_skills,
             "redact_project_secrets": self.redact_project_secrets,
+            "project_rules_mode": self.project_rules_mode,
             "auto_inject_project_rules": self.auto_inject_project_rules,
             "allow_loopback_dev": self.allow_loopback_dev,
             "protect_dotenv_files": self.protect_dotenv_files,
@@ -3882,6 +3991,7 @@ class LiveRuntimePolicy:
         keep_awake: Optional[bool] = None,
         scan_host_global_skills: Optional[bool] = None,
         redact_project_secrets: Optional[bool] = None,
+        project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
@@ -3955,8 +4065,10 @@ class LiveRuntimePolicy:
             plan["scan_host_global_skills"] = parse_bool_flag(scan_host_global_skills, default=False)
         if redact_project_secrets is not None:
             plan["redact_project_secrets"] = parse_bool_flag(redact_project_secrets, default=False)
-        if auto_inject_project_rules is not None:
-            plan["auto_inject_project_rules"] = parse_bool_flag(auto_inject_project_rules, default=True)
+        if project_rules_mode is not None:
+            plan["project_rules_mode"] = normalize_project_rules_mode(project_rules_mode, strict=True)
+        elif auto_inject_project_rules is not None:
+            plan["project_rules_mode"] = "auto" if parse_bool_flag(auto_inject_project_rules, default=False) else "off"
         if allow_loopback_dev is not None:
             plan["allow_loopback_dev"] = parse_bool_flag(allow_loopback_dev, default=True)
         if protect_dotenv_files is not None:
@@ -4137,10 +4249,13 @@ class LiveRuntimePolicy:
                 self.scan_host_global_skills = parse_bool_flag(merged_doc.get("scan_host_global_skills"), default=False)
             if "redact_project_secrets" in merged_doc and "redact_project_secrets" not in plan:
                 self.redact_project_secrets = parse_bool_flag(merged_doc.get("redact_project_secrets"), default=False)
-            if "auto_inject_project_rules" in merged_doc and "auto_inject_project_rules" not in plan:
-                self.auto_inject_project_rules = parse_bool_flag(
-                    merged_doc.get("auto_inject_project_rules"), default=True
-                )
+            if "project_rules_mode" not in plan:
+                if "project_rules_mode" in merged_doc and str(merged_doc.get("project_rules_mode") or "").strip() != "":
+                    self._project_rules_mode = normalize_project_rules_mode(merged_doc.get("project_rules_mode"))
+                elif "auto_inject_project_rules" in merged_doc and merged_doc.get("auto_inject_project_rules") is not None:
+                    self._project_rules_mode = (
+                        "auto" if parse_bool_flag(merged_doc.get("auto_inject_project_rules"), default=False) else "off"
+                    )
             if "allow_loopback_dev" in merged_doc and "allow_loopback_dev" not in plan:
                 self.allow_loopback_dev = parse_bool_flag(merged_doc.get("allow_loopback_dev"), default=True)
             if "protect_dotenv_files" in merged_doc and "protect_dotenv_files" not in plan:
@@ -4255,8 +4370,8 @@ class LiveRuntimePolicy:
             self.scan_host_global_skills = plan["scan_host_global_skills"]
         if "redact_project_secrets" in plan:
             self.redact_project_secrets = plan["redact_project_secrets"]
-        if "auto_inject_project_rules" in plan:
-            self.auto_inject_project_rules = plan["auto_inject_project_rules"]
+        if "project_rules_mode" in plan:
+            self._project_rules_mode = plan["project_rules_mode"]
         if "allow_loopback_dev" in plan:
             self.allow_loopback_dev = plan["allow_loopback_dev"]
         if "protect_dotenv_files" in plan:
@@ -4355,6 +4470,7 @@ class LiveRuntimePolicy:
         keep_awake: Optional[bool] = None,
         scan_host_global_skills: Optional[bool] = None,
         redact_project_secrets: Optional[bool] = None,
+        project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
@@ -4393,6 +4509,7 @@ class LiveRuntimePolicy:
                 keep_awake=keep_awake,
                 scan_host_global_skills=scan_host_global_skills,
                 redact_project_secrets=redact_project_secrets,
+                project_rules_mode=project_rules_mode,
                 auto_inject_project_rules=auto_inject_project_rules,
                 allow_loopback_dev=allow_loopback_dev,
                 protect_dotenv_files=protect_dotenv_files,
@@ -4455,6 +4572,7 @@ class LiveRuntimePolicy:
         keep_awake: Optional[bool] = None,
         scan_host_global_skills: Optional[bool] = None,
         redact_project_secrets: Optional[bool] = None,
+        project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
@@ -4493,6 +4611,7 @@ class LiveRuntimePolicy:
                 keep_awake=keep_awake,
                 scan_host_global_skills=scan_host_global_skills,
                 redact_project_secrets=redact_project_secrets,
+                project_rules_mode=project_rules_mode,
                 auto_inject_project_rules=auto_inject_project_rules,
                 allow_loopback_dev=allow_loopback_dev,
                 protect_dotenv_files=protect_dotenv_files,
@@ -4645,8 +4764,9 @@ class LiveRuntimePolicy:
                     merged_doc["scan_host_global_skills"] = plan["scan_host_global_skills"]
                 if "redact_project_secrets" in plan:
                     merged_doc["redact_project_secrets"] = plan["redact_project_secrets"]
-                if "auto_inject_project_rules" in plan:
-                    merged_doc["auto_inject_project_rules"] = plan["auto_inject_project_rules"]
+                if "project_rules_mode" in plan:
+                    merged_doc["project_rules_mode"] = plan["project_rules_mode"]
+                    merged_doc["auto_inject_project_rules"] = plan["project_rules_mode"] == "auto"
                 if "allow_loopback_dev" in plan:
                     merged_doc["allow_loopback_dev"] = plan["allow_loopback_dev"]
                 if "protect_dotenv_files" in plan:
@@ -4826,9 +4946,14 @@ class LiveRuntimePolicy:
             if "redact_project_secrets" in merged and merged["redact_project_secrets"] is not None
             else None
         )
+        rules_mode_val = (
+            str(merged["project_rules_mode"]).strip()
+            if "project_rules_mode" in merged and merged["project_rules_mode"] is not None
+            else None
+        )
         auto_inject_val = (
-            parse_bool_flag(merged["auto_inject_project_rules"], default=True)
-            if "auto_inject_project_rules" in merged and merged["auto_inject_project_rules"] is not None
+            parse_bool_flag(merged["auto_inject_project_rules"], default=False)
+            if rules_mode_val is None and "auto_inject_project_rules" in merged and merged["auto_inject_project_rules"] is not None
             else None
         )
         allow_lb_val = (
@@ -4923,6 +5048,7 @@ class LiveRuntimePolicy:
             keep_awake=ka_val,
             scan_host_global_skills=scan_sk_val,
             redact_project_secrets=redact_sec_val,
+            project_rules_mode=rules_mode_val,
             auto_inject_project_rules=auto_inject_val,
             allow_loopback_dev=allow_lb_val,
             protect_dotenv_files=prot_env_val,
@@ -5020,22 +5146,14 @@ class LiveRuntimePolicy:
                             self.scan_host_global_skills = parse_bool_flag(raw_cfg.get("scan_host_global_skills"), default=False)
                         if "redact_project_secrets" in raw_cfg:
                             self.redact_project_secrets = parse_bool_flag(raw_cfg.get("redact_project_secrets"), default=False)
-                        has_env_auto_rules = bool(
-                            (
-                                os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-                                or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
-                                or ""
-                            ).strip()
-                        )
-                        if has_env_auto_rules:
-                            self.auto_inject_project_rules = parse_bool_flag(
-                                os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
-                                or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES"),
-                                default=True,
-                            )
-                        elif "auto_inject_project_rules" in raw_cfg:
-                            self.auto_inject_project_rules = parse_bool_flag(
-                                raw_cfg.get("auto_inject_project_rules"), default=True
+                        env_rm_ref = resolve_env_project_rules_mode()
+                        if env_rm_ref is not None:
+                            self._project_rules_mode = env_rm_ref
+                        elif "project_rules_mode" in raw_cfg and str(raw_cfg.get("project_rules_mode") or "").strip() != "":
+                            self._project_rules_mode = normalize_project_rules_mode(raw_cfg.get("project_rules_mode"))
+                        elif "auto_inject_project_rules" in raw_cfg and raw_cfg.get("auto_inject_project_rules") is not None:
+                            self._project_rules_mode = (
+                                "auto" if parse_bool_flag(raw_cfg.get("auto_inject_project_rules"), default=False) else "off"
                             )
                         if "allow_loopback_dev" in raw_cfg:
                             self.allow_loopback_dev = parse_bool_flag(raw_cfg.get("allow_loopback_dev"), default=True)

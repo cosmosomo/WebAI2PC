@@ -460,6 +460,7 @@ OFFSCREEN_WIN32_APP_CODE = textwrap.dedent(
                 return 0
             if ctrl_id in (101, 102):
                 flush_state()
+                return 0
         elif msg == 0x0203:  # WM_LBUTTONDBLCLK
             state["double_clicks"] += 1
             state["last_dblclk_xy"] = _xy_from_lp(int(lp))

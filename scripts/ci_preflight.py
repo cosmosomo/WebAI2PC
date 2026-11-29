@@ -266,9 +266,11 @@ def run_preflight(
     if run_release_gate:
         build_script = root / "scripts" / "build_release.py"
         if build_script.is_file():
+            clean_gate_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             proc = subprocess.run(
                 [sys.executable, "-B", str(build_script), "--check"],
                 cwd=str(root),
+                env=clean_gate_env,
                 stdin=subprocess.DEVNULL,
                 capture_output=True,
                 text=True,
@@ -284,7 +286,7 @@ def run_preflight(
     if changed_files:
         suites = select_impacted_test_files(changed_files, root=root)
         if suites:
-            env = dict(os.environ)
+            env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
             env["PYTHONDONTWRITEBYTECODE"] = "1"
             env["PYTHONUTF8"] = "1"
             env["LOCALPC_NO_BROWSER"] = "1"

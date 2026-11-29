@@ -108,7 +108,7 @@ def build_autostart_argv(
     platform_name: Optional[str] = None,
 ) -> List[str]:
     plat = platform_name or sys.platform
-    exe = resolve_windowless_python(python_exe) if plat == "win32" else str(python_exe)
+    exe = resolve_windowless_python(python_exe, platform_name=plat) if plat == "win32" else str(python_exe)
     run_mode_flag = "--daemon" if plat == "win32" else "--foreground"
     argv = [
         exe,
@@ -295,20 +295,20 @@ def _resolve_autostart_python(
 
         if emb_found is not None:
             if plat != sys.platform or _can_exec_core_runtime(emb_found, plat=plat):
-                return resolve_windowless_python(emb_found)
+                return resolve_windowless_python(emb_found, platform_name=plat)
             if venv_found is not None and _can_exec_core_runtime(venv_found, plat=plat):
-                return venv_win_w if venv_win_w.is_file() else resolve_windowless_python(venv_found)
-            return resolve_windowless_python(emb_found)
+                return venv_win_w if venv_win_w.is_file() else resolve_windowless_python(venv_found, platform_name=plat)
+            return resolve_windowless_python(emb_found, platform_name=plat)
 
         if venv_win_w.is_file():
             return venv_win_w
         if venv_win_c.is_file():
-            return resolve_windowless_python(venv_win_c)
+            return resolve_windowless_python(venv_win_c, platform_name=plat)
         if platform_name is None:
             app_embed = find_embedded_python_exe(state_root=st_root)
             if app_embed is not None and app_embed.is_file():
-                return resolve_windowless_python(app_embed)
-        return resolve_windowless_python(python_exe)
+                return resolve_windowless_python(app_embed, platform_name=plat)
+        return resolve_windowless_python(python_exe, platform_name=plat)
 
     emb_px_found: Optional[Path] = None
     for posix_emb in (

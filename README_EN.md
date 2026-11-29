@@ -117,7 +117,7 @@ Create a neon_canyon folder in the current workspace with a 5-file structure (in
   <img src="assets/readme/studio-console-en.png" alt="WebAI2PC Local Visual Console" width="100%" />
 </p>
 
-On first access to a project folder, the server automatically discovers `./AGENTS.md`, `./agent.md`, or `./CLAUDE.md` case-insensitively (picking the first match per folder, stacking subdirectory rules top-down, and deduplicating across windows via stateless `ctx_rev`). You can toggle automatic project rule attachment with one click at the top of **Tools & Extensions** in Studio when running clean blind evaluations.
+On first access to a project folder, the server discovers `./AGENTS.md`, `./agent.md`, or `./CLAUDE.md` case-insensitively: by default it emits a one-time lightweight path hint so AI reads rules on demand, and at the top of **Tools & Extensions** in Studio you can switch between Lightweight Hint, Auto-Attach Full Rules (with subdirectory stacking and stateless `ctx_rev` deduplication), or Off for clean blind evaluations.
 
 > Looking for the **architecture diagram, safety guardrails, full 16-tool reference, and mobile OAuth screenshots**? Open the **[Docs Hub (`docs/en/`)](docs/en/README.md)**.
 

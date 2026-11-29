@@ -736,8 +736,8 @@
                 <h2 class="card-title" style="margin:0;">开放工作目录</h2>
                 <span class="tab-count-pill" id="tab-badge-workspace">1</span>
               </div>
-              <button type="button" class="wb-rules-jump-btn" id="wb-project-rules-jump-btn" title="前往「工具与扩展」管理项目规范自动附带">
-                <span id="wb-project-rules-status-text">项目规范：自动附带已开启</span>
+              <button type="button" class="wb-rules-jump-btn" id="wb-project-rules-jump-btn" title="前往「工具与扩展」管理项目规范模式">
+                <span id="wb-project-rules-status-text">项目规范：轻量提醒（默认）</span>
                 <span aria-hidden="true">▸</span>
               </button>
             </div>
@@ -1576,13 +1576,17 @@
               <div class="settings-group" id="project-rules-settings-group">
                 <div class="settings-group-title">项目上下文与规范</div>
                 <div class="settings-rows-list">
-                  <label class="setting-row" id="auto-inject-rules-box">
+                  <div class="setting-row setting-row-rules-mode" id="auto-inject-rules-box">
                     <div class="setting-row-text">
-                      <div class="setting-row-title">自动附带项目规范说明（AGENTS.md / AGENT.md / CLAUDE.md）</div>
-                      <div class="setting-row-sub">首次访问项目目录自动附带规范（同目录按序命中首个文件，子目录局部规范叠加，支持无状态 ctx_rev 跨窗口防漏）；跑纯净盲测时可关闭</div>
+                      <div class="setting-row-title">项目规范传递模式（AGENTS.md / AGENT.md / CLAUDE.md）</div>
+                      <div class="setting-row-sub">默认仅在首次触碰含规范文件的项目目录时单行轻量提醒路径，由 AI 按需主动读取；也可切换为首次访问直接自动附带规范全文，或在纯净盲测时完全关闭</div>
                     </div>
-                    <input type="checkbox" class="apple-switch" id="chk-auto-inject-rules" checked>
-                  </label>
+                    <div class="rules-mode-seg" id="project-rules-mode-group" role="radiogroup" aria-label="项目规范传递模式">
+                      <button type="button" class="rules-mode-seg-btn active" role="radio" aria-checked="true" data-rules-mode="hint">轻量提醒，AI 主动读取（默认）</button>
+                      <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-rules-mode="auto">首触自动附带全文</button>
+                      <button type="button" class="rules-mode-seg-btn" role="radio" aria-checked="false" data-rules-mode="off">完全关闭（不注入也不提醒）</button>
+                    </div>
+                  </div>
                 </div>
               </div>
 
