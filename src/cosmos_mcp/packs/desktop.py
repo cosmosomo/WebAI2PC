@@ -4026,6 +4026,7 @@ class CuaWindowPackPlugin:
             )
             if saved_p:
                 meta["saved_path"] = saved_p
+                meta.setdefault("path", saved_p)
             return build_mcp_image_blocks(meta, comp["b64_data"], comp["mime"])
 
         # 7. `uia_tree` (150% DPI calibrated to `window_capture_px` + owned `#32770` dialogs)

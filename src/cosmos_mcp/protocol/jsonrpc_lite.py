@@ -2,14 +2,17 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import dataclasses
 import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import inspect
 import json
 import logging
+import re
 import threading
 from typing import Any, Callable, Dict, Iterable, List, Optional, Protocol, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 LOGGER = logging.getLogger("cosmos_mcp.jsonrpc_lite")
 
@@ -49,12 +52,101 @@ class DispatcherLike(Protocol):
     ) -> Tuple[Any, bool]: ...
 
 
+MAX_GEMINI_BINARY_RESOURCE_BYTES: int = 700 * 1024
+GEMINI_TASK_MODE_HOWTO: str = (
+    "Step 1: Decode the Base64 from the spilled tool_output_artifacts .txt file (or the MIME field) into "
+    "<workspace_dir>/artifacts/<name>.<ext>; Step 2: In the next turn, open <workspace_dir>/artifacts/<name>.<ext> "
+    "with your local file viewer to natively inspect audio prosody/clipping, video frames+audio, or full PDF page screenshots."
+)
+
+
 def _is_google_ua(user_agent: str) -> bool:
     ua = (user_agent or "").strip().lower()
     return ua == "google" or ua.startswith("google/") or "google-mcp" in ua or "google" in ua
 
 
-def _format_mcp_content_blocks(raw_payload: Any, *, adapt_google_images: bool = False) -> List[Dict[str, Any]]:
+def _is_chatgpt_ua(user_agent: str) -> bool:
+    ua = (user_agent or "").strip().lower()
+    return "openai-mcp" in ua or ua.startswith("openai") or "chatgpt" in ua
+
+
+def _decoded_b64_len(b64_str: str) -> int:
+    clean = re.sub(r"\s+", "", str(b64_str or ""))
+    if not clean:
+        return 0
+    try:
+        padded = clean + ("=" * (-len(clean) % 4))
+        return len(base64.b64decode(padded, validate=False))
+    except Exception:
+        return (len(clean) * 3) // 4
+
+
+def _normalize_uri_str(raw_uri: Any, fallback_name: str = "resource") -> str:
+    s = str(raw_uri or "").strip()
+    if not s:
+        return f"file:///localpc_{fallback_name}"
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]+://", s):
+        return s
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]+:", s) and not re.match(r"^[a-zA-Z]:(?:[/\\]|$)", s):
+        return s
+    slashed = s.replace("\\", "/").lstrip("/")
+    return "file:///" + quote(slashed, safe="/:._-~")
+
+
+def _dump_block_obj(obj: Any) -> Any:
+    if hasattr(obj, "model_dump") and callable(getattr(obj, "model_dump")):
+        return obj.model_dump(mode="json", exclude_none=True)
+    if dataclasses.is_dataclass(obj) and not isinstance(obj, type):
+        raw_d = dataclasses.asdict(obj)
+        return {k: v for k, v in raw_d.items() if v is not None}
+    return obj
+
+
+def _normalize_single_content_dict(item: Any) -> Dict[str, Any]:
+    dumped = _dump_block_obj(item)
+    if not isinstance(dumped, dict):
+        return {"type": "text", "text": str(item)}
+    btype = dumped.get("type")
+    if btype == "text":
+        return {"type": "text", "text": str(dumped.get("text") or "")}
+    if btype == "image" and dumped.get("data") and dumped.get("mimeType"):
+        return {"type": "image", "data": str(dumped["data"]), "mimeType": str(dumped["mimeType"])}
+    if btype == "audio" and dumped.get("data") and dumped.get("mimeType"):
+        return {"type": "audio", "data": str(dumped["data"]), "mimeType": str(dumped["mimeType"])}
+    if btype == "resource" and isinstance(_dump_block_obj(dumped.get("resource")), dict):
+        res_in = dict(_dump_block_obj(dumped["resource"]))
+        uri_s = _normalize_uri_str(res_in.get("uri"), "resource")
+        res_out: Dict[str, Any] = {"uri": uri_s}
+        if res_in.get("mimeType"):
+            res_out["mimeType"] = str(res_in["mimeType"])
+        if "blob" in res_in and res_in.get("blob") is not None:
+            res_out["blob"] = str(res_in["blob"])
+        else:
+            res_out["text"] = str(res_in.get("text") or "")
+        return {"type": "resource", "resource": res_out}
+    if btype == "resource_link" and dumped.get("uri"):
+        uri_s = _normalize_uri_str(dumped.get("uri"), str(dumped.get("name") or "link"))
+        tail_nm = uri_s.rsplit("/", 1)[-1] or "resource"
+        out_rl: Dict[str, Any] = {
+            "type": "resource_link",
+            "uri": uri_s,
+            "name": str(dumped.get("name") or tail_nm),
+        }
+        for opt_k in ("title", "description", "mimeType"):
+            if dumped.get(opt_k):
+                out_rl[opt_k] = str(dumped[opt_k])
+        if dumped.get("size") is not None:
+            out_rl["size"] = int(dumped["size"])
+        return out_rl
+    return {"type": "text", "text": json.dumps(dumped, ensure_ascii=False)}
+
+
+def _format_mcp_content_blocks(
+    raw_payload: Any,
+    *,
+    adapt_google_images: bool = False,
+    user_agent: str = "",
+) -> List[Dict[str, Any]]:
     ext_map = {
         "image/png": "png",
         "image/jpeg": "jpg",
@@ -62,28 +154,54 @@ def _format_mcp_content_blocks(raw_payload: Any, *, adapt_google_images: bool = 
         "image/webp": "webp",
         "image/gif": "gif",
         "image/bmp": "bmp",
+        "image/svg+xml": "svg",
+        "image/tiff": "tiff",
+        "image/avif": "avif",
+        "image/heic": "heic",
+        "image/heif": "heif",
+        "audio/wav": "wav",
+        "audio/x-wav": "wav",
+        "audio/wave": "wav",
+        "audio/mpeg": "mp3",
+        "audio/mp3": "mp3",
+        "audio/mp4": "m4a",
+        "audio/x-m4a": "m4a",
+        "audio/m4a": "m4a",
+        "audio/aac": "aac",
+        "audio/ogg": "ogg",
+        "audio/opus": "opus",
+        "audio/flac": "flac",
+        "audio/x-flac": "flac",
+        "video/mp4": "mp4",
+        "video/webm": "webm",
+        "video/quicktime": "mov",
+        "video/x-matroska": "mkv",
+        "application/pdf": "pdf",
     }
-    if isinstance(raw_payload, (list, tuple)):
-        blocks: List[Dict[str, Any]] = []
+    is_gemini = bool(adapt_google_images or _is_google_ua(user_agent))
+    is_chatgpt = (not is_gemini) and _is_chatgpt_ua(user_agent)
+
+    if not isinstance(raw_payload, (list, tuple)):
+        text_out = raw_payload if isinstance(raw_payload, str) else json.dumps(raw_payload, ensure_ascii=False)
+        return [{"type": "text", "text": text_out}]
+
+    norm_blocks = [_normalize_single_content_dict(it) for it in raw_payload]
+    if not norm_blocks:
+        return [{"type": "text", "text": ""}]
+
+    if is_gemini:
+        out_g: List[Dict[str, Any]] = []
         img_idx = 0
-        for item in raw_payload:
-            if hasattr(item, "model_dump"):
-                blk = item.model_dump(mode="json", exclude_none=True)
-            elif isinstance(item, dict):
-                blk = dict(item)
-            else:
-                blk = {"type": "text", "text": str(item)}
-            if (
-                adapt_google_images
-                and blk.get("type") == "image"
-                and isinstance(blk.get("data"), str)
-                and blk.get("data")
-                and blk.get("mimeType")
-            ):
+        media_idx = 0
+        has_av_or_pdf = False
+        oversized_omitted = False
+        for blk in norm_blocks:
+            bt = blk.get("type")
+            if bt == "image":
                 img_idx += 1
                 mime = str(blk["mimeType"]).strip()
                 ext = ext_map.get(mime.lower(), "jpg")
-                blocks.append(
+                out_g.append(
                     {
                         "type": "resource",
                         "resource": {
@@ -93,12 +211,112 @@ def _format_mcp_content_blocks(raw_payload: Any, *, adapt_google_images: bool = 
                         },
                     }
                 )
+            elif bt == "audio":
+                if _decoded_b64_len(blk["data"]) <= MAX_GEMINI_BINARY_RESOURCE_BYTES:
+                    media_idx += 1
+                    mime = str(blk["mimeType"]).strip()
+                    ext = ext_map.get(mime.lower(), "wav")
+                    out_g.append(
+                        {
+                            "type": "resource",
+                            "resource": {
+                                "uri": f"file:///localpc_media_{media_idx}.{ext}",
+                                "mimeType": mime,
+                                "blob": blk["data"],
+                            },
+                        }
+                    )
+                    has_av_or_pdf = True
+                else:
+                    oversized_omitted = True
+            elif bt == "resource" and isinstance(blk.get("resource"), dict) and "blob" in blk["resource"]:
+                res_d = blk["resource"]
+                mime_l = str(res_d.get("mimeType") or "").strip().lower()
+                if mime_l.startswith(("audio/", "video/")) or mime_l == "application/pdf":
+                    if _decoded_b64_len(str(res_d.get("blob") or "")) <= MAX_GEMINI_BINARY_RESOURCE_BYTES:
+                        out_g.append(blk)
+                        has_av_or_pdf = True
+                    else:
+                        oversized_omitted = True
+                else:
+                    out_g.append(blk)
             else:
-                blocks.append(blk)
-        return blocks if blocks else [{"type": "text", "text": ""}]
+                out_g.append(blk)
 
-    text_out = raw_payload if isinstance(raw_payload, str) else json.dumps(raw_payload, ensure_ascii=False)
-    return [{"type": "text", "text": text_out}]
+        if has_av_or_pdf or oversized_omitted:
+            extra_meta: Dict[str, Any] = {}
+            if has_av_or_pdf:
+                extra_meta["task_mode_howto"] = GEMINI_TASK_MODE_HOWTO
+            if oversized_omitted:
+                extra_meta["oversized_binary_resource_omitted"] = True
+                extra_meta["max_binary_resource_bytes"] = MAX_GEMINI_BINARY_RESOURCE_BYTES
+            if out_g and out_g[0].get("type") == "text":
+                try:
+                    m0 = json.loads(str(out_g[0].get("text") or ""))
+                except Exception:
+                    m0 = None
+                if isinstance(m0, dict):
+                    merged_m = {**m0}
+                    for mk, mv in extra_meta.items():
+                        if mk not in merged_m or not merged_m[mk]:
+                            merged_m[mk] = mv
+                    out_g[0] = {"type": "text", "text": json.dumps(merged_m, ensure_ascii=False)}
+                else:
+                    out_g.insert(0, {"type": "text", "text": json.dumps({"ok": True, **extra_meta}, ensure_ascii=False)})
+            else:
+                out_g.insert(0, {"type": "text", "text": json.dumps({"ok": True, **extra_meta}, ensure_ascii=False)})
+        return out_g if out_g else [{"type": "text", "text": ""}]
+
+    if is_chatgpt:
+        out_c: List[Dict[str, Any]] = []
+        omitted_cnt = 0
+        for blk in norm_blocks:
+            bt = blk.get("type")
+            if bt == "audio":
+                omitted_cnt += 1
+                continue
+            if bt == "resource" and isinstance(blk.get("resource"), dict) and "blob" in blk["resource"]:
+                mime_l = str(blk["resource"].get("mimeType") or "").strip().lower()
+                if not mime_l.startswith("image/"):
+                    omitted_cnt += 1
+                    continue
+            out_c.append(blk)
+        if omitted_cnt > 0:
+            if out_c and out_c[0].get("type") == "text":
+                try:
+                    mc0 = json.loads(str(out_c[0].get("text") or ""))
+                except Exception:
+                    mc0 = None
+                if isinstance(mc0, dict):
+                    mc_upd = {k: v for k, v in mc0.items() if k != "task_mode_howto"}
+                    mc_upd["binary_resource_omitted_for_host"] = True
+                    mc_upd["omitted_binary_blocks"] = omitted_cnt
+                    out_c[0] = {"type": "text", "text": json.dumps(mc_upd, ensure_ascii=False)}
+                else:
+                    out_c.insert(
+                        0,
+                        {
+                            "type": "text",
+                            "text": json.dumps(
+                                {"ok": True, "binary_resource_omitted_for_host": True, "omitted_binary_blocks": omitted_cnt},
+                                ensure_ascii=False,
+                            ),
+                        },
+                    )
+            else:
+                out_c.insert(
+                    0,
+                    {
+                        "type": "text",
+                        "text": json.dumps(
+                            {"ok": True, "binary_resource_omitted_for_host": True, "omitted_binary_blocks": omitted_cnt},
+                            ensure_ascii=False,
+                        ),
+                    },
+                )
+        return out_c if out_c else [{"type": "text", "text": ""}]
+
+    return norm_blocks
 
 
 class JsonRpcLiteServer:
@@ -224,7 +442,11 @@ class JsonRpcLiteServer:
                     session_hint=session_hint,
                     client_platform="Google Gemini" if is_google else "JSON-RPC Client",
                 )
-                blocks = _format_mcp_content_blocks(out_payload, adapt_google_images=is_google)
+                blocks = _format_mcp_content_blocks(
+                    out_payload,
+                    adapt_google_images=is_google,
+                    user_agent=user_agent,
+                )
                 return 200, {
                     "jsonrpc": "2.0",
                     "id": rpc_id,

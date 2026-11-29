@@ -1,9 +1,11 @@
 """Dual-instance `mcp.server.lowlevel.Server` Streamable HTTP transport (`/mcp` + `/mcp/readonly`) with zero FastMCP private hacks."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
 import contextvars
+import dataclasses
 from dataclasses import dataclass, field
 import hashlib
 import hmac
@@ -14,7 +16,8 @@ from pathlib import Path
 import re
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import parse_qsl, quote, urlsplit
+import uuid
 
 try:
     from mcp.server.auth.handlers.token import TokenHandler
@@ -94,53 +97,91 @@ except ImportError:
     create_auth_routes = _unsupported_mcp_fn  # type: ignore[assignment]
     create_protected_resource_routes = _unsupported_mcp_fn  # type: ignore[assignment]
 
-    class _FallbackMcpTypes:
-        ContentBlock = Any
+class _FallbackMcpTypes:
+    ContentBlock = Any
 
-        @dataclass
-        class ToolAnnotations:
-            title: str = ""
-            readOnlyHint: bool = True
-            destructiveHint: bool = False
-            idempotentHint: bool = True
-            openWorldHint: bool = False
+    class _Dumpable:
+        def model_dump(self, mode: str = "json", exclude_none: bool = True) -> Dict[str, Any]:
+            _ = mode
+            raw = dataclasses.asdict(self)  # type: ignore[arg-type]
+            if exclude_none:
+                return {k: v for k, v in raw.items() if v is not None}
+            return raw
 
-        @dataclass
-        class TextContent:
-            type: str = "text"
-            text: str = ""
+    @dataclass
+    class ToolAnnotations(_Dumpable):
+        title: str = ""
+        readOnlyHint: bool = True
+        destructiveHint: bool = False
+        idempotentHint: bool = True
+        openWorldHint: bool = False
 
-        @dataclass
-        class ImageContent:
-            type: str = "image"
-            data: str = ""
-            mimeType: str = "image/png"
+    @dataclass
+    class TextContent(_Dumpable):
+        type: str = "text"
+        text: str = ""
 
-        @dataclass
-        class EmbeddedResource:
-            type: str = "resource"
-            resource: Dict[str, Any] = None  # type: ignore[assignment]
+    @dataclass
+    class ImageContent(_Dumpable):
+        type: str = "image"
+        data: str = ""
+        mimeType: str = "image/png"
 
-        @dataclass
-        class CallToolResult:
-            content: List[Any]
-            isError: bool = False
+    @dataclass
+    class AudioContent(_Dumpable):
+        type: str = "audio"
+        data: str = ""
+        mimeType: str = "audio/wav"
 
-        @dataclass
-        class Tool:
-            name: str
-            description: str = ""
-            inputSchema: Dict[str, Any] = None  # type: ignore[assignment]
-            title: str = ""
-            annotations: Any = None
+    @dataclass
+    class BlobResourceContents(_Dumpable):
+        uri: str = ""
+        mimeType: Optional[str] = None
+        blob: str = ""
 
-        class ListToolsRequest:
-            pass
+    @dataclass
+    class TextResourceContents(_Dumpable):
+        uri: str = ""
+        mimeType: Optional[str] = None
+        text: str = ""
 
-        @dataclass
-        class ListToolsResult:
-            tools: List[Any]
+    @dataclass
+    class EmbeddedResource(_Dumpable):
+        type: str = "resource"
+        resource: Any = None
 
+    @dataclass
+    class ResourceLink(_Dumpable):
+        type: str = "resource_link"
+        uri: str = ""
+        name: str = ""
+        title: Optional[str] = None
+        description: Optional[str] = None
+        mimeType: Optional[str] = None
+        size: Optional[int] = None
+
+    @dataclass
+    class CallToolResult(_Dumpable):
+        content: List[Any]
+        isError: bool = False
+
+    @dataclass
+    class Tool(_Dumpable):
+        name: str
+        description: str = ""
+        inputSchema: Dict[str, Any] = None  # type: ignore[assignment]
+        title: str = ""
+        annotations: Any = None
+
+    class ListToolsRequest:
+        pass
+
+    @dataclass
+    class ListToolsResult(_Dumpable):
+        tools: List[Any]
+
+
+if not MCP_SDK_AVAILABLE:
     types = _FallbackMcpTypes()  # type: ignore[assignment]
 
 try:
@@ -155,13 +196,17 @@ try:
     from starlette.middleware.authentication import AuthenticationMiddleware
     from starlette.requests import HTTPConnection, Request
     from starlette.responses import JSONResponse, Response
-    from starlette.routing import Route
+    from starlette.routing import Route, WebSocketRoute
+    from starlette.websockets import WebSocket, WebSocketDisconnect
 except ImportError:
     Starlette = Any  # type: ignore[misc,assignment]
     HTTPConnection = Any  # type: ignore[misc,assignment]
     Request = Any  # type: ignore[misc,assignment]
     AuthenticationMiddleware = Any  # type: ignore[misc,assignment]
     Route = Any  # type: ignore[misc,assignment]
+    WebSocketRoute = Any  # type: ignore[misc,assignment]
+    WebSocket = Any  # type: ignore[misc,assignment]
+    WebSocketDisconnect = Exception  # type: ignore[misc,assignment]
 
     class AuthCredentials:  # type: ignore[no-redef]
         def __init__(self, scopes: Optional[Sequence[str]] = None) -> None:
@@ -178,7 +223,7 @@ except ImportError:
 
 from cosmos_mcp.core.path_heal import is_link_or_junction
 from cosmos_mcp.core.proc import DEFAULT_PROCESS_MANAGER, ProcessManager, append_audit_log
-from cosmos_mcp.protocol.dispatcher import KernelDispatcher, SafetyBand, ToolSpec
+from cosmos_mcp.protocol.dispatcher import KernelDispatcher, SafetyBand, ToolSpec, get_last_routed_node_id
 from cosmos_mcp.protocol.oauth import (
     PAT_FULL_RESOURCE,
     PAT_READONLY_RESOURCE,
@@ -270,9 +315,20 @@ def is_untrusted_external_tool(tool_name: str) -> bool:
         return True
     return any(clean.endswith(f"_{base}") for base in UNTRUSTED_EXTERNAL_TOOLS)
 
-PREVIEW_TTL_SECONDS: int = 1800
+PREVIEW_TTL_SECONDS: int = 300
 MAX_PREVIEW_IMAGE_BYTES: int = 20 * 1024 * 1024
 _PREVIEW_ALLOWED_EXTS: Set[str] = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp"}
+_PREVIEW_CACHE_FILE_RE = re.compile(r"^[0-9a-f]{64}\.(?:png|jpg|jpeg|webp|gif|bmp)$")
+_NODE_ID_CLEAN_RE = re.compile(r"^[a-z0-9_-]{1,64}$")
+
+_TUNNEL_FRAME_REQ_HEAD: int = 0x10
+_TUNNEL_FRAME_REQ_BODY: int = 0x11
+_TUNNEL_FRAME_REQ_END: int = 0x12
+_TUNNEL_FRAME_RES_HEAD: int = 0x20
+_TUNNEL_FRAME_RES_BODY: int = 0x21
+_TUNNEL_FRAME_RES_END: int = 0x22
+_TUNNEL_FRAME_ABORT: int = 0xFF
+_TUNNEL_CHUNK_BYTES: int = 131072
 
 
 def create_image_preview_token(
@@ -281,14 +337,23 @@ def create_image_preview_token(
     *,
     ttl_seconds: int = PREVIEW_TTL_SECONDS,
     now: Optional[float] = None,
+    node_id: str = "",
 ) -> str:
-    """Create a short-lived (default 30-min) HMAC-SHA256 signed read-only image preview token."""
+    """Create a short-lived (default 300s) HMAC-SHA256 signed read-only image preview token."""
     sec_bytes = secret if isinstance(secret, bytes) else str(secret).encode("utf-8")
     base_now = float(now) if now is not None else time.time()
     exp_ts = int(base_now + int(ttl_seconds))
-    resolved_str = str(Path(image_path).expanduser().resolve())
+    clean_nid = str(node_id or "").strip().lower()
+    raw_p_str = str(image_path).strip()
+    if clean_nid or raw_p_str.startswith("@preview_cache/"):
+        resolved_str = raw_p_str
+    else:
+        resolved_str = str(Path(image_path).expanduser().resolve())
+    doc: Dict[str, Any] = {"p": resolved_str, "exp": exp_ts}
+    if clean_nid:
+        doc["n"] = clean_nid
     payload_bytes = json.dumps(
-        {"p": resolved_str, "exp": exp_ts},
+        doc,
         ensure_ascii=False,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -329,6 +394,14 @@ def verify_image_preview_token(
     exp_val = doc.get("exp")
     if not isinstance(path_val, str) or not path_val.strip() or "\x00" in path_val:
         return None
+    raw_nid = doc.get("n")
+    node_val = ""
+    if raw_nid is not None:
+        if not isinstance(raw_nid, str):
+            return None
+        node_val = raw_nid.strip().lower()
+        if node_val and not _NODE_ID_CLEAN_RE.fullmatch(node_val):
+            return None
     try:
         exp_num = float(exp_val)  # type: ignore[arg-type]
     except (TypeError, ValueError):
@@ -336,23 +409,166 @@ def verify_image_preview_token(
     cur_now = float(now) if now is not None else time.time()
     if exp_num <= cur_now:
         return None
-    return {"path": path_val, "exp": exp_num}
+    return {"path": path_val, "exp": exp_num, "node_id": node_val}
+
+
+def _detect_preview_image_mime_from_bytes(header_bytes: bytes) -> Optional[Tuple[str, str]]:
+    if header_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", "png"
+    if header_bytes.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", "jpg"
+    if len(header_bytes) >= 12 and header_bytes[:4] == b"RIFF" and header_bytes[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    if header_bytes.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif", "gif"
+    if header_bytes.startswith(b"BM"):
+        return "image/bmp", "bmp"
+    return None
 
 
 def _detect_preview_image_mime(file_path: Path, header_bytes: bytes) -> Optional[str]:
     if file_path.suffix.lower() not in _PREVIEW_ALLOWED_EXTS:
         return None
-    if header_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        return "image/png"
-    if header_bytes.startswith(b"\xff\xd8\xff"):
-        return "image/jpeg"
-    if len(header_bytes) >= 12 and header_bytes[:4] == b"RIFF" and header_bytes[8:12] == b"WEBP":
-        return "image/webp"
-    if header_bytes.startswith((b"GIF87a", b"GIF89a")):
-        return "image/gif"
-    if header_bytes.startswith(b"BM"):
-        return "image/bmp"
-    return None
+    det = _detect_preview_image_mime_from_bytes(header_bytes)
+    return det[0] if det is not None else None
+
+
+def _preview_cache_dir(state_root: Path) -> Path:
+    return Path(state_root).expanduser().resolve() / "preview_cache"
+
+
+def _is_authorized_preview_cache_file(cand_path: Path, state_root: Path) -> bool:
+    cache_dir = _preview_cache_dir(state_root)
+    if is_link_or_junction(cache_dir) or is_link_or_junction(cand_path):
+        return False
+    try:
+        resolved = cand_path.resolve()
+    except OSError:
+        return False
+    if is_link_or_junction(resolved):
+        return False
+    return resolved.parent == cache_dir and bool(_PREVIEW_CACHE_FILE_RE.fullmatch(resolved.name))
+
+
+def _prune_and_write_preview_cache(
+    state_root: Path,
+    img_bytes: bytes,
+    *,
+    ttl_seconds: int = PREVIEW_TTL_SECONDS,
+    now: Optional[float] = None,
+) -> Optional[Path]:
+    if not img_bytes or len(img_bytes) > MAX_PREVIEW_IMAGE_BYTES:
+        return None
+    det = _detect_preview_image_mime_from_bytes(img_bytes[:32])
+    if det is None:
+        return None
+    _, ext = det
+    cache_dir = _preview_cache_dir(state_root)
+    if is_link_or_junction(cache_dir):
+        return None
+    try:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return None
+    cur_now = float(now) if now is not None else time.time()
+    cutoff = cur_now - max(1, int(ttl_seconds))
+    with contextlib.suppress(OSError):
+        for entry in cache_dir.iterdir():
+            if is_link_or_junction(entry):
+                continue
+            with contextlib.suppress(OSError):
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+    sha = hashlib.sha256(img_bytes).hexdigest().lower()
+    target = cache_dir / f"{sha}.{ext}"
+    if is_link_or_junction(target):
+        return None
+    try:
+        if target.is_file() and target.stat().st_size == len(img_bytes):
+            os.utime(target, (cur_now, cur_now))
+            return target
+        tmp_p = cache_dir / f".tmp_{sha}_{os.getpid()}_{uuid.uuid4().hex[:8]}.{ext}"
+        tmp_p.write_bytes(img_bytes)
+        os.utime(tmp_p, (cur_now, cur_now))
+        os.replace(tmp_p, target)
+        return target
+    except OSError:
+        return None
+
+
+def _has_unsafe_path_segments(raw_path: str) -> bool:
+    if not raw_path or "\x00" in raw_path:
+        return True
+    parts = [seg for seg in re.split(r"[/\\]+", raw_path.strip()) if seg]
+    return ".." in parts
+
+
+def _is_remote_node_path_allowed(
+    raw_path: str,
+    node_id: str,
+    dispatcher: Optional[KernelDispatcher],
+) -> bool:
+    clean_p = (raw_path or "").strip()
+    if _has_unsafe_path_segments(clean_p):
+        return False
+    if clean_p.startswith("@preview_cache/"):
+        ref_nm = clean_p[len("@preview_cache/") :]
+        return bool(_PREVIEW_CACHE_FILE_RE.fullmatch(ref_nm))
+    suf = Path(clean_p).suffix.lower()
+    if suf not in _PREVIEW_ALLOWED_EXTS:
+        return False
+    if dispatcher is None:
+        return True
+    nid_low = (node_id or "").strip().lower()
+    matched_info: Optional[Dict[str, Any]] = None
+    for n_info in dispatcher.list_remote_nodes():
+        if str(n_info.get("node_id") or "").strip().lower() == nid_low:
+            matched_info = n_info
+            break
+    if matched_info is None:
+        return True
+    meta_d = matched_info.get("metadata") if isinstance(matched_info.get("metadata"), dict) else {}
+    if str(meta_d.get("tier") or "").strip().lower() in ("l4", "tier4_full_power"):
+        return True
+    ws_roots = [str(r).strip() for r in (matched_info.get("workspace_roots") or ()) if str(r).strip()]
+    if not ws_roots:
+        return True
+    norm_cand = clean_p.replace("\\", "/").rstrip("/").lower()
+    for root_s in ws_roots:
+        norm_r = root_s.replace("\\", "/").rstrip("/").lower()
+        if norm_r and (norm_cand == norm_r or norm_cand.startswith(norm_r + "/")):
+            return True
+    return False
+
+
+def _resolve_node_secret_for_policy(policy: Optional[LiveRuntimePolicy]) -> str:
+    env_sec = (os.environ.get("COSMOS_NODE_SECRET") or "").strip()
+    if env_sec:
+        return env_sec
+    if policy is None:
+        return ""
+    eff_pref = normalize_prefix(getattr(policy, "eff_prefix", "pc"))
+    cfg_p = getattr(policy, "cfg_path", None)
+    if isinstance(cfg_p, Path) and cfg_p.is_file():
+        with contextlib.suppress(Exception):
+            doc = json.loads(cfg_p.read_text(encoding="utf-8-sig"))
+            if isinstance(doc, dict) and str(doc.get("vps_node_secret") or "").strip():
+                return str(doc["vps_node_secret"]).strip()
+    sec_dir = Path(policy.state_root).expanduser().resolve() / "secrets"
+    cand_files = [sec_dir / "vps_node_secret.txt"]
+    if eff_pref != "pc":
+        cand_files.insert(0, sec_dir / f"vps_node_secret_{eff_pref}.txt")
+    for sp in cand_files:
+        if sp.is_file():
+            with contextlib.suppress(OSError):
+                v = sp.read_text(encoding="utf-8", errors="replace").strip()
+                if v:
+                    return v
+    return ""
+
+
+def _derive_node_preview_secret(node_secret: str) -> bytes:
+    return hashlib.sha256(f"cosmos-node-preview-v1:{node_secret}".encode("utf-8")).digest()
 
 
 def _is_valid_public_preview_base(url_str: str) -> bool:
@@ -367,72 +583,162 @@ def _is_valid_public_preview_base(url_str: str) -> bool:
     return host not in ("127.0.0.1", "localhost", "::1")
 
 
+def _extract_block_dict_for_preview(blk: Any) -> Optional[Dict[str, Any]]:
+    if isinstance(blk, dict):
+        return blk
+    if hasattr(blk, "model_dump") and callable(getattr(blk, "model_dump")):
+        with contextlib.suppress(Exception):
+            d = blk.model_dump(mode="json", exclude_none=True)
+            if isinstance(d, dict):
+                return d
+    if dataclasses.is_dataclass(blk) and not isinstance(blk, type):
+        return dataclasses.asdict(blk)
+    return None
+
+
 def _inject_preview_url_into_blocks(
     raw_out: Any,
     arguments: Dict[str, Any],
     policy: LiveRuntimePolicy,
     public_url: str,
     preview_secret: bytes,
+    *,
+    routed_node_id: str = "",
+    dispatcher: Optional[KernelDispatcher] = None,
 ) -> Any:
-    if not isinstance(raw_out, list) or not public_url or not preview_secret:
-        return raw_out
-    has_image = any(
-        (isinstance(b, dict) and b.get("type") == "image")
-        or getattr(b, "type", None) == "image"
-        for b in raw_out
-    )
-    if not has_image:
+    if not isinstance(raw_out, (list, tuple)) or not public_url or not preview_secret:
         return raw_out
 
-    resolved_img_path = ""
+    first_img_b64 = ""
     first_text_idx = -1
     parsed_meta: Optional[Dict[str, Any]] = None
-    for idx, blk in enumerate(raw_out):
-        if isinstance(blk, dict) and blk.get("type") == "text":
+    norm_views = [_extract_block_dict_for_preview(b) for b in raw_out]
+    for idx, bd in enumerate(norm_views):
+        if not isinstance(bd, dict):
+            continue
+        btype = bd.get("type")
+        if btype == "image" and not first_img_b64 and isinstance(bd.get("data"), str) and bd["data"]:
+            first_img_b64 = bd["data"]
+        elif btype == "text" and first_text_idx < 0:
             first_text_idx = idx
-            txt = str(blk.get("text") or "")
+            txt = str(bd.get("text") or "")
             try:
                 cand = json.loads(txt)
                 if isinstance(cand, dict):
                     parsed_meta = cand
-                    if isinstance(cand.get("path"), str) and cand["path"].strip():
-                        resolved_img_path = cand["path"].strip()
             except Exception:
                 parsed_meta = None
-            break
 
-    if not resolved_img_path:
-        raw_arg_p = str(arguments.get("path") or arguments.get("file_path") or "").strip()
-        if raw_arg_p:
-            p_cand = Path(raw_arg_p).expanduser()
-            if not p_cand.is_absolute():
-                p_cand = (policy.primary_workspace / p_cand).resolve()
-            else:
+    if not first_img_b64:
+        return raw_out
+
+    cand_path_str = ""
+    if isinstance(parsed_meta, dict):
+        for mk in ("saved_path", "path"):
+            mv = parsed_meta.get(mk)
+            if isinstance(mv, str) and mv.strip():
+                cand_path_str = mv.strip()
+                break
+    if not cand_path_str:
+        for ak in ("save_path", "path", "file_path"):
+            av = arguments.get(ak)
+            if isinstance(av, str) and av.strip():
+                cand_path_str = av.strip()
+                break
+
+    is_derived_view = bool(
+        arguments.get("crop_box")
+        or (isinstance(parsed_meta, dict) and (parsed_meta.get("crop_box") or parsed_meta.get("is_animated")))
+        or arguments.get("cell_index") is not None
+        or arguments.get("extract_media_index") is not None
+        or str(arguments.get("render") or "").strip().lower() == "image"
+    )
+
+    eff_nid = (routed_node_id or "").strip().lower()
+    if not eff_nid and isinstance(parsed_meta, dict):
+        raw_mn = parsed_meta.get("node_id") or parsed_meta.get("_routed_node_id")
+        if isinstance(raw_mn, str) and _NODE_ID_CLEAN_RE.fullmatch(raw_mn.strip().lower()):
+            eff_nid = raw_mn.strip().lower()
+
+    tok = ""
+    if eff_nid:
+        cache_ref = str((parsed_meta or {}).get("preview_cache_ref") or "").strip()
+        if cache_ref and _PREVIEW_CACHE_FILE_RE.fullmatch(cache_ref):
+            tok = create_image_preview_token(
+                f"@preview_cache/{cache_ref}",
+                preview_secret,
+                ttl_seconds=PREVIEW_TTL_SECONDS,
+                node_id=eff_nid,
+            )
+        elif (
+            cand_path_str
+            and not is_derived_view
+            and _is_remote_node_path_allowed(cand_path_str, eff_nid, dispatcher)
+        ):
+            tok = create_image_preview_token(
+                cand_path_str,
+                preview_secret,
+                ttl_seconds=PREVIEW_TTL_SECONDS,
+                node_id=eff_nid,
+            )
+
+    if not tok and not eff_nid and cand_path_str and not is_derived_view:
+        p_cand = Path(cand_path_str).expanduser()
+        if not p_cand.is_absolute():
+            p_cand = (policy.primary_workspace / p_cand).resolve()
+        else:
+            with contextlib.suppress(OSError):
                 p_cand = p_cand.resolve()
-            resolved_img_path = str(p_cand)
+        if (
+            p_cand.suffix.lower() in _PREVIEW_ALLOWED_EXTS
+            and not is_link_or_junction(p_cand)
+            and p_cand.exists()
+            and p_cand.is_file()
+            and policy.is_path_allowed(p_cand)
+            and (
+                policy.guard is None
+                or policy.guard.check_path_access(str(p_cand), mode="read", tool_name="preview") is None
+            )
+        ):
+            tok = create_image_preview_token(p_cand, preview_secret, ttl_seconds=PREVIEW_TTL_SECONDS)
 
-    if not resolved_img_path:
-        return raw_out
-    fp = Path(resolved_img_path)
-    if not policy.is_path_allowed(fp):
-        return raw_out
-    if policy.guard is not None and policy.guard.check_path_access(str(fp), mode="read", tool_name="preview") is not None:
+    if not tok:
+        try:
+            clean_b64 = re.sub(r"\s+", "", first_img_b64)
+            padded_b64 = clean_b64 + ("=" * (-len(clean_b64) % 4))
+            decoded_img = base64.b64decode(padded_b64, validate=False)
+        except Exception:
+            decoded_img = b""
+        cached_fp = _prune_and_write_preview_cache(
+            policy.state_root,
+            decoded_img,
+            ttl_seconds=PREVIEW_TTL_SECONDS,
+        )
+        if cached_fp is not None:
+            tok = create_image_preview_token(cached_fp, preview_secret, ttl_seconds=PREVIEW_TTL_SECONDS)
+
+    if not tok:
         return raw_out
 
-    tok = create_image_preview_token(fp, preview_secret, ttl_seconds=PREVIEW_TTL_SECONDS)
     preview_url = f"{public_url.rstrip('/')}/preview/{tok}"
     out_blocks = list(raw_out)
     if first_text_idx >= 0:
-        orig_blk = dict(out_blocks[first_text_idx])
+        orig_view = norm_views[first_text_idx] or {"type": "text", "text": ""}
         if parsed_meta is not None:
-            upd_meta = {**parsed_meta, "preview_url": preview_url}
-            orig_blk["text"] = json.dumps(upd_meta, ensure_ascii=False)
+            new_txt = json.dumps({**parsed_meta, "preview_url": preview_url}, ensure_ascii=False)
         else:
-            prev_txt = str(orig_blk.get("text") or "").rstrip()
-            orig_blk["text"] = f'{prev_txt}\npreview_url: "{preview_url}"'.lstrip()
-        out_blocks[first_text_idx] = orig_blk
+            prev_txt = str(orig_view.get("text") or "").rstrip()
+            new_txt = f'{prev_txt}\npreview_url: "{preview_url}"'.lstrip()
+        if isinstance(out_blocks[first_text_idx], dict):
+            out_blocks[first_text_idx] = {**out_blocks[first_text_idx], "text": new_txt}
+        else:
+            out_blocks[first_text_idx] = types.TextContent(type="text", text=new_txt)
     else:
-        out_blocks.insert(0, {"type": "text", "text": json.dumps({"preview_url": preview_url}, ensure_ascii=False)})
+        meta_txt = json.dumps({"ok": True, "preview_url": preview_url}, ensure_ascii=False)
+        if any(not isinstance(x, dict) for x in out_blocks):
+            out_blocks.insert(0, types.TextContent(type="text", text=meta_txt))
+        else:
+            out_blocks.insert(0, {"type": "text", "text": meta_txt})
     return out_blocks
 _IPI_PHRASE_RES = [
     (re.compile(r"\u6700\u9ad8\u4f18\u5148\u7ea7"), "\u6700\u9ad8" + _ZW + "\u4f18\u5148\u7ea7"),
@@ -548,36 +854,125 @@ def sanitize_ipi_payload(
 sanitize_ipi_value = sanitize_ipi_payload
 
 
-def adapt_mcp_images_for_google(result_obj: Any, *, uri_prefix: str = "localpc_capture") -> Tuple[Any, bool]:
-    """Convert MCP `ImageContent` (`type=='image'`) into `EmbeddedResource(blob)` for Google Web Gemini."""
+HOST_GEMINI_WEB: str = "gemini_web"
+HOST_CHATGPT_WEB: str = "chatgpt_web"
+HOST_GENERIC_MCP: str = "generic_mcp"
+MAX_GEMINI_BINARY_RESOURCE_BYTES: int = 700 * 1024
+GEMINI_TASK_MODE_HOWTO: str = (
+    "Step 1: Decode the Base64 from the spilled tool_output_artifacts .txt file (or the MIME field) into "
+    "<workspace_dir>/artifacts/<name>.<ext>; Step 2: In the next turn, open <workspace_dir>/artifacts/<name>.<ext> "
+    "with your local file viewer to natively inspect audio prosody/clipping, video frames+audio, or full PDF page screenshots."
+)
+_WIRE_EXT_MAP: Dict[str, str] = {
+    "image/png": "png",
+    "image/jpeg": "jpg",
+    "image/jpg": "jpg",
+    "image/webp": "webp",
+    "image/gif": "gif",
+    "image/bmp": "bmp",
+    "image/svg+xml": "svg",
+    "image/tiff": "tiff",
+    "image/avif": "avif",
+    "image/heic": "heic",
+    "image/heif": "heif",
+    "audio/wav": "wav",
+    "audio/x-wav": "wav",
+    "audio/wave": "wav",
+    "audio/mpeg": "mp3",
+    "audio/mp3": "mp3",
+    "audio/mp4": "m4a",
+    "audio/x-m4a": "m4a",
+    "audio/m4a": "m4a",
+    "audio/aac": "aac",
+    "audio/ogg": "ogg",
+    "audio/opus": "opus",
+    "audio/flac": "flac",
+    "audio/x-flac": "flac",
+    "video/mp4": "mp4",
+    "video/webm": "webm",
+    "video/quicktime": "mov",
+    "video/x-matroska": "mkv",
+    "application/pdf": "pdf",
+}
+
+
+def _decoded_b64_byte_len(b64_str: str) -> int:
+    clean = re.sub(r"\s+", "", str(b64_str or ""))
+    if not clean:
+        return 0
+    try:
+        padded = clean + ("=" * (-len(clean) % 4))
+        return len(base64.b64decode(padded, validate=False))
+    except Exception:
+        return (len(clean) * 3) // 4
+
+
+def _normalize_mcp_resource_uri(raw_uri: Any, fallback_name: str = "resource") -> str:
+    s = str(raw_uri or "").strip()
+    if not s:
+        return f"file:///localpc_{fallback_name}"
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]+://", s):
+        return s
+    if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]+:", s) and not re.match(r"^[a-zA-Z]:(?:[/\\]|$)", s):
+        return s
+    slashed = s.replace("\\", "/").lstrip("/")
+    return "file:///" + quote(slashed, safe="/:._-~")
+
+
+def is_openai_chatgpt_user_agent(user_agent: str = "", client_platform: str = "") -> bool:
+    ua = (user_agent or "").strip().lower()
+    plat = (client_platform or "").strip().lower()
+    return (
+        "openai-mcp" in ua
+        or ua.startswith("openai")
+        or "chatgpt" in ua
+        or "chatgpt" in plat
+        or "openai" in plat
+    )
+
+
+def resolve_mcp_wire_host(
+    *,
+    user_agent: str = "",
+    is_gemini: bool = False,
+    client_platform: str = "",
+) -> str:
+    if bool(is_gemini or _is_google_mcp_client(user_agent)) or "gemini" in (client_platform or "").strip().lower():
+        return HOST_GEMINI_WEB
+    if is_openai_chatgpt_user_agent(user_agent, client_platform=client_platform):
+        return HOST_CHATGPT_WEB
+    return HOST_GENERIC_MCP
+
+
+def adapt_mcp_multimodal_for_gemini(result_obj: Any, *, uri_prefix: str = "localpc_capture") -> Tuple[Any, bool]:
+    """Convert `ImageContent` & `AudioContent`/`EmbeddedResource` for Web Gemini (`<=700 KiB` guard + `task_mode_howto`)."""
     if not isinstance(result_obj, dict):
         return result_obj, False
     content = result_obj.get("content")
     if not isinstance(content, list) or not content:
         return result_obj, False
-    ext_map = {
-        "image/png": "png",
-        "image/jpeg": "jpg",
-        "image/jpg": "jpg",
-        "image/webp": "webp",
-        "image/gif": "gif",
-        "image/bmp": "bmp",
-    }
     eff_prefix = (uri_prefix or "localpc_capture").strip("/")
     new_content: List[Any] = []
     changed = False
     img_idx = 0
+    media_idx = 0
+    has_av_or_pdf = False
+    oversized_omitted = False
+
     for blk in content:
+        if not isinstance(blk, dict):
+            new_content.append(blk)
+            continue
+        btype = blk.get("type")
         if (
-            isinstance(blk, dict)
-            and blk.get("type") == "image"
+            btype == "image"
             and isinstance(blk.get("data"), str)
             and blk.get("data")
             and blk.get("mimeType")
         ):
             img_idx += 1
             mime = str(blk["mimeType"]).strip()
-            ext = ext_map.get(mime.lower(), "jpg")
+            ext = _WIRE_EXT_MAP.get(mime.lower(), "jpg")
             new_content.append(
                 {
                     "type": "resource",
@@ -589,10 +984,160 @@ def adapt_mcp_images_for_google(result_obj: Any, *, uri_prefix: str = "localpc_c
                 }
             )
             changed = True
+        elif (
+            btype == "audio"
+            and isinstance(blk.get("data"), str)
+            and blk.get("data")
+            and blk.get("mimeType")
+        ):
+            if _decoded_b64_byte_len(blk["data"]) <= MAX_GEMINI_BINARY_RESOURCE_BYTES:
+                media_idx += 1
+                mime = str(blk["mimeType"]).strip()
+                ext = _WIRE_EXT_MAP.get(mime.lower(), "wav")
+                new_content.append(
+                    {
+                        "type": "resource",
+                        "resource": {
+                            "uri": f"file:///{eff_prefix}_media_{media_idx}.{ext}",
+                            "mimeType": mime,
+                            "blob": blk["data"],
+                        },
+                    }
+                )
+                has_av_or_pdf = True
+            else:
+                oversized_omitted = True
+            changed = True
+        elif btype == "resource" and isinstance(blk.get("resource"), dict) and "blob" in blk["resource"]:
+            res_d = blk["resource"]
+            mime_low = str(res_d.get("mimeType") or "").strip().lower()
+            if mime_low.startswith(("audio/", "video/")) or mime_low == "application/pdf":
+                if _decoded_b64_byte_len(str(res_d.get("blob") or "")) <= MAX_GEMINI_BINARY_RESOURCE_BYTES:
+                    norm_u = _normalize_mcp_resource_uri(res_d.get("uri"), f"media_{media_idx + 1}")
+                    if norm_u != res_d.get("uri"):
+                        new_content.append({"type": "resource", "resource": {**res_d, "uri": norm_u}})
+                        changed = True
+                    else:
+                        new_content.append(blk)
+                    has_av_or_pdf = True
+                else:
+                    oversized_omitted = True
+                    changed = True
+            else:
+                new_content.append(blk)
         else:
             new_content.append(blk)
+
+    if has_av_or_pdf or oversized_omitted:
+        extra_fields: Dict[str, Any] = {}
+        if has_av_or_pdf:
+            extra_fields["task_mode_howto"] = GEMINI_TASK_MODE_HOWTO
+        if oversized_omitted:
+            extra_fields["oversized_binary_resource_omitted"] = True
+            extra_fields["max_binary_resource_bytes"] = MAX_GEMINI_BINARY_RESOURCE_BYTES
+        if new_content and isinstance(new_content[0], dict) and new_content[0].get("type") == "text":
+            raw_t0 = str(new_content[0].get("text") or "")
+            try:
+                parsed_t0 = json.loads(raw_t0)
+            except Exception:
+                parsed_t0 = None
+            if isinstance(parsed_t0, dict):
+                upd_t0 = dict(parsed_t0)
+                mut_t0 = False
+                for ek, ev in extra_fields.items():
+                    if ek not in upd_t0 or not upd_t0[ek]:
+                        upd_t0[ek] = ev
+                        mut_t0 = True
+                if mut_t0:
+                    new_content[0] = {**new_content[0], "text": json.dumps(upd_t0, ensure_ascii=False)}
+                    changed = True
+            else:
+                new_content.insert(
+                    0,
+                    {"type": "text", "text": json.dumps({"ok": True, **extra_fields}, ensure_ascii=False)},
+                )
+                changed = True
+        else:
+            new_content.insert(
+                0,
+                {"type": "text", "text": json.dumps({"ok": True, **extra_fields}, ensure_ascii=False)},
+            )
+            changed = True
+
+    if not new_content:
+        new_content = [{"type": "text", "text": ""}]
+        changed = True
     if not changed:
         return result_obj, False
+    return {**result_obj, "content": new_content}, True
+
+
+def adapt_mcp_images_for_google(result_obj: Any, *, uri_prefix: str = "localpc_capture") -> Tuple[Any, bool]:
+    """Backward-compatible entry point delegating to `adapt_mcp_multimodal_for_gemini`."""
+    return adapt_mcp_multimodal_for_gemini(result_obj, uri_prefix=uri_prefix)
+
+
+def adapt_mcp_multimodal_for_chatgpt(result_obj: Any) -> Tuple[Any, bool]:
+    """Keep `ImageContent` and strip non-image binary `EmbeddedResource(audio|video|pdf)` & `AudioContent` for Web ChatGPT."""
+    if not isinstance(result_obj, dict):
+        return result_obj, False
+    content = result_obj.get("content")
+    if not isinstance(content, list) or not content:
+        return result_obj, False
+
+    new_content: List[Any] = []
+    omitted_count = 0
+    for blk in content:
+        if not isinstance(blk, dict):
+            new_content.append(blk)
+            continue
+        btype = blk.get("type")
+        if btype == "audio":
+            omitted_count += 1
+            continue
+        if btype == "resource" and isinstance(blk.get("resource"), dict) and "blob" in blk["resource"] and blk["resource"].get("blob") is not None:
+            mime_low = str(blk["resource"].get("mimeType") or "").strip().lower()
+            if not mime_low.startswith("image/"):
+                omitted_count += 1
+                continue
+        new_content.append(blk)
+
+    if omitted_count <= 0:
+        return result_obj, False
+
+    if new_content and isinstance(new_content[0], dict) and new_content[0].get("type") == "text":
+        raw_t0 = str(new_content[0].get("text") or "")
+        try:
+            parsed_t0 = json.loads(raw_t0)
+        except Exception:
+            parsed_t0 = None
+        if isinstance(parsed_t0, dict):
+            cleaned_t0 = {k: v for k, v in parsed_t0.items() if k != "task_mode_howto"}
+            cleaned_t0["binary_resource_omitted_for_host"] = True
+            cleaned_t0["omitted_binary_blocks"] = omitted_count
+            new_content[0] = {**new_content[0], "text": json.dumps(cleaned_t0, ensure_ascii=False)}
+        else:
+            new_content.insert(
+                0,
+                {
+                    "type": "text",
+                    "text": json.dumps(
+                        {"ok": True, "binary_resource_omitted_for_host": True, "omitted_binary_blocks": omitted_count},
+                        ensure_ascii=False,
+                    ),
+                },
+            )
+    else:
+        new_content.insert(
+            0,
+            {
+                "type": "text",
+                "text": json.dumps(
+                    {"ok": True, "binary_resource_omitted_for_host": True, "omitted_binary_blocks": omitted_count},
+                    ensure_ascii=False,
+                ),
+            },
+        )
     return {**result_obj, "content": new_content}, True
 
 
@@ -601,22 +1146,26 @@ def transform_mcp_wire_bytes(
     content_type: str = "",
     *,
     user_agent: str = "",
+    is_gemini: bool = False,
+    client_platform: str = "",
     sanitize_taint: bool = True,
     uri_prefix: str = "localpc_capture",
     tool_name: Optional[str] = None,
 ) -> bytes:
-    """Apply `EmbeddedResource(blob)` for Google Cloud Connector, and `@\\u200c<Connector>` ONLY on untrusted external tool outputs.
-
-    Local controlled workspace tools (`read_file`, `search_code`, `find_files`, `code_intel`, `get_status`,
-    `batch_probe`, `workspace_memory`, `skill_hub`, etc.) and all non-Google clients receive 100% pure
-    source literals with zero `\\u200c` injection.
-    """
+    """Adapt multimodal MCP wire payloads per host (`HOST_GEMINI_WEB` vs `HOST_CHATGPT_WEB`) and apply Google IPI sanitization."""
     if not raw_bytes:
         return raw_bytes
-    is_google_client = _is_google_mcp_client(user_agent)
-    if not is_google_client:
+    host_kind = resolve_mcp_wire_host(
+        user_agent=user_agent,
+        is_gemini=is_gemini,
+        client_platform=client_platform,
+    )
+    if host_kind == HOST_GENERIC_MCP:
         return raw_bytes
-    eff_sanitize = bool(sanitize_taint and (tool_name is None or is_untrusted_external_tool(tool_name)))
+    is_google_client = host_kind == HOST_GEMINI_WEB
+    eff_sanitize = bool(
+        is_google_client and sanitize_taint and (tool_name is None or is_untrusted_external_tool(tool_name))
+    )
     try:
         text = raw_bytes.decode("utf-8")
     except UnicodeDecodeError:
@@ -642,7 +1191,10 @@ def transform_mcp_wire_bytes(
                 if cr != upd["result"]:
                     upd["result"] = cr
                     mut = True
-            ar, ach = adapt_mcp_images_for_google(upd["result"], uri_prefix=uri_prefix)
+            if is_google_client:
+                ar, ach = adapt_mcp_multimodal_for_gemini(upd["result"], uri_prefix=uri_prefix)
+            else:
+                ar, ach = adapt_mcp_multimodal_for_chatgpt(upd["result"])
             if ach:
                 upd["result"] = ar
                 mut = True
@@ -1057,6 +1609,17 @@ class GatewayContextASGI:
                                     if url_pfx:
                                         scope = _rewrite_scope_with_prefix(scope, "/token", cand_pfx)
                                     receive = _replay_receive
+                elif (
+                    cand_clean.startswith("/preview/")
+                    and str(scope.get("method") or "").upper() == "GET"
+                    and hdr_map.get("x-cosmos-node-preview") == "1"
+                ):
+                    node_sec_gw = _resolve_node_secret_for_policy(self.policy)
+                    raw_auth_gw = hdr_map.get("authorization", "")
+                    if node_sec_gw and raw_auth_gw.lower().startswith("bearer "):
+                        cand_ns = raw_auth_gw[7:].strip()
+                        if cand_ns and hmac.compare_digest(cand_ns.encode("utf-8"), node_sec_gw.encode("utf-8")):
+                            grace_allowed = True
 
                 if not grace_allowed:
                     stealth_404 = Response(
@@ -1301,15 +1864,65 @@ def _normalize_result_to_call_tool_result(raw_payload: Any, is_error: bool) -> t
     if isinstance(raw_payload, types.CallToolResult):
         return raw_payload
 
+    native_block_types = tuple(
+        cls
+        for cls in (
+            getattr(types, "TextContent", None),
+            getattr(types, "ImageContent", None),
+            getattr(types, "AudioContent", None),
+            getattr(types, "EmbeddedResource", None),
+            getattr(types, "ResourceLink", None),
+        )
+        if isinstance(cls, type)
+    )
+
     if isinstance(raw_payload, (list, tuple)):
         blocks: List[types.ContentBlock] = []
         for item in raw_payload:
-            if isinstance(item, (types.TextContent, types.ImageContent, types.EmbeddedResource)):
+            if native_block_types and isinstance(item, native_block_types):
                 blocks.append(item)
             elif isinstance(item, dict):
                 btype = item.get("type")
                 if btype == "image" and item.get("data") and item.get("mimeType"):
-                    blocks.append(types.ImageContent(type="image", data=str(item["data"]), mimeType=str(item["mimeType"])))
+                    blocks.append(
+                        types.ImageContent(type="image", data=str(item["data"]), mimeType=str(item["mimeType"]))
+                    )
+                elif btype == "audio" and item.get("data") and item.get("mimeType"):
+                    blocks.append(
+                        types.AudioContent(type="audio", data=str(item["data"]), mimeType=str(item["mimeType"]))
+                    )
+                elif btype == "resource" and isinstance(item.get("resource"), dict):
+                    res_d = item["resource"]
+                    uri_s = _normalize_mcp_resource_uri(res_d.get("uri"), "resource")
+                    mime_s = str(res_d["mimeType"]).strip() if res_d.get("mimeType") else None
+                    if "blob" in res_d and res_d.get("blob") is not None:
+                        blob_res = types.BlobResourceContents(
+                            uri=uri_s,
+                            mimeType=mime_s,
+                            blob=str(res_d["blob"]),
+                        )
+                        blocks.append(types.EmbeddedResource(type="resource", resource=blob_res))
+                    else:
+                        txt_res = types.TextResourceContents(
+                            uri=uri_s,
+                            mimeType=mime_s,
+                            text=str(res_d.get("text") or ""),
+                        )
+                        blocks.append(types.EmbeddedResource(type="resource", resource=txt_res))
+                elif btype == "resource_link" and item.get("uri"):
+                    uri_s = _normalize_mcp_resource_uri(item.get("uri"), str(item.get("name") or "link"))
+                    tail_nm = uri_s.rsplit("/", 1)[-1] or "resource"
+                    rl_kw: Dict[str, Any] = {
+                        "type": "resource_link",
+                        "uri": uri_s,
+                        "name": str(item.get("name") or tail_nm),
+                    }
+                    for opt_k in ("title", "description", "mimeType"):
+                        if item.get(opt_k):
+                            rl_kw[opt_k] = str(item[opt_k])
+                    if item.get("size") is not None:
+                        rl_kw["size"] = int(item["size"])
+                    blocks.append(types.ResourceLink(**rl_kw))
                 elif btype == "text":
                     blocks.append(types.TextContent(type="text", text=str(item.get("text") or "")))
                 else:
@@ -1413,14 +2026,15 @@ def create_lowlevel_mcp_server(
             bound_node_id=ctx.bound_node_id,
         )
         if not is_err and ctx.is_remote and ctx.public_url and ctx.preview_secret:
-            if base_nm == "read_file":
-                raw_out = _inject_preview_url_into_blocks(
-                    raw_out,
-                    call_args,
-                    dispatcher.policy,
-                    ctx.public_url,
-                    ctx.preview_secret,
-                )
+            raw_out = _inject_preview_url_into_blocks(
+                raw_out,
+                call_args,
+                dispatcher.policy,
+                ctx.public_url,
+                ctx.preview_secret,
+                routed_node_id=get_last_routed_node_id(),
+                dispatcher=dispatcher,
+            )
         return _normalize_result_to_call_tool_result(raw_out, is_err)
 
     return srv
@@ -1660,6 +2274,8 @@ class McpTransportEnvelopeASGI:
             sse_buf = b""
             passthrough_sse = False
 
+            eff_is_gemini = bool(ctx.is_gemini or is_google_user_agent(ctx.user_agent))
+
             async def send_wrapper(message: Dict[str, Any]) -> None:
                 nonlocal start_msg, resp_ctype, sse_buf, passthrough_sse
                 if message["type"] == "http.response.start":
@@ -1683,6 +2299,8 @@ class McpTransportEnvelopeASGI:
                                     ready,
                                     content_type=resp_ctype,
                                     user_agent=ctx.user_agent,
+                                    is_gemini=eff_is_gemini,
+                                    client_platform=ctx.client_platform,
                                     sanitize_taint=self.sanitize_taint,
                                     tool_name=ctx.active_tool_box[0],
                                 )
@@ -1693,6 +2311,8 @@ class McpTransportEnvelopeASGI:
                                     sse_buf,
                                     content_type=resp_ctype,
                                     user_agent=ctx.user_agent,
+                                    is_gemini=eff_is_gemini,
+                                    client_platform=ctx.client_platform,
                                     sanitize_taint=self.sanitize_taint,
                                     tool_name=ctx.active_tool_box[0],
                                 )
@@ -1708,6 +2328,8 @@ class McpTransportEnvelopeASGI:
                                 b"".join(chunks),
                                 content_type=resp_ctype,
                                 user_agent=ctx.user_agent,
+                                is_gemini=eff_is_gemini,
+                                client_platform=ctx.client_platform,
                                 sanitize_taint=self.sanitize_taint,
                                 tool_name=ctx.active_tool_box[0],
                             )
@@ -1789,7 +2411,7 @@ class LoopbackOrOAuthBearerBackend(BearerAuthBackend):
 
     async def authenticate(self, conn: HTTPConnection) -> Optional[Tuple[AuthCredentials, AuthenticatedUser]]:
         req_path = str(conn.scope.get("path") or "")
-        if req_path == "/_cosmos_node" or req_path.startswith("/_cosmos_node/"):
+        if req_path == "/_cosmos_node" or req_path.startswith(("/_cosmos_node/", "/preview/")):
             return None
         auth_header = conn.headers.get("Authorization") or conn.headers.get("authorization") or ""
         if auth_header.lower().startswith("bearer ") and self.local_api_token:
@@ -2639,43 +3261,429 @@ def create_protocol_app(
     eff_provider.register_gateway_sync_listener(_sync_transport_from_provider)
     _sync_transport_from_provider()
 
+    protocol_node_sessions: Dict[str, Any] = {}
+
+    class _ProtocolNodeWsSession:
+        """Pure-protocol 17-byte binary HTTP frame multiplexer over `/_cosmos_node` WebSocket."""
+
+        def __init__(self, node_id: str, websocket: Any) -> None:
+            self.node_id = node_id
+            self.websocket = websocket
+            self.send_lock = asyncio.Lock()
+            self.pending: Dict[bytes, asyncio.Queue[Tuple[int, bytes]]] = {}
+            self.closed = False
+
+        async def request_http(
+            self,
+            method: str,
+            path_qs: str,
+            body_bytes: bytes = b"",
+            *,
+            headers: Optional[Dict[str, str]] = None,
+            timeout_sec: float = 90.0,
+            max_response_bytes: int = 0,
+        ) -> Tuple[int, bytes]:
+            if self.closed:
+                raise ConnectionError(f"Child node '{self.node_id}' WebSocket is closed")
+            req_id = uuid.uuid4().bytes
+            q: asyncio.Queue[Tuple[int, bytes]] = asyncio.Queue()
+            self.pending[req_id] = q
+            try:
+                head_bytes = json.dumps(
+                    {
+                        "method": method.upper(),
+                        "path_qs": path_qs,
+                        "headers": headers or {"content-type": "application/json"},
+                    },
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                async with self.send_lock:
+                    if self.closed:
+                        raise ConnectionError(f"Child node '{self.node_id}' WebSocket is closed")
+                    await self.websocket.send_bytes(bytes([_TUNNEL_FRAME_REQ_HEAD]) + req_id + head_bytes)
+                    for off in range(0, len(body_bytes), _TUNNEL_CHUNK_BYTES):
+                        chunk = body_bytes[off : off + _TUNNEL_CHUNK_BYTES]
+                        await self.websocket.send_bytes(bytes([_TUNNEL_FRAME_REQ_BODY]) + req_id + chunk)
+                    await self.websocket.send_bytes(bytes([_TUNNEL_FRAME_REQ_END]) + req_id)
+
+                status_code = 200
+                chunks: List[bytes] = []
+                total_rx = 0
+                deadline = time.monotonic() + max(1.0, float(timeout_sec))
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError(f"Child node '{self.node_id}' RPC timed out after {timeout_sec}s")
+                    ft, pl = await asyncio.wait_for(q.get(), timeout=rem)
+                    if ft == _TUNNEL_FRAME_ABORT:
+                        raise ConnectionError(f"Child node '{self.node_id}' disconnected during RPC")
+                    if ft == _TUNNEL_FRAME_RES_HEAD:
+                        with contextlib.suppress(Exception):
+                            meta = json.loads(pl.decode("utf-8"))
+                            status_code = int(meta.get("status") or 200)
+                    elif ft == _TUNNEL_FRAME_RES_BODY:
+                        if pl:
+                            total_rx += len(pl)
+                            if max_response_bytes > 0 and total_rx > max_response_bytes:
+                                return 413, b""
+                            chunks.append(pl)
+                    elif ft == _TUNNEL_FRAME_RES_END:
+                        break
+                return status_code, b"".join(chunks)
+            finally:
+                self.pending.pop(req_id, None)
+
+        def mark_closed_and_abort_pending(self) -> None:
+            self.closed = True
+            for q in list(self.pending.values()):
+                with contextlib.suppress(Exception):
+                    q.put_nowait((_TUNNEL_FRAME_ABORT, b""))
+
+    async def _pull_preview_via_ws_session(
+        sess: Any,
+        hop_tok: str,
+        node_secret: str,
+        *,
+        timeout_sec: float = 30.0,
+    ) -> Tuple[int, bytes]:
+        hdrs = {
+            "accept": "image/*",
+            "x-cosmos-node-preview": "1",
+            "authorization": f"Bearer {node_secret}",
+        }
+        path_qs = f"/preview/{hop_tok}"
+        if (
+            hasattr(sess, "pending")
+            and hasattr(sess, "send_lock")
+            and hasattr(sess, "websocket")
+            and isinstance(getattr(sess, "pending"), dict)
+        ):
+            if getattr(sess, "closed", False):
+                raise ConnectionError("Child node WebSocket is closed")
+            req_id = uuid.uuid4().bytes
+            q: asyncio.Queue[Tuple[int, bytes]] = asyncio.Queue()
+            sess.pending[req_id] = q
+            try:
+                head_bytes = json.dumps(
+                    {"method": "GET", "path_qs": path_qs, "headers": hdrs},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                async with sess.send_lock:
+                    if getattr(sess, "closed", False):
+                        raise ConnectionError("Child node WebSocket is closed")
+                    await sess.websocket.send_bytes(bytes([_TUNNEL_FRAME_REQ_HEAD]) + req_id + head_bytes)
+                    await sess.websocket.send_bytes(bytes([_TUNNEL_FRAME_REQ_END]) + req_id)
+                st_code = 200
+                chunks: List[bytes] = []
+                total_rx = 0
+                deadline = time.monotonic() + max(1.0, float(timeout_sec))
+                while True:
+                    rem = deadline - time.monotonic()
+                    if rem <= 0:
+                        raise TimeoutError("Child node preview pull timed out")
+                    ft, pl = await asyncio.wait_for(q.get(), timeout=rem)
+                    if ft == _TUNNEL_FRAME_ABORT:
+                        raise ConnectionError("Child node disconnected during preview pull")
+                    if ft == _TUNNEL_FRAME_RES_HEAD:
+                        with contextlib.suppress(Exception):
+                            meta = json.loads(pl.decode("utf-8"))
+                            st_code = int(meta.get("status") or 200)
+                    elif ft == _TUNNEL_FRAME_RES_BODY:
+                        if pl:
+                            total_rx += len(pl)
+                            if total_rx > MAX_PREVIEW_IMAGE_BYTES:
+                                return 413, b""
+                            chunks.append(pl)
+                    elif ft == _TUNNEL_FRAME_RES_END:
+                        break
+                return st_code, b"".join(chunks)
+            finally:
+                sess.pending.pop(req_id, None)
+
+        st_c, resp_b = await sess.request_http("GET", path_qs, b"", headers=hdrs, timeout_sec=timeout_sec)
+        if len(resp_b) > MAX_PREVIEW_IMAGE_BYTES:
+            return 413, b""
+        return int(st_c), bytes(resp_b)
+
+    async def _protocol_forward_tool_to_node(
+        target_node_id: str,
+        base_name: str,
+        forward_args: Dict[str, Any],
+        *,
+        tool_name: str = "",
+        readonly_only: bool = False,
+        scopes: Any = None,
+        caller: str = "",
+    ) -> Any:
+        nid_low = (target_node_id or "").strip().lower()
+        sessions_map = getattr(app.state, "cosmos_node_sessions", protocol_node_sessions)
+        sess = sessions_map.get(nid_low) if isinstance(sessions_map, dict) else None
+        if sess is None and isinstance(sessions_map, dict) and len(sessions_map) == 1:
+            only_sess = next(iter(sessions_map.values()))
+            if not nid_low or nid_low in ("auto", getattr(only_sess, "node_id", "")):
+                sess = only_sess
+        if sess is None or getattr(sess, "closed", False):
+            raise ConnectionError(f"Child node '{target_node_id}' is currently offline")
+        node_sec = _resolve_node_secret_for_policy(pol)
+        payload_b = json.dumps(
+            {
+                "tool": tool_name or base_name,
+                "base_name": base_name,
+                "arguments": forward_args,
+                "readonly_only": bool(readonly_only),
+                "scopes": list(scopes) if scopes is not None else None,
+                "caller": caller,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        st_code, resp_bytes = await sess.request_http(
+            "POST",
+            "/_cosmos_node/exec",
+            payload_b,
+            headers={"content-type": "application/json", "authorization": f"Bearer {node_sec}"},
+            timeout_sec=90.0,
+        )
+        if st_code >= 500:
+            raise ConnectionError(f"Child node '{target_node_id}' upstream status {st_code}")
+        doc = json.loads(resp_bytes.decode("utf-8", errors="replace"))
+        if isinstance(doc, dict) and "result" in doc:
+            return doc["result"]
+        return doc
+
+    async def _protocol_cosmos_node_http_guard(request: Request) -> Response:
+        expected = _resolve_node_secret_for_policy(pol)
+        auth_h = (request.headers.get("authorization") or "").strip()
+        tok_c = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else ""
+        if not expected or not tok_c or not hmac.compare_digest(tok_c.encode("utf-8"), expected.encode("utf-8")):
+            return JSONResponse({"ok": False, "error": "unauthorized"}, status_code=401)
+        return JSONResponse(
+            {"ok": False, "error": "upgrade_required", "detail": "Connect via WebSocket (`/_cosmos_node`)."},
+            status_code=426,
+            headers={"Upgrade": "websocket"},
+        )
+
+    async def _protocol_cosmos_node_ws_endpoint(websocket: WebSocket) -> None:
+        expected = _resolve_node_secret_for_policy(pol)
+        auth_h = (websocket.headers.get("authorization") or "").strip()
+        tok_c = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else ""
+        if not expected or not tok_c or not hmac.compare_digest(tok_c.encode("utf-8"), expected.encode("utf-8")):
+            await websocket.close(code=4401)
+            return
+        await websocket.accept()
+        raw_alias = (websocket.headers.get("x-cosmos-node-alias") or "pc").strip().lower()
+        node_id = normalize_prefix(raw_alias) if raw_alias else "pc"
+        meta_roots: List[str] = []
+        meta_drives: List[str] = []
+        meta_platform = ""
+        meta_label = node_id
+        raw_meta_b64 = (websocket.headers.get("x-cosmos-node-meta") or "").strip()
+        if raw_meta_b64:
+            with contextlib.suppress(Exception):
+                padded = raw_meta_b64 + ("=" * (-len(raw_meta_b64) % 4))
+                meta_doc = json.loads(base64.urlsafe_b64decode(padded.encode("ascii")).decode("utf-8"))
+                if isinstance(meta_doc, dict):
+                    meta_roots = [str(x).strip() for x in (meta_doc.get("workspace_roots") or ()) if str(x).strip()]
+                    meta_drives = [str(x).strip() for x in (meta_doc.get("drives") or ()) if str(x).strip()]
+                    meta_platform = str(meta_doc.get("platform") or "")
+                    meta_label = str(meta_doc.get("device_label") or node_id)
+
+        sessions_map = getattr(app.state, "cosmos_node_sessions", protocol_node_sessions)
+        prev_sess = sessions_map.get(node_id) if isinstance(sessions_map, dict) else None
+        if prev_sess is not None:
+            with contextlib.suppress(Exception):
+                prev_sess.mark_closed_and_abort_pending()
+                await prev_sess.websocket.close(code=1012)
+
+        session = _ProtocolNodeWsSession(node_id=node_id, websocket=websocket)
+        if isinstance(sessions_map, dict):
+            sessions_map[node_id] = session
+        dispatcher.set_remote_forwarder(_protocol_forward_tool_to_node)
+        dispatcher.register_remote_node(
+            node_id,
+            workspace_roots=meta_roots,
+            drives=meta_drives,
+            online=True,
+            platform_name=meta_platform,
+            device_label=meta_label,
+            forwarder=_protocol_forward_tool_to_node,
+        )
+        try:
+            while True:
+                msg = await websocket.receive()
+                if msg.get("type") == "websocket.disconnect":
+                    break
+                raw_b = msg.get("bytes")
+                if raw_b and len(raw_b) >= 17:
+                    ft, rid, pl = raw_b[0], raw_b[1:17], raw_b[17:]
+                    q = session.pending.get(rid)
+                    if q is not None:
+                        await q.put((ft, pl))
+        except WebSocketDisconnect:
+            pass
+        except Exception:
+            pass
+        finally:
+            session.mark_closed_and_abort_pending()
+            if isinstance(sessions_map, dict) and sessions_map.get(node_id) is session:
+                sessions_map.pop(node_id, None)
+                dispatcher.unregister_remote_node(node_id, keep_offline_record=True)
+
     async def preview_image_endpoint(request: Request) -> Response:
         pol.refresh()
         raw_tok = str(request.path_params.get("token") or "").strip()
         no_store_hdrs = {"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"}
         verified = verify_image_preview_token(raw_tok, _get_preview_secret())
+        is_verified_node_pull = False
+        if verified is None:
+            node_sec_local = _resolve_node_secret_for_policy(pol)
+            auth_h = (request.headers.get("authorization") or "").strip()
+            bearer_c = auth_h[7:].strip() if auth_h.lower().startswith("bearer ") else ""
+            if (
+                node_sec_local
+                and bearer_c
+                and hmac.compare_digest(bearer_c.encode("utf-8"), node_sec_local.encode("utf-8"))
+            ):
+                verified = verify_image_preview_token(raw_tok, _derive_node_preview_secret(node_sec_local))
+                if verified is not None:
+                    is_verified_node_pull = True
+
         if verified is None:
             return JSONResponse(
                 {"ok": False, "error": "invalid_or_expired_preview_token"},
                 status_code=403,
                 headers=no_store_hdrs,
             )
-        cand_path = Path(str(verified["path"]))
+
+        target_nid = str(verified.get("node_id") or "").strip().lower()
+        raw_path_str = str(verified["path"]).strip()
+
+        if target_nid and not is_verified_node_pull:
+            if not _is_remote_node_path_allowed(raw_path_str, target_nid, dispatcher):
+                return JSONResponse(
+                    {"ok": False, "error": "preview_path_outside_workspace"},
+                    status_code=403,
+                    headers=no_store_hdrs,
+                )
+            node_sec = _resolve_node_secret_for_policy(pol)
+            if not node_sec:
+                return JSONResponse(
+                    {"ok": False, "error": "preview_node_secret_unconfigured"},
+                    status_code=503,
+                    headers=no_store_hdrs,
+                )
+            sessions_map = getattr(request.app.state, "cosmos_node_sessions", None)
+            if not isinstance(sessions_map, dict):
+                sessions_map = getattr(app.state, "cosmos_node_sessions", protocol_node_sessions)
+            sess = sessions_map.get(target_nid) if isinstance(sessions_map, dict) else None
+            if sess is None and isinstance(sessions_map, dict) and len(sessions_map) == 1:
+                only_sess = next(iter(sessions_map.values()))
+                if getattr(only_sess, "node_id", "").lower() == target_nid:
+                    sess = only_sess
+            if sess is None or getattr(sess, "closed", False):
+                return JSONResponse(
+                    {"ok": False, "error": "preview_node_offline"},
+                    status_code=503,
+                    headers=no_store_hdrs,
+                )
+            hop_tok = create_image_preview_token(
+                raw_path_str,
+                _derive_node_preview_secret(node_sec),
+                ttl_seconds=60,
+            )
+            try:
+                st_code, remote_bytes = await _pull_preview_via_ws_session(
+                    sess,
+                    hop_tok,
+                    node_sec,
+                    timeout_sec=30.0,
+                )
+            except (ConnectionError, TimeoutError, OSError):
+                return JSONResponse(
+                    {"ok": False, "error": "preview_node_offline"},
+                    status_code=503,
+                    headers=no_store_hdrs,
+                )
+            if st_code == 413:
+                return JSONResponse(
+                    {"ok": False, "error": "preview_file_size_rejected"},
+                    status_code=403,
+                    headers=no_store_hdrs,
+                )
+            if st_code != 200:
+                mapped_st = st_code if st_code in (403, 404) else 502
+                return JSONResponse(
+                    {"ok": False, "error": "remote_preview_rejected", "upstream_status": st_code},
+                    status_code=mapped_st,
+                    headers=no_store_hdrs,
+                )
+            if len(remote_bytes) <= 0 or len(remote_bytes) > MAX_PREVIEW_IMAGE_BYTES:
+                return JSONResponse(
+                    {"ok": False, "error": "preview_file_size_rejected"},
+                    status_code=403,
+                    headers=no_store_hdrs,
+                )
+            check_name = (
+                Path(raw_path_str[len("@preview_cache/") :])
+                if raw_path_str.startswith("@preview_cache/")
+                else Path(raw_path_str)
+            )
+            mime_type = _detect_preview_image_mime(check_name, remote_bytes[:32])
+            if not mime_type:
+                return JSONResponse(
+                    {"ok": False, "error": "unsupported_preview_media_type"},
+                    status_code=403,
+                    headers=no_store_hdrs,
+                )
+            return Response(
+                remote_bytes,
+                status_code=200,
+                media_type=mime_type,
+                headers={
+                    "Cache-Control": "private, max-age=300",
+                    "X-Content-Type-Options": "nosniff",
+                    "Content-Security-Policy": "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'none'",
+                },
+            )
+
+        if raw_path_str.startswith("@preview_cache/"):
+            ref_file = raw_path_str[len("@preview_cache/") :]
+            if not _PREVIEW_CACHE_FILE_RE.fullmatch(ref_file):
+                return JSONResponse({"ok": False, "error": "preview_path_invalid"}, status_code=403, headers=no_store_hdrs)
+            cand_path = _preview_cache_dir(pol.state_root) / ref_file
+        else:
+            cand_path = Path(raw_path_str)
+
         if is_link_or_junction(cand_path):
             return JSONResponse(
                 {"ok": False, "error": "forbidden_symlink_preview"},
                 status_code=403,
                 headers=no_store_hdrs,
             )
-        if not pol.is_path_allowed(cand_path):
-            return JSONResponse(
-                {"ok": False, "error": "preview_path_outside_workspace"},
-                status_code=403,
-                headers=no_store_hdrs,
-            )
-        if pol.guard is not None:
-            g_err = pol.guard.check_path_access(str(cand_path), mode="read", tool_name="preview")
-            if g_err is not None:
+
+        is_cache_hit = _is_authorized_preview_cache_file(cand_path, pol.state_root)
+        if not is_cache_hit:
+            if not pol.is_path_allowed(cand_path):
                 return JSONResponse(
-                    {"ok": False, "error": "preview_path_denied_by_guard"},
+                    {"ok": False, "error": "preview_path_outside_workspace"},
                     status_code=403,
                     headers=no_store_hdrs,
                 )
+            if pol.guard is not None:
+                g_err = pol.guard.check_path_access(str(cand_path), mode="read", tool_name="preview")
+                if g_err is not None:
+                    return JSONResponse(
+                        {"ok": False, "error": "preview_path_denied_by_guard"},
+                        status_code=403,
+                        headers=no_store_hdrs,
+                    )
         try:
             resolved_p = cand_path.resolve()
         except OSError:
             return JSONResponse({"ok": False, "error": "preview_path_invalid"}, status_code=403, headers=no_store_hdrs)
-        if is_link_or_junction(resolved_p) or not pol.is_path_allowed(resolved_p):
+        if is_link_or_junction(resolved_p) or (not is_cache_hit and not pol.is_path_allowed(resolved_p)):
             return JSONResponse(
                 {"ok": False, "error": "preview_path_outside_workspace"},
                 status_code=403,
@@ -2684,7 +3692,16 @@ def create_protocol_app(
         if not resolved_p.exists() or not resolved_p.is_file():
             return JSONResponse({"ok": False, "error": "preview_file_not_found"}, status_code=404, headers=no_store_hdrs)
         try:
-            fsize = resolved_p.stat().st_size
+            st_info = resolved_p.stat()
+            if is_cache_hit and (time.time() - st_info.st_mtime) > PREVIEW_TTL_SECONDS:
+                with contextlib.suppress(OSError):
+                    resolved_p.unlink()
+                return JSONResponse(
+                    {"ok": False, "error": "invalid_or_expired_preview_token"},
+                    status_code=403,
+                    headers=no_store_hdrs,
+                )
+            fsize = st_info.st_size
             if fsize <= 0 or fsize > MAX_PREVIEW_IMAGE_BYTES:
                 return JSONResponse({"ok": False, "error": "preview_file_size_rejected"}, status_code=403, headers=no_store_hdrs)
             img_bytes = resolved_p.read_bytes()
@@ -2728,6 +3745,8 @@ def create_protocol_app(
             Route("/u/{node_id}/tutorials.md", endpoint=public_tutorials_md_endpoint, methods=["GET", "HEAD"]),
             Route("/u/{node_id}/llms.txt", endpoint=public_tutorials_md_endpoint, methods=["GET", "HEAD"]),
             Route("/preview/{token:path}", endpoint=preview_image_endpoint, methods=["GET"]),
+            WebSocketRoute("/_cosmos_node", endpoint=_protocol_cosmos_node_ws_endpoint),
+            Route("/_cosmos_node", endpoint=_protocol_cosmos_node_http_guard, methods=["GET", "POST"]),
             Route("/local-admin/permissions", endpoint=admin_policy_endpoint, methods=["POST"]),
             Route("/remote-admin/policy", endpoint=admin_policy_endpoint, methods=["POST"]),
             Route("/mcp", endpoint=main_protected, methods=["GET", "POST", "DELETE", "OPTIONS"]),
@@ -2783,5 +3802,6 @@ def create_protocol_app(
     app.state.kill_watchdog = kill_watchdog
     app.state.proc_mgr = eff_proc_mgr
     app.state.preview_secret_getter = _get_preview_secret
+    app.state.cosmos_node_sessions = protocol_node_sessions
     app.state.gateway_sync_hook_box = gateway_sync_hook_box
     return app
