@@ -38,6 +38,16 @@ from cosmos_mcp.core.contracts import (
 )
 from cosmos_mcp.core.fs_tx import check_office_or_os_file_lock
 from cosmos_mcp.core.guard import expand_env_and_tilde, redact_sensitive_output, strip_file_uri
+from cosmos_mcp.core.path_heal import heal_and_resolve_path, is_link_or_junction
+
+
+def _prepend_policy_notice_preserving_rules_top(payload: Dict[str, Any], notice: Any) -> Dict[str, Any]:
+    top_part: Dict[str, Any] = {}
+    for rk in ("_project_instructions", "ctx_rev", "_project_rules_ref"):
+        if rk in payload:
+            top_part[rk] = payload[rk]
+    rest_part = {k: v for k, v in payload.items() if k not in top_part}
+    return {**top_part, "_policy_change_notice": notice, **rest_part}
 
 
 _TIER_ALLOWED_BANDS: Dict[str, frozenset[SafetyBand]] = {
@@ -630,6 +640,37 @@ class KernelDispatcher:
             if not ov and args.get("mode", "overwrite") == "overwrite":
                 args["_legacy_disallow_overwrite"] = True
                 args.setdefault("disallow_overwrite", True)
+
+        def _strip_win_ext(val: str) -> str:
+            if val.startswith(("\\\\?\\UNC\\", "\\\\?\\unc\\")):
+                return "\\\\" + val[8:]
+            if val.startswith("\\\\?\\") and len(val) >= 6 and val[5] == ":":
+                return val[4:]
+            return val
+
+        for pk in ("path", "cwd", "destination", "rules_path", "venv", "python_path"):
+            pv = args.get(pk)
+            if isinstance(pv, str) and pv.startswith("\\\\?\\"):
+                args[pk] = _strip_win_ext(pv)
+        if isinstance(args.get("paths"), list):
+            args["paths"] = [
+                _strip_win_ext(x) if isinstance(x, str) and x.startswith("\\\\?\\") else x
+                for x in args["paths"]
+            ]
+        if isinstance(args.get("edits"), list):
+            norm_edits: List[Any] = []
+            for ed in args["edits"]:
+                if isinstance(ed, dict):
+                    ed_cp = dict(ed)
+                    for ek in ("path", "file_path"):
+                        ev = ed_cp.get(ek)
+                        if isinstance(ev, str) and ev.startswith("\\\\?\\"):
+                            ed_cp[ek] = _strip_win_ext(ev)
+                    norm_edits.append(ed_cp)
+                else:
+                    norm_edits.append(ed)
+            args["edits"] = norm_edits
+
         return args
 
     def rewrite_prefix_in_payload(self, payload: Any) -> Any:
@@ -650,6 +691,11 @@ class KernelDispatcher:
                 for k, v in node.items():
                     if k in ("error", "stderr", "hint", "suggestion", "diagnostic", "stdout", "_loop_guard_warning"):
                         out[k] = _walk(v)
+                    elif k == "_project_rules_ref" and isinstance(v, dict):
+                        ref_cp = dict(v)
+                        if isinstance(ref_cp.get("action_if_unseen"), str):
+                            ref_cp["action_if_unseen"] = _walk(ref_cp["action_if_unseen"])
+                        out[k] = ref_cp
                     else:
                         out[k] = v
                 return out
@@ -754,6 +800,14 @@ class KernelDispatcher:
         key = (session_hint or "http").strip() or "http"
         with self._lock:
             self._seen_epochs.setdefault(key, (int(self.policy.tier_epoch), int(self.policy.workspace_epoch)))
+            hooks = list(self._hooks)
+        for hk in hooks:
+            notify_fn = getattr(hk, "notify_list_tools", None)
+            if callable(notify_fn):
+                try:
+                    notify_fn(key)
+                except Exception:
+                    pass
 
     def consume_policy_change_notice(self, session_hint: str, caller: str = "") -> Optional[Dict[str, Any]]:
         cur_ep = (int(self.policy.tier_epoch), int(self.policy.workspace_epoch))
@@ -1179,7 +1233,7 @@ class KernelDispatcher:
                 return pool[0]
 
             cand_paths: List[str] = []
-            for pk in ("path", "cwd", "destination"):
+            for pk in ("path", "cwd", "destination", "rules_path"):
                 pv = norm_args.get(pk)
                 if isinstance(pv, str) and pv.strip():
                     cand_paths.append(strip_file_uri(pv.strip()))
@@ -1375,6 +1429,7 @@ class KernelDispatcher:
                         "arguments": forward_args,
                         "readonly_only": ctx.readonly_endpoint,
                         "caller": ctx.caller,
+                        "session_id": ctx.session_id,
                     },
                 )
             elif len(pos_params) == 2 and not has_var_pos:
@@ -1385,6 +1440,7 @@ class KernelDispatcher:
                     "readonly_only": ctx.readonly_endpoint,
                     "scopes": ctx.scopes,
                     "caller": ctx.caller,
+                    "session_id": ctx.session_id,
                     "context": ctx,
                 }
                 for ek, ev in extra_candidates.items():
@@ -1422,10 +1478,12 @@ class KernelDispatcher:
         req_target, stripped_raw_args = self._extract_and_strip_target(base_name, arguments)
         norm_args = self.normalize_call_arguments(base_name, stripped_raw_args, matched_tool_alias=matched_alias)
         norm_args.pop("target", None)
+        explicit_session_id = str(norm_args.pop("session_id", "") or "").strip()
+        explicit_ctx_rev = str(norm_args.pop("ctx_rev", "") or "").strip()
         caller = str(norm_args.get("caller") or "").strip()
         scope_fset = frozenset(str(s) for s in scopes) if scopes is not None else None
 
-        notice = self.consume_policy_change_notice(session_hint=session_hint, caller=caller)
+        notice = self.consume_policy_change_notice(session_hint=session_hint, caller=explicit_session_id or caller)
         gate_err = self.check_call_gate(
             spec,
             name,
@@ -1476,6 +1534,8 @@ class KernelDispatcher:
             scopes=scope_fset,
             readonly_endpoint=readonly_only,
             client_platform=client_platform,
+            session_id=explicit_session_id,
+            ctx_rev=explicit_ctx_rev,
         )
 
         eff_bound_nid = (bound_node_id or "").strip()
@@ -1526,10 +1586,15 @@ class KernelDispatcher:
 
         if route_mode == "remote" and remote_node is not None and fwd_fn is not None:
             target_nid = str(remote_node.get("node_id") or req_target)
+            forward_args = dict(norm_args)
+            if ctx.session_id:
+                forward_args["session_id"] = ctx.session_id
+            if ctx.ctx_rev:
+                forward_args["ctx_rev"] = ctx.ctx_rev
             self._inflight_count += 1
             try:
                 rem_res = await self._invoke_remote_forwarder(
-                    fwd_fn, target_nid, base_name, resolved_name, dict(norm_args), ctx
+                    fwd_fn, target_nid, base_name, resolved_name, forward_args, ctx
                 )
             except (ConnectionError, TimeoutError, OSError):
                 rem_offline: Dict[str, Any] = {
@@ -1570,9 +1635,20 @@ class KernelDispatcher:
             finally:
                 self._inflight_count = max(0, self._inflight_count - 1)
 
+            with self._lock:
+                rem_hooks = list(self._hooks)
+            rem_dur_ms = round((time.monotonic() - t0) * 1000, 2)
+            for hk in rem_hooks:
+                rem_fn = getattr(hk, "after_remote_call", None)
+                if callable(rem_fn):
+                    try:
+                        rem_res = rem_fn(ctx, rem_res, rem_dur_ms)
+                    except Exception:
+                        pass
+
             rem_res = self.rewrite_prefix_in_payload(rem_res)
             if notice is not None and isinstance(rem_res, dict):
-                rem_res = {"_policy_change_notice": notice, **rem_res}
+                rem_res = _prepend_policy_notice_preserving_rules_top(rem_res, notice)
             rem_is_err = bool(isinstance(rem_res, dict) and rem_res.get("ok") is False)
             dur_ms = round((time.monotonic() - t0) * 1000, 2)
             self._emit_audit(
@@ -1628,12 +1704,39 @@ class KernelDispatcher:
         ) and str(norm_args.get("mode") or "overwrite") == "overwrite":
             raw_target = str(norm_args.get("path") or "").strip()
             if raw_target:
-                cand_p = Path(expand_env_and_tilde(raw_target)).expanduser()
-                if not cand_p.is_absolute():
-                    cand_p = (self.policy.primary_workspace / cand_p).resolve()
-                else:
-                    cand_p = cand_p.resolve()
-                if self.policy.is_path_allowed(cand_p) and cand_p.exists():
+                cand_p: Optional[Path] = None
+                guard_obj = getattr(self.policy, "guard", None)
+                if guard_obj is not None:
+                    try:
+                        r_heal = heal_and_resolve_path(
+                            raw_target,
+                            guard_obj,
+                            mode="write",
+                            must_exist=False,
+                            tool_name="write_file",
+                        )
+                        if r_heal.get("ok") and isinstance(r_heal.get("path"), Path):
+                            cand_p = r_heal["path"]
+                    except Exception:
+                        cand_p = None
+                raw_exp = Path(expand_env_and_tilde(raw_target)).expanduser()
+                if not raw_exp.is_absolute():
+                    ws_cands = list(getattr(self.policy, "workspace_roots", ()) or ())
+                    if not ws_cands and getattr(self.policy, "primary_workspace", None) is not None:
+                        ws_cands = [self.policy.primary_workspace]
+                    if cand_p is None or not (cand_p.exists() or is_link_or_junction(cand_p)):
+                        for ws_r in ws_cands:
+                            probe_p = (Path(ws_r) / raw_exp).resolve()
+                            if probe_p.exists() or is_link_or_junction(probe_p):
+                                cand_p = probe_p
+                                break
+                    if cand_p is None and ws_cands:
+                        cand_p = (Path(ws_cands[0]) / raw_exp).resolve()
+                elif cand_p is None:
+                    cand_p = raw_exp.resolve()
+                if cand_p is not None and self.policy.is_path_allowed(cand_p) and (
+                    cand_p.exists() or is_link_or_junction(cand_p)
+                ):
                     ov_err: Dict[str, Any] = {
                         "ok": False,
                         "blocked_by_disallow_overwrite": True,
@@ -1720,7 +1823,7 @@ class KernelDispatcher:
 
         result = self.rewrite_prefix_in_payload(result)
         if notice is not None and isinstance(result, dict):
-            result = {"_policy_change_notice": notice, **result}
+            result = _prepend_policy_notice_preserving_rules_top(result, notice)
 
         is_error = caught_exc is not None or (isinstance(result, dict) and result.get("ok") is False)
         err_str = ""

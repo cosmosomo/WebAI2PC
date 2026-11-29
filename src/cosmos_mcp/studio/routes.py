@@ -1759,6 +1759,7 @@ def _persist_extra_studio_config(
     block_destructive_commands: Optional[bool] = None,
     tool_prefix: Optional[str] = None,
     tray_enabled: Optional[bool] = None,
+    reset_l4_on_reboot: Optional[bool] = None,
     workers_dev_custom_domain: Optional[str] = None,
     workers_dev_account_id: Optional[str] = None,
     workers_dev_script_name: Optional[str] = None,
@@ -1814,6 +1815,15 @@ def _persist_extra_studio_config(
         persist_kwargs["tool_prefix"] = normalize_prefix(str(tool_prefix).strip())
     if tray_enabled is not None:
         persist_kwargs["tray_enabled"] = parse_bool_flag(tray_enabled, default=True)
+    if reset_l4_on_reboot is not None:
+        val_reset_l4 = parse_bool_flag(reset_l4_on_reboot, default=True)
+        extra_patch["reset_l4_on_reboot"] = val_reset_l4
+        with contextlib.suppress(Exception):
+            if "reset_l4_on_reboot" in inspect.signature(policy.persist_changes).parameters:
+                persist_kwargs["reset_l4_on_reboot"] = val_reset_l4
+        with contextlib.suppress(Exception):
+            if hasattr(policy, "reset_l4_on_reboot"):
+                setattr(policy, "reset_l4_on_reboot", val_reset_l4)
 
     if workers_dev_custom_domain is not None:
         persist_kwargs["workers_dev_custom_domain"] = str(workers_dev_custom_domain).strip()
@@ -3292,11 +3302,32 @@ def _build_studio_state_payload(
     scan_host_global = bool(getattr(policy, "scan_host_global_skills", False))
     redact_proj_secrets_val = bool(getattr(policy, "redact_project_secrets", False))
     auto_inject_rules_val = bool(getattr(policy, "auto_inject_project_rules", True))
+    proj_rules_state: Dict[str, Any] = {
+        "auto_inject_project_rules": auto_inject_rules_val,
+        "tracked_sessions_count": 0,
+        "tracked_rules_count": 0,
+        "active_explicit_cids_count": 0,
+        "pending_window_tickets": 0,
+        "doc_cache_entries": 0,
+        "tracked_rules_summary": [],
+    }
+    for _hk in getattr(dispatcher, "_hooks", ()) or ():
+        _snap_fn = getattr(_hk, "snapshot_project_rules_state", None)
+        if callable(_snap_fn):
+            with contextlib.suppress(Exception):
+                proj_rules_state = dict(_snap_fn(policy))
+            break
     allow_loopback_val = bool(getattr(policy, "allow_loopback_dev", True))
     protect_dotenv_val = bool(getattr(policy, "protect_dotenv_files", False))
     protect_cred_val = bool(getattr(policy, "protect_host_credentials", True))
     block_destructive_val = bool(getattr(policy, "block_destructive_commands", True))
     tray_enabled_val = bool(getattr(policy, "tray_enabled", True))
+    if hasattr(policy, "reset_l4_on_reboot"):
+        reset_l4_val = bool(getattr(policy, "reset_l4_on_reboot", True))
+    elif "reset_l4_on_reboot" in extra_cfg:
+        reset_l4_val = parse_bool_flag(extra_cfg.get("reset_l4_on_reboot"), default=True)
+    else:
+        reset_l4_val = True
     workers_custom_dom = str(
         getattr(policy, "workers_dev_custom_domain", "")
         or extra_cfg.get("workers_dev_custom_domain")
@@ -3316,7 +3347,7 @@ def _build_studio_state_payload(
 
     recovery_data = _collect_recovery_state(policy, limit=20, dispatcher=dispatcher)
     skills_data = _scan_local_skills(policy, skills_service=skills_service)
-    autostart_st = get_autostart_status(prefix=policy.eff_prefix)
+    autostart_st = get_autostart_status(prefix=policy.eff_prefix, state_root=policy.state_root)
     sessions = store.list_authorized_sessions() if store is not None else []
     ui_sessions = _format_authorized_sessions_for_ui(sessions, tier_key=policy.tier_key)
     pat_count = _count_pat_sessions(ui_sessions)
@@ -3416,6 +3447,7 @@ def _build_studio_state_payload(
         "scan_host_global_skills": scan_host_global,
         "redact_project_secrets": redact_proj_secrets_val,
         "auto_inject_project_rules": auto_inject_rules_val,
+        "project_rules_state": proj_rules_state,
         "web_compat_mode": web_compat_mode,
         "last_update_status": last_upd_status,
         "allow_loopback_dev": allow_loopback_val,
@@ -3423,6 +3455,7 @@ def _build_studio_state_payload(
         "protect_host_credentials": protect_cred_val,
         "block_destructive_commands": block_destructive_val,
         "tray_enabled": tray_enabled_val,
+        "reset_l4_on_reboot": reset_l4_val,
         "status_kind": status_kind,
         "status_text": status_text,
         "safety_mode": mode_code,
@@ -3489,6 +3522,7 @@ def _build_studio_state_payload(
             "authorized_sessions": ui_sessions,
             "keep_awake": bool(policy.keep_awake),
             "tray_enabled": tray_enabled_val,
+            "reset_l4_on_reboot": reset_l4_val,
             "autostart_enabled": bool(autostart_st.get("enabled")),
             "autostart_notice": str(autostart_st.get("boundary_notice") or ""),
         },
@@ -3555,6 +3589,7 @@ def _build_studio_state_payload(
             "block_destructive_commands": block_destructive_val,
             "tool_prefix": tool_prefix_val,
             "tray_enabled": tray_enabled_val,
+            "reset_l4_on_reboot": reset_l4_val,
             "readonly_locked": bool(mode_code == "readonly"),
             "exec_locked": bool(not allow_exec),
             "skill_preview": skill_zh[:3000],
@@ -4655,7 +4690,7 @@ def mount_standalone_status_ui(
                 if os.path.normcase(str(policy.primary_workspace)) == cand_norm:
                     if acc == "readonly":
                         if len(cur_roots) < 2:
-                            raise ValueError("请先添加一个子项目目录作为主读写目录，再将外层总目录设为只读父目录。")
+                            raise ValueError("请先添加一个子项目目录作为主读写目录，再将外层总目录设为只读参考目录。")
                         # Promote the next workspace root to primary read-write so outer parent can become readonly
                         cur_roots = [cur_roots[1], cur_roots[0], *cur_roots[2:]]
                         ro_kept = [
@@ -4666,7 +4701,7 @@ def mount_standalone_status_ui(
                         ro_kept.append(cand)
                         policy.persist_changes(workspace_roots=cur_roots, readonly_workspace_roots=ro_kept)
                         _persist_extra_studio_config(policy, readonly_workspace_roots=ro_kept)
-                        msg = f"已将外层目录设为只读父目录：{cand}（主读写目录已切换为 {cur_roots[0]}）"
+                        msg = f"已将外层目录设为只读参考目录：{cand}（主读写目录已切换为 {cur_roots[0]}）"
                     else:
                         msg = f"主工作目录保持读写访问权限：{cand}"
                 else:
@@ -4678,7 +4713,7 @@ def mount_standalone_status_ui(
                         ro_kept.append(cand)
                     policy.persist_changes(readonly_workspace_roots=ro_kept)
                     _persist_extra_studio_config(policy, readonly_workspace_roots=ro_kept)
-                    msg = f"已将工作目录权限更新为{'只读父目录' if acc == 'readonly' else '读写访问'}：{cand}"
+                    msg = f"已将工作目录权限更新为{'只读参考目录' if acc == 'readonly' else '读写访问'}：{cand}"
             elif sub_act in ("set_readonly_roots", "set_readonly_workspace_roots"):
                 raw_ro_list = data.get("readonly_workspace_roots")
                 if raw_ro_list is None:
@@ -4825,9 +4860,12 @@ def mount_standalone_status_ui(
             if "auto_inject_project_rules" in data:
                 want_auto_rules = parse_bool_flag(data.get("auto_inject_project_rules"), default=True)
                 _persist_extra_studio_config(policy, auto_inject_project_rules=want_auto_rules)
-                messages.append(
-                    f"项目目录规范文件自动注入已{'开启' if want_auto_rules else '关闭（不自动附带 AGENTS.md / CLAUDE.md）'}"
+                auto_rules_toast = (
+                    "项目目录规范文件自动注入已开启（自动识别 AGENTS.md / AGENT.md / CLAUDE.md）"
+                    if want_auto_rules
+                    else "项目目录规范文件自动注入已关闭（不自动附带 AGENTS.md / AGENT.md / CLAUDE.md）"
                 )
+                messages.append(auto_rules_toast)
             if "scan_host_global_skills" in data:
                 want_scan = parse_bool_flag(data.get("scan_host_global_skills"), default=False)
                 _persist_extra_studio_config(policy, scan_host_global_skills=want_scan)
@@ -4865,6 +4903,13 @@ def mount_standalone_status_ui(
                 want_tray = parse_bool_flag(data.get("tray_enabled"), default=True)
                 _persist_extra_studio_config(policy, tray_enabled=want_tray)
                 messages.append(f"系统托盘常驻图标已{'开启' if want_tray else '关闭'}")
+
+            if "reset_l4_on_reboot" in data:
+                want_reset_l4 = parse_bool_flag(data.get("reset_l4_on_reboot"), default=True)
+                _persist_extra_studio_config(policy, reset_l4_on_reboot=want_reset_l4)
+                messages.append(
+                    f"重启后全盘开发（L4）自动回落工作区开发（L3）已{'开启' if want_reset_l4 else '关闭'}"
+                )
         except ValueError as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
@@ -4875,7 +4920,49 @@ def mount_standalone_status_ui(
         snap["message"] = "；".join(messages) + "。" if messages else "设置已更新。"
         return _json_with_optional_cookie(snap, request, minted)
 
-    def _execute_studio_service_control(act: str, *, signal_only: bool = False) -> Dict[str, Any]:
+    async def studio_project_rules_reset_ep(request: Request) -> Response:
+        data, _ = await _parse_request_data(request)
+        if data is None:
+            data = {}
+        err_resp, minted = _check_studio_auth(request, data)
+        if err_resp is not None:
+            return err_resp
+
+        target_sk = str(data.get("session_key") or "").strip()
+        is_global_req = target_sk.lower() in ("", "all", "global")
+        reset_res: Dict[str, Any] = {
+            "ok": True,
+            "rules_cache_reset": True,
+            "reset_scope": "global" if is_global_req else f"session:{target_sk}",
+            "scope": "global" if is_global_req else f"session:{target_sk}",
+            "cleared_sessions_count": 0,
+            "cleared_rules_count": 0,
+            "cleared_sessions": 0,
+            "cleared_rules": 0,
+            "cleared_doc_cache": 0,
+        }
+        for _hk in getattr(dispatcher, "_hooks", ()) or ():
+            _rst_fn = getattr(_hk, "reset_project_rules_state", None)
+            if callable(_rst_fn):
+                reset_res = dict(
+                    _rst_fn(
+                        session_key="" if is_global_req else target_sk,
+                        force_global=is_global_req,
+                    )
+                )
+                break
+
+        snap = _state_snapshot(request)
+        snap["reset_result"] = reset_res
+        snap["message"] = "已清空项目规范已读游标与缓存。"
+        return _json_with_optional_cookie(snap, request, minted)
+
+    def _execute_studio_service_control(
+        act: str,
+        *,
+        signal_only: bool = False,
+        disable_autostart_flag: bool = False,
+    ) -> Dict[str, Any]:
         pm = _get_proc_mgr()
         if act == "stop" or act in ("restart", "service_restart", "restart_service"):
             if pm is not None:
@@ -4913,9 +5000,17 @@ def mount_standalone_status_ui(
 
         spawn_res: Optional[Dict[str, Any]] = None
         synced_app_src: Optional[Path] = None
+        autostart_disabled_now = False
         if act == "stop":
+            if disable_autostart_flag:
+                with contextlib.suppress(Exception):
+                    disable_autostart(state_root=policy.state_root, prefix=policy.eff_prefix)
+                autostart_disabled_now = True
             atomic_write_text(stop_flag, f"STOP:{now_ts}\n")
-            ctrl_msg = "已发出停止服务信号：在途任务与扩展包已清理，守护进程即将安全停止。"
+            if autostart_disabled_now:
+                ctrl_msg = "已发出停止服务信号并关闭开机自启：在途任务已清理，下次开机不再自动拉起。"
+            else:
+                ctrl_msg = "已发出仅本次停止信号：在途任务与扩展包已清理（保留原开机自启设置）。"
         else:
             atomic_write_text(stop_flag, f"CLEAR:{now_ts}\n")
             with contextlib.suppress(Exception):
@@ -4951,6 +5046,7 @@ def mount_standalone_status_ui(
             ctrl_record_p,
             {
                 "action": act,
+                "disable_autostart": autostart_disabled_now,
                 "ts": now_ts,
                 "prefix": policy.eff_prefix,
             },
@@ -4963,6 +5059,7 @@ def mount_standalone_status_ui(
         out_doc: Dict[str, Any] = {
             "ok": True,
             "action": act,
+            "autostart_disabled": autostart_disabled_now,
             "stop_flag_path": str(stop_flag),
             "supervised": supervised_alive,
             "synced_app_src": str(synced_app_src) if synced_app_src is not None else "",
@@ -5346,6 +5443,9 @@ def mount_standalone_status_ui(
                 if "tray_enabled" in data:
                     want_tray = parse_bool_flag(data.get("tray_enabled"), default=True)
                     _persist_extra_studio_config(policy, tray_enabled=want_tray)
+                if "reset_l4_on_reboot" in data:
+                    want_reset_l4 = parse_bool_flag(data.get("reset_l4_on_reboot"), default=True)
+                    _persist_extra_studio_config(policy, reset_l4_on_reboot=want_reset_l4)
                 if "scan_host_global_skills" in data:
                     want_scan = parse_bool_flag(data.get("scan_host_global_skills"), default=False)
                     _persist_extra_studio_config(policy, scan_host_global_skills=want_scan)
@@ -6394,11 +6494,19 @@ def mount_standalone_status_ui(
             return err_resp
 
         act = str(data.get("action") or "").strip().lower()
+        dis_auto = parse_bool_flag(data.get("disable_autostart"), default=False)
+        if act in ("stop_and_disable_autostart", "stop_disable_autostart"):
+            act = "stop"
+            dis_auto = True
         if act not in ("stop", "restart", "start", "resume", "service_restart", "restart_service", "start_service"):
             return JSONResponse({"ok": False, "error": f"不支持的服务控制指令：{act!r}"}, status_code=400)
 
         sig_only = parse_bool_flag(data.get("signal_only"), default=False)
-        res_doc = _execute_studio_service_control(act, signal_only=sig_only)
+        res_doc = _execute_studio_service_control(
+            act,
+            signal_only=sig_only,
+            disable_autostart_flag=dis_auto,
+        )
         return _json_with_optional_cookie(
             res_doc,
             request,
@@ -7817,6 +7925,7 @@ def mount_standalone_status_ui(
         Route("/api/studio/tokens/mint", endpoint=studio_tokens_mint_ep, methods=["POST"]),
         Route("/api/studio/chatgpt-oneclick", endpoint=studio_chatgpt_oneclick_ep, methods=["POST"]),
         Route("/api/studio/tools-safety", endpoint=studio_tools_safety_ep, methods=["POST"]),
+        Route("/api/studio/project_rules/reset", endpoint=studio_project_rules_reset_ep, methods=["POST"]),
         Route("/api/studio/connection", endpoint=studio_connection_ep, methods=["POST"]),
         Route("/api/studio/connectivity-check", endpoint=studio_connectivity_check_ep, methods=["POST"]),
         Route("/api/studio/tasks", endpoint=studio_tasks_ep, methods=["GET", "POST"]),

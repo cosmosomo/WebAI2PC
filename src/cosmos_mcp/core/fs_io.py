@@ -751,6 +751,7 @@ def atomic_validate_and_replace(
     check_node: bool = True,
     allow_jsonc: Optional[bool] = None,
     save_snapshot: bool = True,
+    pre_read_bytes: Optional[bytes] = None,
     workspace_root: Optional[str | Path] = None,
     workspace_roots: Optional[Any] = None,
     undo_dir: Optional[str | Path] = None,
@@ -837,6 +838,7 @@ def atomic_validate_and_replace(
                 if existed_before:
                     snap_path = save_undo_snapshot(
                         tp,
+                        pre_read_bytes=pre_read_bytes,
                         workspace_root=workspace_root,
                         workspace_roots=workspace_roots,
                         undo_dir=undo_dir,
@@ -1069,6 +1071,7 @@ def write_file(
             check_node=bool(check_node) and not is_binary_write,
             allow_jsonc=allow_jsonc,
             save_snapshot=bool(save_snapshot),
+            pre_read_bytes=old_raw if existed_before else None,
             workspace_root=workspace_root,
             workspace_roots=workspace_roots,
             undo_dir=undo_dir,

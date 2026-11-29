@@ -2580,8 +2580,32 @@
     "开启时支持网页端授权后顺畅连续读写与运行；关闭后切换为每次写文件或运行命令前请求逐步弹窗确认": "Allows continuous file edits and command runs after OAuth; turn off to prompt before every write/exec",
     "脱敏项目文本中的通用密钥字面量（如 sk-*）": "Redact Generic Secret Literals in Project Text (e.g. sk-*)",
     "默认关闭以保留项目源码与日志原文（本服务自身连接口令与隧道密钥始终脱敏）；开启后额外自动掩码通用 API 密钥格式": "Off by default to preserve raw source/log text (WebAI2PC's own credentials stay redacted); turn on to mask generic API key patterns",
+    "项目上下文与规范": "Project Context & Rules",
+    "自动附带项目规范说明（AGENTS.md / AGENT.md / CLAUDE.md）": "Auto-Attach Project Rule Files (AGENTS.md / AGENT.md / CLAUDE.md)",
+    "首次访问项目目录自动附带规范（同目录按序命中首个文件，子目录局部规范叠加，支持无状态 ctx_rev 跨窗口防漏）；跑纯净盲测时可关闭": "Attaches project rules on first directory access (first matched file per folder, stacking subdirectory rules, with stateless ctx_rev cross-window protection); turn off for clean blind evaluations",
     "自动注入项目目录规范文件（AGENTS.md / AGENT.md / CLAUDE.md）": "Auto-Inject Project Rule Files (AGENTS.md / AGENT.md / CLAUDE.md)",
-    "默认开启，首次访问某项目目录时自动附带其规范文档（同一会话不重复注入）；需纯净无提示环境时可关闭": "On by default to attach project rule docs on first visit per session (deduplicated); turn off for a clean prompt-free environment",
+    "默认开启，首次访问某项目目录时自动附带其规范文档（同一会话不重复注入）；需纯净无提示环境时可关闭": "On by default to attach project rule docs on first visit per window/session (deduplicated); turn off for a clean prompt-free environment",
+    "项目规范：自动附带已开启": "Project Rules: Auto-Attach On",
+    "项目规范：自动附带已关闭": "Project Rules: Auto-Attach Off",
+    "前往「工具与扩展」管理项目规范自动附带": "Open Tools & Extensions to configure automatic project rule attachment",
+    "收起目录树": "Hide Folder Tree",
+    "在页内直接展开本机盘符与目录树，不弹系统窗口": "Browse local drives and folders inline without native OS popups",
+    "或输入、粘贴文件夹路径，回车添加": "Or enter/paste a folder path and press Enter to add",
+    "系统弹窗选目录": "System Folder Dialog",
+    "备选：调用系统原生文件夹选择框": "Fallback: open native OS folder picker dialog",
+    "重启后若上次为全盘开发（L4）自动回落工作区开发（L3）": "Reset Full-Disk Dev (L4) back to Workspace Dev (L3) on Reboot",
+    "默认开启以防跨次开机遗留全盘读写权限；固定个人开发机可关闭以保留上次全盘开发档位": "On by default to avoid carrying unrestricted disk access across reboots; turn off on dedicated personal machines to keep L4",
+    "仅本次停止": "Stop Once Only",
+    "停止并关闭开机自启": "Stop & Disable Autostart",
+    "确认停止后台服务？可选择「仅本次停止」（保留原开机自启设置）或「停止并关闭开机自启」。": "Stop background service? Choose 'Stop Once Only' (keeps current autostart setting) or 'Stop & Disable Autostart'.",
+    "已发出仅本次停止信号：在途任务与扩展包已清理（保留原开机自启设置）。": "Stop-once signal sent: active tasks and packs cleaned up (autostart setting preserved).",
+    "已发出停止服务信号并关闭开机自启：在途任务已清理，下次开机不再自动拉起。": "Stop signal sent and autostart disabled: active tasks cleaned up; service will not launch on next boot.",
+    "重启后全盘开发（L4）自动回落工作区开发（L3）已开启": "Auto-fallback from Full-Disk Dev (L4) to Workspace Dev (L3) on reboot enabled",
+    "重启后全盘开发（L4）自动回落工作区开发（L3）已关闭": "Auto-fallback from Full-Disk Dev (L4) to Workspace Dev (L3) on reboot disabled",
+    "请先添加一个子项目目录作为主读写目录，再将外层总目录设为只读参考目录。": "Please add a sub-project folder as the primary read-write folder before setting the outer folder as a read-only reference.",
+    "项目目录规范文件自动注入已开启": "Auto-inject project rule files enabled (AGENTS.md / AGENT.md / CLAUDE.md)",
+    "项目目录规范文件自动注入已开启（自动识别 AGENTS.md / AGENT.md / CLAUDE.md）": "Auto-inject project rule files enabled (AGENTS.md / AGENT.md / CLAUDE.md)",
+    "项目目录规范文件自动注入已关闭（不自动附带 AGENTS.md / AGENT.md / CLAUDE.md）": "Auto-inject project rule files disabled (AGENTS.md / AGENT.md / CLAUDE.md will not be attached)",
     "只读模式自动开启": "Auto-enabled in Read-Only mode",
     "扫描本机其他工具全局技能库": "Scan Host Global Skill Libraries",
     "与「工具与扩展」页实时同步；开启后只读发现本机 .claude / .codex 等全局技能目录": "Synced with Tools & Extensions; discovers read-only host .claude / .codex skill directories",
@@ -2673,6 +2697,13 @@
     if (!core) return raw;
     if (Object.prototype.hasOwnProperty.call(ZH_TO_EN, core)) {
       return lead + ZH_TO_EN[core] + trail;
+    }
+    if (core.endsWith("。")) {
+      var stem = core.slice(0, -1);
+      if (Object.prototype.hasOwnProperty.call(ZH_TO_EN, stem)) {
+        var mapped = ZH_TO_EN[stem];
+        return lead + (mapped.endsWith(".") ? mapped : mapped + ".") + trail;
+      }
     }
     for (var i = 0; i < PATTERNS.length; i++) {
       if (PATTERNS[i][0].test(core)) {

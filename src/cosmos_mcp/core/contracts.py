@@ -77,6 +77,8 @@ DEFAULT_PROPERTY_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
         "job_id": "Background job ID or 'list'",
         "wait_seconds": "Long-poll wait 0..25s",
         "tail_lines": "Trailing output lines",
+        "rules_path": "Optional: directory or file path to explicitly load full project rules (AGENTS.md/CLAUDE.md/.claude/rules) on demand, e.g. after context compaction or when receiving _project_instructions_ref.",
+        "reset_rules_cache": "Optional: set true to clear in-memory project rules seen cursors and doc cache so rules can be freshly injected.",
     },
     "find_files": {
         "path": "Directory root (no glob)",
@@ -204,6 +206,24 @@ DEFAULT_PROPERTY_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
 }
 
 
+CTX_REV_CORE_TOOLS: frozenset[str] = frozenset(
+    {
+        "get_status",
+        "find_files",
+        "search_code",
+        "code_intel",
+        "read_file",
+        "edit_file",
+        "write_file",
+        "manage_files",
+        "run_command",
+        "run_python",
+        "batch_probe",
+    }
+)
+CTX_REV_DESCRIPTION = "Pass back ctx_rev from previous tool output in this chat to skip resending unchanged project rules."
+
+
 def normalize_input_schema(base_name: str, raw_schema: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """Produce clean MCP JSON Schema without `$defs` or `title` clutter and apply aligned property descriptions."""
     if not raw_schema:
@@ -224,6 +244,16 @@ def normalize_input_schema(base_name: str, raw_schema: Optional[Dict[str, Any]])
         for pk, pdesc in desc_map.items():
             if isinstance(props.get(pk), dict) and not props[pk].get("description"):
                 props[pk]["description"] = pdesc
+        if "session_id" not in props:
+            props["session_id"] = {
+                "type": "string",
+                "description": "Optional: pass current conversation/workspace ID if known (e.g. c_xxx) to isolate multi-window state.",
+            }
+        if base_name in CTX_REV_CORE_TOOLS and "ctx_rev" not in props:
+            props["ctx_rev"] = {
+                "type": "string",
+                "description": CTX_REV_DESCRIPTION,
+            }
     return schema
 
 
@@ -305,6 +335,8 @@ class ToolCallContext:
     scopes: Optional[frozenset[str]] = None
     readonly_endpoint: bool = False
     client_platform: str = ""
+    session_id: str = ""
+    ctx_rev: str = ""
 
 
 class ExecutionHook(Protocol):

@@ -12,6 +12,7 @@ import logging
 import os
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 from urllib.parse import parse_qsl, urlsplit
@@ -1470,6 +1471,180 @@ def create_dual_session_managers(
     )
 
 
+_WIRE_LOG_LOCK = threading.Lock()
+
+
+def _is_wire_log_enabled(policy: LiveRuntimePolicy) -> bool:
+    env_v = (os.environ.get("COSMOS_MCP_WIRE_LOG") or "").strip().lower()
+    if env_v in ("1", "true", "yes", "on"):
+        return True
+    if env_v in ("0", "false", "no", "off"):
+        return False
+    cfg_p = getattr(policy, "cfg_path", None) or (policy.state_root / "config" / "service.json")
+    try:
+        if Path(cfg_p).is_file():
+            doc = json.loads(Path(cfg_p).read_text(encoding="utf-8", errors="replace"))
+            if isinstance(doc, dict) and bool(doc.get("mcp_wire_log", False)):
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def _append_mcp_wire_record(
+    policy: LiveRuntimePolicy,
+    scope: Dict[str, Any],
+    ctx: RequestTransportContext,
+    req_bytes: bytes,
+    resp_status: int,
+    resp_ctype: str,
+    resp_bytes: bytes,
+) -> None:
+    try:
+        hdr_map: Dict[str, str] = {}
+        auth_fp = ""
+        mcp_sid = ""
+        for hk, hv in scope.get("headers", ()):
+            kl = hk.decode("latin-1", errors="replace").lower()
+            vv = hv.decode("latin-1", errors="replace").strip()
+            if kl == "authorization":
+                auth_fp = hashlib.sha256(vv.encode("utf-8")).hexdigest()[:8] if vv else ""
+            elif kl == "mcp-session-id":
+                mcp_sid = vv[:32]
+            elif kl in (
+                "user-agent",
+                "accept",
+                "content-type",
+                "mcp-protocol-version",
+                "cf-connecting-ip",
+                "x-forwarded-for",
+                "x-real-ip",
+                "x-cosmos-via-tunnel",
+            ):
+                hdr_map[kl] = vv[:200]
+
+        req_text = req_bytes.decode("utf-8", errors="replace") if req_bytes else ""
+        rpc_method = ""
+        rpc_id: Any = None
+        tool_name = ""
+        tool_args: Any = None
+        try:
+            req_json = json.loads(req_text) if req_text.strip().startswith("{") else None
+            if isinstance(req_json, dict):
+                rpc_method = str(req_json.get("method") or "")
+                rpc_id = req_json.get("id")
+                params = req_json.get("params")
+                if isinstance(params, dict) and rpc_method == "tools/call":
+                    tool_name = str(params.get("name") or "")
+                    tool_args = params.get("arguments")
+        except Exception:
+            pass
+
+        resp_text = resp_bytes.decode("utf-8", errors="replace") if resp_bytes else ""
+        has_proj_instr = False
+        has_proj_ref = False
+        has_proj_rules_ref = False
+        wire_ctx_rev = ""
+        caller_token_out = ""
+        injected_summary: List[Dict[str, Any]] = []
+        try:
+            parse_target = resp_text.strip()
+            if parse_target.startswith("event:") or "\ndata:" in ("\n" + parse_target):
+                for ln in parse_target.splitlines():
+                    if ln.startswith("data:"):
+                        cand = ln[5:].strip()
+                        if cand.startswith("{"):
+                            parse_target = cand
+            resp_json = json.loads(parse_target) if parse_target.startswith("{") else None
+            if isinstance(resp_json, dict):
+                res_obj = resp_json.get("result")
+                if isinstance(res_obj, dict):
+                    c_list = res_obj.get("content")
+                    if isinstance(c_list, list) and c_list:
+                        for cand_blk in c_list:
+                            if not isinstance(cand_blk, dict) or not isinstance(cand_blk.get("text"), str):
+                                continue
+                            inner_txt = cand_blk["text"].strip()
+                            if not inner_txt.startswith("{"):
+                                continue
+                            inner_obj = json.loads(inner_txt)
+                            if isinstance(inner_obj, dict):
+                                caller_token_out = str(inner_obj.get("_caller_token") or "")
+                                wire_ctx_rev = str(inner_obj.get("ctx_rev") or "")
+                                if "_project_instructions_ref" in inner_obj:
+                                    has_proj_ref = True
+                                if "_project_rules_ref" in inner_obj:
+                                    has_proj_rules_ref = True
+                                pi = inner_obj.get("_project_instructions")
+                                if isinstance(pi, list) and pi:
+                                    has_proj_instr = True
+                                    for item in pi:
+                                        if isinstance(item, dict):
+                                            injected_summary.append(
+                                                {
+                                                    "path": item.get("path"),
+                                                    "name": item.get("name"),
+                                                    "sha256": item.get("sha256"),
+                                                    "truncated": item.get("truncated"),
+                                                    "chars": len(str(item.get("content") or "")),
+                                                }
+                                            )
+                                elif isinstance(pi, dict) and pi:
+                                    has_proj_instr = True
+                                    injected_summary.append(
+                                        {
+                                            "path": pi.get("path"),
+                                            "name": pi.get("name"),
+                                            "sha256": pi.get("sha256"),
+                                            "truncated": pi.get("truncated"),
+                                            "chars": len(str(pi.get("content") or "")),
+                                        }
+                                    )
+                                break
+        except Exception:
+            pass
+
+        guard_obj = getattr(policy, "guard", None)
+        safe_wire_txt = (
+            guard_obj.redact_sensitive_output(resp_text[:32768])
+            if guard_obj is not None and hasattr(guard_obj, "redact_sensitive_output")
+            else resp_text[:32768]
+        )
+        rec = {
+            "ts": time.time(),
+            "iso": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "http_method": str(scope.get("method") or ""),
+            "path": str(scope.get("path") or ""),
+            "auth_fp": auth_fp,
+            "mcp_session_id": mcp_sid,
+            "session_hint": ctx.session_hint,
+            "client_platform": ctx.client_platform,
+            "headers": hdr_map,
+            "rpc_method": rpc_method,
+            "rpc_id": rpc_id,
+            "tool_name": tool_name,
+            "tool_args": tool_args,
+            "resp_status": resp_status,
+            "resp_ctype": resp_ctype,
+            "resp_bytes": len(resp_bytes),
+            "has_project_instructions": has_proj_instr,
+            "has_project_instructions_ref": has_proj_ref,
+            "has_project_rules_ref": has_proj_rules_ref,
+            "ctx_rev": wire_ctx_rev,
+            "caller_token_out": caller_token_out,
+            "injected_summary": injected_summary,
+            "resp_wire_text": safe_wire_txt,
+        }
+        wire_p = policy.state_root / "logs" / "mcp_wire.jsonl"
+        wire_p.parent.mkdir(parents=True, exist_ok=True)
+        line_s = json.dumps(rec, ensure_ascii=False) + "\n"
+        with _WIRE_LOG_LOCK:
+            with wire_p.open("a", encoding="utf-8") as fh:
+                fh.write(line_s)
+    except Exception:
+        pass
+
+
 class McpTransportEnvelopeASGI:
     """Bind request identity ContextVar, enforce RFC 8707 audience/scope boundary, and adapt wire payloads."""
 
@@ -1652,7 +1827,20 @@ class McpTransportEnvelopeASGI:
 
         self.policy.refresh()
         ctx = self._build_context(scope)
+        wire_on = _is_wire_log_enabled(self.policy)
+        req_wire_chunks: List[bytes] = []
+        resp_wire_chunks: List[bytes] = []
+        resp_status_code = 200
         tok = _REQUEST_TRANSPORT_CTX.set(ctx)
+
+        async def receive_wrapper() -> Dict[str, Any]:
+            msg = await receive()
+            if wire_on and msg.get("type") == "http.request":
+                b_chunk = msg.get("body", b"")
+                if b_chunk and sum(len(x) for x in req_wire_chunks) < 65536:
+                    req_wire_chunks.append(b_chunk[:65536])
+            return msg
+
         try:
             start_msg: Optional[Dict[str, Any]] = None
             resp_ctype = ""
@@ -1661,8 +1849,9 @@ class McpTransportEnvelopeASGI:
             passthrough_sse = False
 
             async def send_wrapper(message: Dict[str, Any]) -> None:
-                nonlocal start_msg, resp_ctype, sse_buf, passthrough_sse
+                nonlocal start_msg, resp_ctype, sse_buf, passthrough_sse, resp_status_code
                 if message["type"] == "http.response.start":
+                    resp_status_code = int(message.get("status", 200) or 200)
                     hdrs = {k.decode("latin-1").lower(): v.decode("latin-1", errors="replace") for k, v in message.get("headers", [])}
                     resp_ctype = hdrs.get("content-type", "")
                     if "text/event-stream" in resp_ctype.lower():
@@ -1686,6 +1875,8 @@ class McpTransportEnvelopeASGI:
                                     sanitize_taint=self.sanitize_taint,
                                     tool_name=ctx.active_tool_box[0],
                                 )
+                                if wire_on and body and sum(len(x) for x in resp_wire_chunks) < 131072:
+                                    resp_wire_chunks.append(body)
                                 await send({**message, "body": body})
                         else:
                             body = (
@@ -1700,6 +1891,8 @@ class McpTransportEnvelopeASGI:
                                 else b""
                             )
                             sse_buf = b""
+                            if wire_on and body and sum(len(x) for x in resp_wire_chunks) < 131072:
+                                resp_wire_chunks.append(body)
                             await send({**message, "body": body, "more_body": False})
                     else:
                         chunks.append(message.get("body", b""))
@@ -1711,6 +1904,8 @@ class McpTransportEnvelopeASGI:
                                 sanitize_taint=self.sanitize_taint,
                                 tool_name=ctx.active_tool_box[0],
                             )
+                            if wire_on and full:
+                                resp_wire_chunks.append(full[:131072])
                             new_headers = [
                                 (k, v)
                                 for k, v in (start_msg.get("headers", []) if start_msg else [])
@@ -1723,8 +1918,18 @@ class McpTransportEnvelopeASGI:
                 else:
                     await send(message)
 
-            await self.session_manager.handle_request(scope, receive, send_wrapper)
+            await self.session_manager.handle_request(scope, receive_wrapper, send_wrapper)
         finally:
+            if wire_on:
+                _append_mcp_wire_record(
+                    self.policy,
+                    scope,
+                    ctx,
+                    b"".join(req_wire_chunks),
+                    resp_status_code,
+                    resp_ctype,
+                    b"".join(resp_wire_chunks),
+                )
             _REQUEST_TRANSPORT_CTX.reset(tok)
 
 

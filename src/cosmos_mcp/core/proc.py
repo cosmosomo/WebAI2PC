@@ -45,6 +45,7 @@ from cosmos_mcp.core.guard import (
     get_stripped_host_path,
 )
 from cosmos_mcp.core.net_power import SleepInhibitor
+from cosmos_mcp.core.path_heal import is_link_or_junction
 from cosmos_mcp.core.sandbox_hook import (
     BATCH_PROBE_RUNNER_SCRIPT,
     prepare_l3_sandbox_env,
@@ -571,7 +572,36 @@ def _terminate_single_pid_win32(pid: int) -> bool:
         return False
 
 
-_LAST_KILL_DIAGNOSTICS = threading.local()
+class _KillDiagnosticsStore:
+    """Thread-safe + `asyncio.to_thread`-aware last-kill diagnostics holder."""
+
+    def __init__(self) -> None:
+        self._tls = threading.local()
+        self._lock = threading.Lock()
+        self._shared_last: Optional[Dict[str, Any]] = None
+
+    @property
+    def value(self) -> Optional[Dict[str, Any]]:
+        local_val = getattr(self._tls, "value", None)
+        if isinstance(local_val, dict):
+            return local_val
+        with self._lock:
+            return dict(self._shared_last) if isinstance(self._shared_last, dict) else None
+
+    @value.setter
+    def value(self, payload: Optional[Dict[str, Any]]) -> None:
+        if payload is None:
+            self._tls.value = None
+            with self._lock:
+                self._shared_last = None
+        else:
+            copied = dict(payload)
+            self._tls.value = copied
+            with self._lock:
+                self._shared_last = dict(copied)
+
+
+_LAST_KILL_DIAGNOSTICS = _KillDiagnosticsStore()
 
 
 def get_last_kill_diagnostics() -> Dict[str, Any]:
@@ -1724,8 +1754,9 @@ def main():
             try:
                 os.kill(pid, 0)
             except OSError:
+                time.sleep(0.05)
                 _merge_cleanup(cfg)
-                _write_rc_once(rc_path, 0)
+                _write_rc_once(rc_path, -1)
                 return
             time.sleep(0.1)
         pgid = cfg.get("pgid")
@@ -1983,8 +2014,26 @@ class ProcessManager:
                 ]
                 finished.sort(key=lambda k: float(self._persisted_jobs[k].get("ended_at") or self._persisted_jobs[k].get("started_at") or 0.0))
                 excess = len(self._persisted_jobs) - MAX_BG_HISTORY_ENTRIES
+                bg_dir_res = self.bg_logs_dir.resolve()
                 for old_k in finished[: max(0, excess)]:
-                    self._persisted_jobs.pop(old_k, None)
+                    evicted_rec = self._persisted_jobs.pop(old_k, None) or {}
+                    cand_log_paths = [
+                        evicted_rec.get("log_path"),
+                        evicted_rec.get("err_log_path"),
+                        evicted_rec.get("rc_path"),
+                        evicted_rec.get("in_path"),
+                        self.bg_logs_dir / f"{old_k}.log",
+                        self.bg_logs_dir / f"{old_k}.err.log",
+                        self.bg_logs_dir / f"{old_k}.rc",
+                        self.bg_logs_dir / f".{old_k}.in",
+                    ]
+                    for lp_raw in cand_log_paths:
+                        if not lp_raw:
+                            continue
+                        with contextlib.suppress(OSError):
+                            lp = Path(lp_raw)
+                            if not is_link_or_junction(lp) and lp.parent.resolve() == bg_dir_res and lp.is_file():
+                                lp.unlink(missing_ok=True)
             payload = {"version": 1, "updated_at": time.time(), "jobs": self._persisted_jobs}
             tmp_p = idx_p.parent / f".bg_jobs.{os.getpid()}.{secrets.token_hex(3)}.tmp"
             tmp_p.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -2291,13 +2340,18 @@ class ProcessManager:
             if proc is not None:
                 for stream_cand in (proc.stdin, proc.stdout, proc.stderr):
                     cancel_win32_handle_io(stream_cand)
+                diag_box: Dict[str, Any] = {}
                 await asyncio.to_thread(
                     terminate_verified_pid_tree,
                     proc.pid,
                     proc_create_tok,
                     job,
                     None,
+                    1.0,
+                    diag_box,
                 )
+                if diag_box:
+                    _LAST_KILL_DIAGNOSTICS.value = diag_box
 
         try:
             try:

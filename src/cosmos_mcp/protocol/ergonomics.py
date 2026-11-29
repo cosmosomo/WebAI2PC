@@ -12,10 +12,13 @@ Session sideband ergonomics hook implementing `ExecutionHook`:
 Strictly depends only on Python >=3.9 stdlib and `cosmos_mcp.core`.
 """
 
+from dataclasses import dataclass
+import codecs
+import fnmatch
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import threading
 import time
@@ -24,14 +27,96 @@ from typing import Any, Callable, Dict, FrozenSet, Iterable, List, Optional, Seq
 from cosmos_mcp.core.contracts import ExecutionHook, SafetyBand, ToolCallContext
 from cosmos_mcp.core.fs_io import check_office_or_os_file_lock
 from cosmos_mcp.core.fs_tx import find_office_temp_lock_file
-from cosmos_mcp.core.guard import WorkspaceGuard
+from cosmos_mcp.core.guard import PROJECT_SECRET_REDACT_PATTERNS, WorkspaceGuard, redact_sensitive_output
 
 MVCC_WINDOW_SEC = 300.0
-PROJECT_RULE_FILENAMES_LOWER: Tuple[str, ...] = ("agents.md", "agent.md", "claude.md")
-PROJECT_RULE_CANONICAL_NAMES: FrozenSet[str] = frozenset({"AGENTS.md", "AGENT.md", "CLAUDE.md"})
+LIST_TOOLS_DEBOUNCE_SEC = 3.5
+CONCURRENT_BURST_WINDOW_SEC = 2.5
+RULE_IDLE_REFRESH_SEC = 300.0
+FOLLOWUP_EXEC_AFFINITY_SEC = 45.0
+EXPLICIT_CID_MERGE_WINDOW_SEC = 120.0
+ANON_TO_CID_INHERIT_WINDOW_SEC = 30.0
+RULE_REMINDER_STEP_THRESHOLD = 35
+MAX_WINDOW_CREDITS = 8
+MAX_RULE_DOC_CACHE_ENTRIES = 256
+MAX_RULE_DOC_READ_BYTES = 512 * 1024
+
+PROJECT_RULE_FILENAMES_LOWER: Tuple[str, ...] = (
+    "agents.override.md",
+    "agents.md",
+    "agent.md",
+    "claude.local.md",
+    "claude.md",
+)
+PROJECT_RULE_PRIMARY_ORDER_LOWER: Tuple[str, ...] = (
+    "agents.override.md",
+    "agents.md",
+    "agent.md",
+    "claude.md",
+)
+PROJECT_RULE_CANONICAL_NAMES: FrozenSet[str] = frozenset(
+    {
+        "AGENTS.override.md",
+        "AGENTS.md",
+        "AGENT.md",
+        "CLAUDE.local.md",
+        "CLAUDE.md",
+    }
+)
+_NON_CANONICAL_EXCLUDED_DIRS: FrozenSet[str] = frozenset(
+    {
+        "docs",
+        "doc",
+        "site",
+        "cases",
+        "case",
+        "examples",
+        "example",
+        "fixtures",
+        "fixture",
+        "samples",
+        "sample",
+        "testdata",
+        "benchmarks",
+        "templates",
+    }
+)
+_ALLOWED_RULE_FRONTMATTER_KEYS: FrozenSet[str] = frozenset(
+    {
+        "paths",
+        "globs",
+        "alwaysapply",
+    }
+)
 PROJECT_RULE_INLINE_MAX_CHARS = 12288
 PROJECT_RULE_HEAD_SLICE_CHARS = 9216
+_ANCESTOR_BUDGET_RESERVE_CHARS = 1800
 _MD_HEADING_RE = re.compile(r"^\s{0,3}(#{1,4})\s+(.+?)\s*$")
+_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})")
+_ZW_RULE = "\u200c"
+_RULE_AT_CONNECTOR_RE = re.compile(
+    r"(?<![\w%+.-])@(Cosmos|Gmail|Google|Workspace|Drive|Calendar|Docs|Sheets|Slides|Keep|Tasks|YouTube|Maps|Flights|Hotels|Slack|Notion|Linear|Jira|Outlook|GitHub|Plugin|[A-Z][A-Za-z0-9_-]{1,31})\b(?![/\\]|\.[A-Za-z0-9_])"
+)
+_TRAMPOLINE_BARE_RE = re.compile(r'^@?["\'`]?([A-Za-z0-9_./\\-]+?\.(?:md|mdc))["\'`]?\.?$')
+_TRAMPOLINE_DIRECTIVE_RE = re.compile(
+    r'^(?:see|read|refer\s+to|include|import|->|=>)\s+@?["\'`]?([A-Za-z0-9_./\\-]+?\.(?:md|mdc))["\'`]?\.?$',
+    re.IGNORECASE,
+)
+_TRAMPOLINE_LINK_RE = re.compile(
+    r"^(?:see\s+|refer\s+to\s+|->\s*|=>\s*)?\[[^\]]+\]\(@?([A-Za-z0-9_./\\-]+?\.(?:md|mdc))\)\.?$",
+    re.IGNORECASE,
+)
+_PATCH_HEADER_PATH_RE = re.compile(
+    r"^(?:\*\*\*\s+(?:Update|Add|Delete)\s+File:\s*|(?:\+\+\+|---)\s+[ab]/)([^\r\n]+)$",
+    re.MULTILINE,
+)
+_QUOTED_WIN_PATH_RE = re.compile(r'["\']([A-Za-z]:(?:\\\\|[\\/])[^"\'\r\n]{1,260})["\']')
+_UNQUOTED_WIN_PATH_RE = re.compile(r"(?<![\w])([A-Za-z]:(?:\\\\|[\\/])[^\s\"'`|;&<>()]{1,260})")
+_QUOTED_POSIX_PATH_RE = re.compile(r'["\'](/[^"\'\r\n]{2,260})["\']')
+_UNQUOTED_POSIX_PATH_RE = re.compile(r"(?:^|[\s=:(])(/[^\s\"'`|;&<>()]{2,260})")
+_REL_SUBPATH_TOKEN_RE = re.compile(
+    r"(?:(?:^|[\s;&|])cd\s+[\"'`]?([A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)*)[\"'`]?|(?<![A-Za-z0-9_:/\\.-])([A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)+))"
+)
 _DEFAULT_WORKSPACE_TARGET_TOOLS: FrozenSet[str] = frozenset(
     {
         "find_files",
@@ -50,61 +135,593 @@ _DEFAULT_WORKSPACE_TARGET_TOOLS: FrozenSet[str] = frozenset(
     }
 )
 
+_DIRTY_SESSION_ID_PLACEHOLDERS: FrozenSet[str] = frozenset(
+    {
+        "default",
+        "session",
+        "session_id",
+        "none",
+        "null",
+        "unknown",
+        "n/a",
+        "na",
+        "undefined",
+        "test_placeholder",
+        "your_id",
+        "your_session_id",
+        "placeholder",
+        "anonymous",
+        "anon",
+        "empty",
+        "nil",
+        "nan",
+        "true",
+        "false",
+        "id",
+        "cid",
+        "conversation_id",
+        "workspace_id",
+        "current_session",
+        "auto",
+        "http",
+        "mcp",
+        "string",
+        "xxx",
+    }
+)
 
-def find_directory_rule_doc(
+
+def _normalize_explicit_session_id(raw: Any) -> str:
+    """Validate optional model-supplied `session_id` (strip; reject empty, placeholders, whitespace/control chars, or length <3 / >96)."""
+    if raw is None or isinstance(raw, bool):
+        return ""
+    s = str(raw).strip()
+    if len(s) < 3 or len(s) > 96:
+        return ""
+    if s.lower() in _DIRTY_SESSION_ID_PLACEHOLDERS:
+        return ""
+    if any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in s):
+        return ""
+    return s
+
+
+@dataclass(frozen=True)
+class _CachedRuleDoc:
+    path: Path
+    phys_id: Tuple[Any, ...]
+    doc_key: str
+    sha256_16: str
+    sanitized_text: str
+    outline: Tuple[Dict[str, Any], ...]
+    total_lines: int
+    top_heading: str
+    byte_truncated: bool = False
+    raw_byte_size: int = 0
+
+
+_RULE_DOC_CACHE_LOCK = threading.Lock()
+_RULE_DOC_CACHE: Dict[Tuple[str, int, int], _CachedRuleDoc] = {}
+
+
+def _strip_win_ext_prefix(raw: str) -> str:
+    """Strip Windows extended-length `\\\\?\\` and `\\\\?\\UNC\\` prefixes so paths deduplicate cleanly."""
+    s = str(raw or "")
+    if s.startswith(("\\\\?\\", "//?/")):
+        tail = s[4:]
+        if tail[:4].upper() in ("UNC\\", "UNC/"):
+            return "\\\\" + tail[4:].lstrip("\\/")
+        return tail
+    return s
+
+
+def _clean_resolved_path(path_obj: Path) -> Path:
+    """Resolve `path_obj` and strip any Windows `\\\\?\\` / `\\\\?\\UNC\\` extended prefix."""
+    rp = path_obj.resolve()
+    raw_s = str(rp)
+    cleaned_s = _strip_win_ext_prefix(raw_s)
+    return Path(cleaned_s) if cleaned_s != raw_s else rp
+
+
+def _norm_clean_path(path_or_str: Union[str, Path]) -> str:
+    return os.path.normcase(_strip_win_ext_prefix(str(path_or_str))).rstrip("\\/")
+
+
+def _read_rule_doc_bounded(file_path: Path, max_bytes: int = MAX_RULE_DOC_READ_BYTES) -> Tuple[bytes, str, bool, int]:
+    """Stream-read at most `max_bytes` (`512 KiB`) and decode cleanly on a valid UTF-8 codepoint boundary."""
+    st = file_path.stat()
+    total_bytes = int(st.st_size)
+    with file_path.open("rb") as fh:
+        raw_chunk = fh.read(max_bytes + 1)
+    if len(raw_chunk) > max_bytes:
+        byte_truncated = True
+        head_bytes = raw_chunk[:max_bytes]
+        dec = codecs.getincrementaldecoder("utf-8-sig")(errors="replace")
+        decoded_text = dec.decode(head_bytes, final=False)
+        return head_bytes, decoded_text, True, max(total_bytes, len(raw_chunk))
+    decoded_text = raw_chunk.decode("utf-8-sig", errors="replace")
+    return raw_chunk, decoded_text, False, total_bytes
+
+
+def _neutralize_at_outside_code(text: str, transform_prose: Callable[[str], str]) -> str:
+    """Apply `@Connector` neutralization ONLY on Markdown prose outside fenced code blocks and inline backtick spans."""
+    if not text or "@" not in text:
+        return text
+
+    def _transform_inline_non_code(line: str) -> str:
+        if "`" not in line:
+            return transform_prose(line) if "@" in line else line
+        parts: List[str] = []
+        n = len(line)
+        i = 0
+        prose_start = 0
+        while i < n:
+            if line[i] != "`":
+                i += 1
+                continue
+            run_end = i
+            while run_end < n and line[run_end] == "`":
+                run_end += 1
+            tick_len = run_end - i
+            # Find matching exact `tick_len` closing backtick run
+            j = run_end
+            close_pos = -1
+            while j < n:
+                if line[j] != "`":
+                    j += 1
+                    continue
+                c_end = j
+                while c_end < n and line[c_end] == "`":
+                    c_end += 1
+                if (c_end - j) == tick_len:
+                    close_pos = j
+                    break
+                j = c_end
+            if close_pos >= 0:
+                if i > prose_start:
+                    seg = line[prose_start:i]
+                    parts.append(transform_prose(seg) if "@" in seg else seg)
+                parts.append(line[i : close_pos + tick_len])
+                i = close_pos + tick_len
+                prose_start = i
+            else:
+                i = run_end
+        if prose_start < n:
+            seg = line[prose_start:]
+            parts.append(transform_prose(seg) if "@" in seg else seg)
+        return "".join(parts)
+
+    out_lines: List[str] = []
+    in_fence = False
+    fence_char = ""
+    fence_len = 0
+    for raw_ln in text.splitlines(keepends=True):
+        stripped_ln = raw_ln.rstrip("\r\n")
+        m_fence = _FENCE_OPEN_RE.match(stripped_ln)
+        if m_fence:
+            marker = m_fence.group(1)
+            ch = marker[0]
+            ln_m = len(marker)
+            rest_after = stripped_ln[m_fence.end() :]
+            if not in_fence:
+                # CommonMark: backtick fence info string cannot contain backticks
+                if not (ch == "`" and "`" in rest_after):
+                    in_fence = True
+                    fence_char = ch
+                    fence_len = ln_m
+                    out_lines.append(raw_ln)
+                    continue
+            elif ch == fence_char and ln_m >= fence_len and not rest_after.strip():
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                out_lines.append(raw_ln)
+                continue
+        if in_fence:
+            out_lines.append(raw_ln)
+            continue
+        nl_suffix = raw_ln[len(stripped_ln) :]
+        out_lines.append(_transform_inline_non_code(stripped_ln) + nl_suffix)
+    return "".join(out_lines)
+
+
+def _has_git_marker(dir_path: Path) -> bool:
+    """Return True if `dir_path/.git` is a directory or a valid worktree/submodule `.git` file."""
+    git_p = dir_path / ".git"
+    try:
+        if git_p.is_dir():
+            return True
+        if git_p.is_file():
+            head = git_p.read_bytes()[:64].decode("utf-8", errors="ignore").lstrip()
+            return head.startswith("gitdir:") or bool(head)
+    except OSError:
+        return False
+    return False
+
+
+def _is_path_within_roots(cand_path: Path, roots: Sequence[Path]) -> bool:
+    if not roots:
+        return True
+    try:
+        c_norm = _norm_clean_path(_clean_resolved_path(cand_path))
+    except OSError:
+        return False
+    sep = os.sep
+    for rt in roots:
+        try:
+            r_norm = _norm_clean_path(_clean_resolved_path(rt))
+        except OSError:
+            continue
+        if r_norm and (c_norm == r_norm or c_norm.startswith(r_norm + sep)):
+            return True
+    return False
+
+
+def _physical_file_id(file_path: Path) -> Tuple[Any, ...]:
+    try:
+        rp = _clean_resolved_path(file_path)
+        st = rp.stat()
+        dev = int(getattr(st, "st_dev", 0) or 0)
+        ino = int(getattr(st, "st_ino", 0) or 0)
+        if dev != 0 and ino != 0:
+            return ("ino", dev, ino)
+        return ("path", _norm_clean_path(rp))
+    except OSError:
+        return ("path", _norm_clean_path(file_path))
+
+
+def _doc_key_from_phys_id(phys_id: Tuple[Any, ...]) -> str:
+    if len(phys_id) == 3 and phys_id[0] == "ino":
+        return f"ino:{phys_id[1]}:{phys_id[2]}"
+    return f"path:{phys_id[-1]}"
+
+
+def _split_yaml_frontmatter(text: str) -> Tuple[Optional[str], str]:
+    clean = text.lstrip("\ufeff")
+    if not (clean.startswith("---\n") or clean.startswith("---\r\n")):
+        return None, text
+    first_nl = clean.find("\n")
+    if first_nl < 0:
+        return None, text
+    rest = clean[first_nl + 1 :]
+    m_end = re.search(r"(?:^|\r?\n)---\s*(?:\r?\n|$)", rest)
+    if m_end is None:
+        return None, text
+    fm_raw = rest[: m_end.start()]
+    body = rest[m_end.end() :]
+    return fm_raw, body
+
+
+def _has_non_rule_yaml_frontmatter(file_path: Path) -> bool:
+    try:
+        with file_path.open("rb") as fh:
+            head_bytes = fh.read(2048)
+    except OSError:
+        return True
+    head_txt = head_bytes.decode("utf-8-sig", errors="replace")
+    fm_raw, _ = _split_yaml_frontmatter(head_txt)
+    if fm_raw is None:
+        return False
+    found_keys: List[str] = []
+    for raw_ln in fm_raw.splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.startswith("#") or ln.startswith("-"):
+            continue
+        if ":" in ln and not raw_ln.startswith((" ", "\t")):
+            k = ln.split(":", 1)[0].strip().lower()
+            if k:
+                found_keys.append(k)
+    if not found_keys:
+        return True
+    return any(k not in _ALLOWED_RULE_FRONTMATTER_KEYS for k in found_keys)
+
+
+def _is_valid_rule_candidate(
+    cand: Path,
+    raw_entry_name: str,
     dir_path: Path,
     *,
     guard: Optional[WorkspaceGuard] = None,
+    explicit_ws_norms: Optional[Set[str]] = None,
+    ws_roots: Optional[Sequence[Path]] = None,
+    restrict_to_ws: bool = True,
+    project_root: Optional[Path] = None,
+) -> bool:
+    try:
+        is_sym = cand.is_symlink()
+        if not cand.is_file():
+            return False
+        real_p = _clean_resolved_path(cand)
+        if not real_p.is_file():
+            return False
+    except OSError:
+        return False
+
+    if guard is not None:
+        clean_cand = Path(_strip_win_ext_prefix(str(cand)))
+        if guard.check_path_access(clean_cand, mode="read") is not None:
+            return False
+        if guard.check_path_access(real_p, mode="read") is not None:
+            return False
+
+    eff_roots: List[Path] = list(ws_roots or ())
+    if not eff_roots and guard is not None:
+        eff_roots = list(getattr(guard, "workspace_roots", ()) or ()) + list(
+            getattr(guard, "readonly_workspace_roots", ()) or ()
+        )
+    eff_restrict = (
+        bool(getattr(guard, "restrict_to_workspace", True))
+        if (guard is not None and ws_roots is None)
+        else bool(restrict_to_ws)
+    )
+    if eff_restrict and eff_roots and not _is_path_within_roots(real_p, eff_roots):
+        return False
+    if is_sym:
+        sym_bounds = ([project_root] if project_root is not None else [dir_path]) + eff_roots
+        if not _is_path_within_roots(real_p, sym_bounds):
+            return False
+
+    if raw_entry_name in PROJECT_RULE_CANONICAL_NAMES:
+        return True
+
+    # Non-canonical / lowercase names (e.g. `agents.md`, `agent.md`):
+    # Only valid in `.git` repo root or explicit `workspace_root`, never in docs/cases/fixtures dirs or YAML data cards.
+    if dir_path.name.lower() in _NON_CANONICAL_EXCLUDED_DIRS:
+        return False
+    try:
+        d_norm = _norm_clean_path(_clean_resolved_path(dir_path))
+    except OSError:
+        return False
+    eff_ws_norms = explicit_ws_norms
+    if eff_ws_norms is None and eff_roots:
+        eff_ws_norms = set()
+        for rt in eff_roots:
+            try:
+                eff_ws_norms.add(_norm_clean_path(_clean_resolved_path(rt)))
+            except OSError:
+                pass
+    is_explicit_ws = bool(eff_ws_norms and d_norm in eff_ws_norms)
+    if not (_has_git_marker(dir_path) or is_explicit_ws):
+        return False
+
+    if _has_non_rule_yaml_frontmatter(real_p):
+        return False
+
+    return True
+
+
+def _resolve_trampoline_doc(
+    doc_path: Path,
+    *,
+    project_root: Optional[Path] = None,
+    ws_roots: Optional[Sequence[Path]] = None,
+    restrict_to_ws: bool = True,
+    guard: Optional[WorkspaceGuard] = None,
 ) -> Optional[Path]:
-    """Discover highest-priority project rules file (`AGENTS.md` > `AGENT.md` > `CLAUDE.md`, case-insensitive) in `dir_path`."""
+    """Follow `<256B` pointer rule files (e.g. `CLAUDE.md` or `@AGENTS.md`) up to 2 hops with cycle and sandbox guards."""
+    eff_roots: List[Path] = list(ws_roots or ())
+    if not eff_roots and guard is not None:
+        eff_roots = list(getattr(guard, "workspace_roots", ()) or ()) + list(
+            getattr(guard, "readonly_workspace_roots", ()) or ()
+        )
+    eff_restrict = (
+        bool(getattr(guard, "restrict_to_workspace", True))
+        if (guard is not None and ws_roots is None)
+        else bool(restrict_to_ws)
+    )
+
+    cur = doc_path
+    visited: Set[Tuple[Any, ...]] = {_physical_file_id(cur)}
+    for _ in range(2):
+        try:
+            st = cur.stat()
+        except OSError:
+            return None
+        if st.st_size <= 0 or st.st_size >= 256:
+            return cur
+        try:
+            raw_b = cur.read_bytes()
+        except OSError:
+            return None
+        if len(raw_b) >= 256:
+            return cur
+
+        txt = raw_b.decode("utf-8-sig", errors="replace")
+        content_lines: List[str] = []
+        for raw_ln in txt.splitlines():
+            s_ln = raw_ln.strip()
+            if not s_ln or re.match(r"^#{1,6}\s+", s_ln):
+                continue
+            content_lines.append(s_ln)
+        if len(content_lines) != 1 or len(content_lines[0]) > 180:
+            return cur
+
+        cand_line = content_lines[0]
+        m = (
+            _TRAMPOLINE_BARE_RE.match(cand_line)
+            or _TRAMPOLINE_DIRECTIVE_RE.match(cand_line)
+            or _TRAMPOLINE_LINK_RE.match(cand_line)
+        )
+        if m is None:
+            return cur
+
+        rel_ref = m.group(1).strip().replace("\\", "/")
+        if not rel_ref or rel_ref.startswith("/") or re.match(r"^[A-Za-z]:", rel_ref):
+            return cur
+
+        search_bases: List[Path] = [cur.parent]
+        if project_root is not None and project_root != cur.parent:
+            search_bases.append(project_root)
+
+        next_cand: Optional[Path] = None
+        blocked_escape = False
+        for base_d in search_bases:
+            probe = base_d / rel_ref
+            if not os.path.lexists(str(probe)):
+                continue
+            if guard is not None and guard.check_path_access(Path(_strip_win_ext_prefix(str(probe))), mode="read") is not None:
+                blocked_escape = True
+                break
+            try:
+                probe_real = _clean_resolved_path(probe)
+            except OSError:
+                blocked_escape = True
+                break
+            if guard is not None and guard.check_path_access(probe_real, mode="read") is not None:
+                blocked_escape = True
+                break
+            if eff_restrict and eff_roots and not _is_path_within_roots(probe_real, eff_roots):
+                blocked_escape = True
+                break
+            if project_root is not None and not _is_path_within_roots(probe_real, [project_root, *eff_roots]):
+                blocked_escape = True
+                break
+            if probe_real.is_file():
+                next_cand = probe_real
+                break
+
+        if blocked_escape:
+            return None
+        if next_cand is None:
+            return cur
+
+        pid = _physical_file_id(next_cand)
+        if pid in visited:
+            return cur
+        visited.add(pid)
+        cur = next_cand
+
+    return cur
+
+
+def find_directory_rule_docs(
+    dir_path: Path,
+    *,
+    guard: Optional[WorkspaceGuard] = None,
+    explicit_ws_norms: Optional[Set[str]] = None,
+    ws_roots: Optional[Sequence[Path]] = None,
+    restrict_to_ws: bool = True,
+    project_root: Optional[Path] = None,
+) -> List[Path]:
+    """Discover prioritized rule docs in `dir_path` (`AGENTS.override.md > AGENTS.md > AGENT.md > CLAUDE.local.md > CLAUDE.md`, stacking `CLAUDE.local.md` when paired with a main rule file)."""
     try:
         if not dir_path.exists() or not dir_path.is_dir():
-            return None
+            return []
     except OSError:
-        return None
+        return []
 
-    by_low: Dict[str, List[Path]] = {}
+    by_low: Dict[str, List[Tuple[str, Path]]] = {}
     try:
         with os.scandir(dir_path) as it:
             for entry in it:
                 low = entry.name.lower()
                 if low in PROJECT_RULE_FILENAMES_LOWER:
-                    by_low.setdefault(low, []).append(dir_path / entry.name)
+                    by_low.setdefault(low, []).append((entry.name, dir_path / entry.name))
     except OSError:
-        return None
+        return []
 
     if not by_low:
-        return None
+        return []
 
-    for prio_low in PROJECT_RULE_FILENAMES_LOWER:
-        cands = by_low.get(prio_low)
+    def _pick_valid(prio_key: str) -> Optional[Path]:
+        cands = by_low.get(prio_key)
         if not cands:
-            continue
+            return None
         ordered = sorted(
             cands,
-            key=lambda p: (0 if p.name in PROJECT_RULE_CANONICAL_NAMES else 1, p.name),
+            key=lambda item: (0 if item[0] in PROJECT_RULE_CANONICAL_NAMES else 1, item[0]),
         )
-        for cand in ordered:
-            try:
-                if not cand.is_file():
-                    continue
-            except OSError:
+        for raw_name, cand_p in ordered:
+            if not _is_valid_rule_candidate(
+                cand_p,
+                raw_name,
+                dir_path,
+                guard=guard,
+                explicit_ws_norms=explicit_ws_norms,
+                ws_roots=ws_roots,
+                restrict_to_ws=restrict_to_ws,
+                project_root=project_root,
+            ):
                 continue
-            if guard is not None and guard.check_path_access(cand, mode="read") is not None:
-                continue
-            return cand
-    return None
+            resolved_doc = _resolve_trampoline_doc(
+                cand_p,
+                project_root=project_root,
+                ws_roots=ws_roots,
+                restrict_to_ws=restrict_to_ws,
+                guard=guard,
+            )
+            if resolved_doc is not None:
+                return resolved_doc
+        return None
+
+    selected: List[Path] = []
+    seen_pids: Set[Tuple[Any, ...]] = set()
+
+    primary_doc: Optional[Path] = None
+    for prio_low in PROJECT_RULE_PRIMARY_ORDER_LOWER:
+        primary_doc = _pick_valid(prio_low)
+        if primary_doc is not None:
+            break
+
+    local_doc = _pick_valid("claude.local.md")
+
+    for doc_item in (primary_doc, local_doc):
+        if doc_item is None:
+            continue
+        pid = _physical_file_id(doc_item)
+        if pid not in seen_pids:
+            seen_pids.add(pid)
+            selected.append(doc_item)
+
+    return selected
+
+
+def find_directory_rule_doc(
+    dir_path: Path,
+    *,
+    guard: Optional[WorkspaceGuard] = None,
+    explicit_ws_norms: Optional[Set[str]] = None,
+    ws_roots: Optional[Sequence[Path]] = None,
+    restrict_to_ws: bool = True,
+    project_root: Optional[Path] = None,
+) -> Optional[Path]:
+    """Discover highest-priority project rules file (`AGENTS.override.md` > `AGENTS.md` > `AGENT.md` > `CLAUDE.local.md` > `CLAUDE.md`) in `dir_path`."""
+    docs = find_directory_rule_docs(
+        dir_path,
+        guard=guard,
+        explicit_ws_norms=explicit_ws_norms,
+        ws_roots=ws_roots,
+        restrict_to_ws=restrict_to_ws,
+        project_root=project_root,
+    )
+    if not docs:
+        return None
+    if len(docs) == 2 and docs[0].name.lower() == "claude.md" and docs[1].name.lower() == "claude.local.md":
+        return docs[1]
+    return docs[0]
 
 
 def _extract_markdown_heading_outline(text: str) -> List[Dict[str, Any]]:
     """Extract Markdown `#..####` headings with 1-based line numbers (skipping fenced code blocks)."""
     outline: List[Dict[str, Any]] = []
     in_fence = False
+    fence_char = ""
+    fence_len = 0
     for line_no, raw_line in enumerate(text.splitlines(), 1):
-        stripped = raw_line.lstrip()
-        if stripped.startswith("```") or stripped.startswith("~~~"):
-            in_fence = not in_fence
-            continue
+        m_fence = _FENCE_OPEN_RE.match(raw_line)
+        if m_fence:
+            marker = m_fence.group(1)
+            ch = marker[0]
+            ln = len(marker)
+            if not in_fence:
+                in_fence = True
+                fence_char = ch
+                fence_len = ln
+                continue
+            if ch == fence_char and ln >= fence_len and not raw_line[m_fence.end() :].strip():
+                in_fence = False
+                fence_char = ""
+                fence_len = 0
+                continue
         if in_fence:
             continue
         m_hdr = _MD_HEADING_RE.match(raw_line)
@@ -119,23 +736,357 @@ def _extract_markdown_heading_outline(text: str) -> List[Dict[str, Any]]:
     return outline
 
 
+def _sanitize_rule_doc_text(raw_text: str, guard: Optional[WorkspaceGuard] = None) -> str:
+    """Redact credentials everywhere (including inside code blocks) and neutralize `@Connector` wake tokens only in Markdown prose."""
+    if not raw_text:
+        return raw_text
+    out = guard.redact_sensitive_output(raw_text) if guard is not None else redact_sensitive_output(raw_text)
+    for regex, repl in PROJECT_SECRET_REDACT_PATTERNS:
+        out = regex.sub(repl, out)
+    if "@" in out:
+        out = _neutralize_at_outside_code(
+            out,
+            lambda seg: _RULE_AT_CONNECTOR_RE.sub("@" + _ZW_RULE + r"\1", seg),
+        )
+    return out
+
+
+def _load_cached_rule_doc(doc_path: Path, guard: Optional[WorkspaceGuard] = None) -> Optional[_CachedRuleDoc]:
+    """Read (bounded to `512 KiB`), sanitize, outline, and cache a rule doc keyed by `(norm_real_path, st_mtime_ns, st_size)`."""
+    try:
+        real_p = _clean_resolved_path(doc_path)
+        st = real_p.stat()
+    except OSError:
+        return None
+    clean_disp_path = Path(_strip_win_ext_prefix(str(doc_path)))
+    norm_real = _norm_clean_path(real_p)
+    cache_key = (norm_real, int(st.st_mtime_ns), int(st.st_size))
+    with _RULE_DOC_CACHE_LOCK:
+        cached = _RULE_DOC_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        raw_bytes, raw_text, byte_truncated, raw_byte_size = _read_rule_doc_bounded(real_p, MAX_RULE_DOC_READ_BYTES)
+    except OSError:
+        return None
+
+    h = hashlib.sha256(raw_bytes)
+    if byte_truncated:
+        h.update(f"|size={raw_byte_size}".encode("ascii"))
+    sha256_16 = h.hexdigest()[:16]
+    sanitized = _sanitize_rule_doc_text(raw_text, guard=guard)
+    outline_list = _extract_markdown_heading_outline(sanitized)
+    total_lines = max(1, len(sanitized.splitlines()))
+    top_heading = outline_list[0]["title"] if outline_list else clean_disp_path.name
+    phys_id = _physical_file_id(real_p)
+    doc_key = _doc_key_from_phys_id(phys_id)
+
+    entry = _CachedRuleDoc(
+        path=real_p if str(doc_path).startswith(("\\\\?\\", "//?/")) else clean_disp_path,
+        phys_id=phys_id,
+        doc_key=doc_key,
+        sha256_16=sha256_16,
+        sanitized_text=sanitized,
+        outline=tuple(outline_list),
+        total_lines=total_lines,
+        top_heading=top_heading,
+        byte_truncated=byte_truncated,
+        raw_byte_size=raw_byte_size,
+    )
+    with _RULE_DOC_CACHE_LOCK:
+        stale_keys = [k for k in _RULE_DOC_CACHE if k[0] == norm_real and k != cache_key]
+        for sk in stale_keys:
+            _RULE_DOC_CACHE.pop(sk, None)
+        if len(_RULE_DOC_CACHE) >= MAX_RULE_DOC_CACHE_ENTRIES:
+            oldest_k = next(iter(_RULE_DOC_CACHE))
+            _RULE_DOC_CACHE.pop(oldest_k, None)
+        _RULE_DOC_CACHE[cache_key] = entry
+    return entry
+
+
+def _parse_rule_file_frontmatter_match(fm_raw: Optional[str], target_rel_posix: str) -> bool:
+    if not fm_raw:
+        return False
+    always_apply = False
+    patterns: List[str] = []
+    active_list_key = ""
+    for raw_ln in fm_raw.splitlines():
+        stripped = raw_ln.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        if stripped.startswith("-") and active_list_key in ("paths", "globs"):
+            pat_item = stripped[1:].strip().strip("\"'")
+            if pat_item:
+                patterns.append(pat_item)
+            continue
+        if ":" in stripped and not raw_ln.startswith((" ", "\t")):
+            k, v = stripped.split(":", 1)
+            key_low = k.strip().lower()
+            val_clean = v.strip()
+            active_list_key = key_low
+            if key_low == "alwaysapply" and val_clean.strip("\"'").lower() == "true":
+                always_apply = True
+            elif key_low in ("paths", "globs") and val_clean:
+                if val_clean.startswith("[") and val_clean.endswith("]"):
+                    inner = val_clean[1:-1]
+                    for part in inner.split(","):
+                        p_s = part.strip().strip("\"'")
+                        if p_s:
+                            patterns.append(p_s)
+                else:
+                    for part in val_clean.strip("\"'").split(","):
+                        p_s = part.strip().strip("\"'")
+                        if p_s:
+                            patterns.append(p_s)
+    if always_apply:
+        return True
+    if not target_rel_posix or not patterns:
+        return False
+    target_name = PurePosixPath(target_rel_posix).name
+    for pat in patterns:
+        norm_pat = pat.replace("\\", "/").lstrip("./")
+        if not norm_pat:
+            continue
+        if fnmatch.fnmatch(target_rel_posix, norm_pat):
+            return True
+        if "**/" in norm_pat and fnmatch.fnmatch(target_rel_posix, norm_pat.replace("**/", "")):
+            return True
+        if "/" not in norm_pat and fnmatch.fnmatch(target_name, norm_pat):
+            return True
+    return False
+
+
+def _scan_project_rules_dirs(
+    project_root: Path,
+    target_p: Union[Path, Sequence[Path]],
+    *,
+    ws_roots: Sequence[Path],
+    restrict_to_ws: bool,
+    guard: Optional[WorkspaceGuard],
+) -> Tuple[List[str], List[Tuple[str, str]]]:
+    """Scan `.claude/rules/*.md` and `.cursor/rules/*.mdc` under `project_root` across one or more target paths."""
+    index_rels: List[str] = []
+    matched_snippets: List[Tuple[str, str]] = []
+    try:
+        project_root = Path(_strip_win_ext_prefix(str(project_root)))
+        proj_real = _clean_resolved_path(project_root)
+    except OSError:
+        return index_rels, matched_snippets
+
+    raw_targets: Sequence[Path] = [target_p] if isinstance(target_p, Path) else list(target_p)
+    target_rels_posix: List[str] = []
+    for tp_item in raw_targets:
+        rel_s = ""
+        try:
+            tp_clean = Path(_strip_win_ext_prefix(str(tp_item)))
+            t_real = _clean_resolved_path(tp_clean) if tp_clean.exists() else tp_clean
+            rel_s = t_real.relative_to(proj_real).as_posix()
+        except Exception:
+            try:
+                rel_s = Path(_strip_win_ext_prefix(str(tp_item))).relative_to(project_root).as_posix()
+            except Exception:
+                rel_s = ""
+        if rel_s and rel_s not in target_rels_posix:
+            target_rels_posix.append(rel_s)
+    if not target_rels_posix:
+        target_rels_posix.append("")
+
+    rule_Folders = (
+        project_root / ".claude" / "rules",
+        project_root / ".cursor" / "rules",
+    )
+    cand_files: List[Path] = []
+    for rf_dir in rule_Folders:
+        try:
+            if not rf_dir.exists() or not rf_dir.is_dir():
+                continue
+            for p in sorted(rf_dir.rglob("*")):
+                if p.suffix.lower() in (".md", ".mdc") and p.is_file():
+                    cand_files.append(p)
+                    if len(cand_files) >= 64:
+                        break
+        except OSError:
+            continue
+
+    allowed_check_roots = [proj_real, *ws_roots] if ws_roots else [proj_real]
+    for rf in cand_files:
+        if guard is not None and guard.check_path_access(rf, mode="read") is not None:
+            continue
+        try:
+            rf_real = _clean_resolved_path(rf)
+        except OSError:
+            continue
+        if guard is not None and guard.check_path_access(rf_real, mode="read") is not None:
+            continue
+        if not _is_path_within_roots(rf_real, [proj_real]):
+            continue
+        if restrict_to_ws and ws_roots and not _is_path_within_roots(rf_real, allowed_check_roots):
+            continue
+        try:
+            rel_posix = rf.relative_to(project_root).as_posix()
+        except ValueError:
+            continue
+        index_rels.append(rel_posix)
+        try:
+            _, raw_txt, _, _ = _read_rule_doc_bounded(rf_real, 16384)
+        except OSError:
+            continue
+        fm_raw, body_txt = _split_yaml_frontmatter(raw_txt)
+        if any(_parse_rule_file_frontmatter_match(fm_raw, tr_p) for tr_p in target_rels_posix):
+            clean_body = _sanitize_rule_doc_text(body_txt.strip(), guard=guard)
+            if clean_body:
+                matched_snippets.append((rel_posix, clean_body))
+
+    return index_rels, matched_snippets
+
+
+def _build_bounded_outline_block(outline: Sequence[Dict[str, Any]], max_chars: int) -> str:
+    """Build `\nMarkdown Outline:\n...` strictly within `max_chars` while keeping tail headings visible."""
+    if not outline or max_chars < 48:
+        return ""
+    all_lines = [f"L{h['line']}: {'#' * int(h['level'])} {h['title']}" for h in outline]
+    if len(all_lines) <= 64:
+        cand = "\nMarkdown Outline:\n" + "\n".join(all_lines)
+        if len(cand) <= max_chars:
+            return cand
+    head_k = min(44, max(1, (len(all_lines) * 2) // 3))
+    tail_k = min(20, max(1, len(all_lines) - head_k))
+    while (head_k + tail_k) >= 2:
+        if head_k + tail_k >= len(all_lines):
+            compact = all_lines
+        else:
+            omitted = len(all_lines) - head_k - tail_k
+            compact = [*all_lines[:head_k], f"... ({omitted} middle headings omitted) ...", *all_lines[-tail_k:]]
+        cand = "\nMarkdown Outline:\n" + "\n".join(compact)
+        if len(cand) <= max_chars:
+            return cand
+        if head_k > tail_k and head_k > 1:
+            head_k -= 1
+        elif tail_k > 1:
+            tail_k -= 1
+        else:
+            break
+    last_only = "\nMarkdown Outline:\n" + all_lines[-1]
+    if len(last_only) <= max_chars:
+        return last_only
+    return ""
+
+
+def _format_rule_doc_item(
+    doc: _CachedRuleDoc,
+    *,
+    project_root: Path,
+    char_budget: int,
+    prefix: str,
+    exposed: Optional[Set[str]],
+) -> Dict[str, Any]:
+    text = doc.sanitized_text
+    outline = list(doc.outline)
+    clean_proj_str = _strip_win_ext_prefix(str(project_root))
+    clean_doc_str = _strip_win_ext_prefix(str(doc.path))
+    eff_budget = max(0, int(char_budget))
+
+    if not doc.byte_truncated and len(text) <= eff_budget:
+        return {
+            "path": clean_doc_str,
+            "name": doc.path.name,
+            "project_root": clean_proj_str,
+            "sha256": doc.sha256_16,
+            "truncated": False,
+            "content": text,
+        }
+
+    def _make_hint(shown_ln: int) -> str:
+        nxt_ln = min(doc.total_lines, shown_ln + 1)
+        tail_headings = [h for h in outline if int(h["line"]) > shown_ln]
+        tail_note = ""
+        if tail_headings:
+            last_h = tail_headings[-1]
+            tail_note = f"; tail section `{last_h['title']}` at L{last_h['line']}-L{doc.total_lines}"
+        size_desc = (
+            f"{doc.raw_byte_size} bytes > {MAX_RULE_DOC_READ_BYTES} byte cap / {eff_budget} budget"
+            if doc.byte_truncated and len(text) <= eff_budget
+            else f"{len(text)} chars > {eff_budget} budget"
+        )
+        raw_h = (
+            f"[Truncated `{doc.path.name}` ({size_desc}, showing L1-L{shown_ln} of {doc.total_lines}{tail_note}); "
+            f"read remaining lines via {prefix}_read_file(path='{clean_doc_str}', start_line={nxt_ln}, end_line={doc.total_lines})]"
+        )
+        return sanitize_ghost_tool_mentions(raw_h, exposed, prefix=prefix)
+
+    probe_hint = _make_hint(1)
+    max_outline_budget = max(0, min(2400, eff_budget // 3, eff_budget - len(probe_hint) - 160))
+    outline_block = _build_bounded_outline_block(outline, max_outline_budget)
+
+    avail_for_head = eff_budget - len(probe_hint) - len(outline_block) - 4
+    head_cap = min(PROJECT_RULE_HEAD_SLICE_CHARS, max(0, min(len(text), avail_for_head)))
+    if head_cap >= len(text) and not doc.byte_truncated and len(text) > 0:
+        head_cap = len(text) - 1
+
+    if head_cap > 0:
+        cand_head = text[:head_cap]
+        last_nl = cand_head.rfind("\n")
+        min_nl_pos = min(4096, max(64, len(cand_head) // 3))
+        head_slice = cand_head[:last_nl] if last_nl >= min_nl_pos else cand_head
+        shown_lines = head_slice.count("\n") + 1
+    else:
+        head_slice = ""
+        shown_lines = 0
+
+    read_hint = _make_hint(max(1, shown_lines))
+    content_out = f"{head_slice}\n\n{read_hint}{outline_block}" if head_slice else f"{read_hint}{outline_block}"
+
+    # Hard post-assembly budget enforcement: guarantee `len(content_out) <= eff_budget`!
+    while len(content_out) > eff_budget and head_slice:
+        excess = len(content_out) - eff_budget + 16
+        if excess >= len(head_slice):
+            head_slice = ""
+            shown_lines = 0
+        else:
+            cand2 = head_slice[: len(head_slice) - excess]
+            nl2 = cand2.rfind("\n")
+            head_slice = cand2[:nl2] if nl2 >= 32 else cand2
+            shown_lines = head_slice.count("\n") + 1
+        read_hint = _make_hint(max(1, shown_lines))
+        content_out = f"{head_slice}\n\n{read_hint}{outline_block}" if head_slice else f"{read_hint}{outline_block}"
+
+    if len(content_out) > eff_budget and outline_block:
+        tighter_outline = _build_bounded_outline_block(outline, max(0, eff_budget - len(read_hint) - (len(head_slice) + 2 if head_slice else 0)))
+        outline_block = tighter_outline
+        content_out = f"{head_slice}\n\n{read_hint}{outline_block}" if head_slice else f"{read_hint}{outline_block}"
+
+    if len(content_out) > eff_budget:
+        content_out = content_out[:eff_budget]
+
+    return {
+        "path": clean_doc_str,
+        "name": doc.path.name,
+        "project_root": clean_proj_str,
+        "sha256": doc.sha256_16,
+        "truncated": True,
+        "content": content_out,
+        "outline": outline,
+    }
+
+
 def _is_unsafe_climb_boundary(dir_path: Path, explicit_ws_norms: Set[str]) -> bool:
     """Block climbing into bare drive/FS roots (`C:\\` / `/`) or unmounted `Path.home()` / `~/.dsh`."""
     try:
-        resolved = dir_path.resolve()
+        resolved = _clean_resolved_path(dir_path)
     except OSError:
-        resolved = dir_path
+        resolved = Path(_strip_win_ext_prefix(str(dir_path)))
     if resolved.parent == resolved:
         return True
-    d_norm = os.path.normcase(str(resolved)).rstrip("\\/")
+    d_norm = _norm_clean_path(resolved)
     if not d_norm:
         return True
     try:
-        home_p = Path.home().resolve()
-        home_norm = os.path.normcase(str(home_p)).rstrip("\\/")
-        dsh_norm = os.path.normcase(str(home_p / ".dsh")).rstrip("\\/")
+        home_p = _clean_resolved_path(Path.home())
+        home_norm = _norm_clean_path(home_p)
+        dsh_norm = _norm_clean_path(home_p / ".dsh")
         users_parent_norm = (
-            os.path.normcase(str(home_p.parent)).rstrip("\\/")
+            _norm_clean_path(home_p.parent)
             if home_p.parent != home_p
             else ""
         )
@@ -546,6 +1497,96 @@ def _summarize_skills_for_status(
         }
 
 
+def _parse_reset_rules_cache_arg(raw: Any) -> Tuple[bool, bool]:
+    """Parse `reset_rules_cache` argument -> `(should_reset, force_global)`."""
+    if isinstance(raw, bool):
+        return (raw, False)
+    if raw is None:
+        return (False, False)
+    if isinstance(raw, (int, float)):
+        return (bool(raw), False)
+    s = str(raw).strip().lower()
+    if not s or s in ("0", "false", "no", "off", "none"):
+        return (False, False)
+    if s in ("all", "global"):
+        return (True, True)
+    return (True, False)
+
+
+_TOP_RULES_BUNDLE_KEYS: Tuple[str, ...] = ("_project_instructions", "ctx_rev", "_project_rules_ref")
+_ALL_RULES_SIDEBAND_KEYS: frozenset[str] = frozenset(
+    {
+        "_project_instructions",
+        "ctx_rev",
+        "_project_rules_ref",
+        "_project_instructions_ref",
+        "_project_instructions_hint",
+        "_project_instructions_reminder",
+    }
+)
+
+
+def _merge_rules_bundle_top(bundle: Dict[str, Any], payload: Dict[str, Any]) -> Dict[str, Any]:
+    if not bundle:
+        return dict(payload)
+    out: Dict[str, Any] = {}
+    for tk in _TOP_RULES_BUNDLE_KEYS:
+        if tk in bundle:
+            out[tk] = bundle[tk]
+    for pk, pv in payload.items():
+        if pk not in out and pk not in bundle:
+            out[pk] = pv
+    for bk, bv in bundle.items():
+        if bk not in out:
+            out[bk] = bv
+    return out
+
+
+def _compute_rules_rev(
+    discovered_entries: Sequence[Tuple[Path, _CachedRuleDoc, Path]],
+    repo_info_by_norm: Dict[str, Dict[str, Any]],
+) -> str:
+    h = hashlib.sha256()
+    seen_repo_norms: Set[str] = set()
+    for proj_r, c_doc, _ in discovered_entries:
+        h.update(f"doc:{c_doc.doc_key}:{c_doc.sha256_16};".encode("utf-8", errors="replace"))
+        pn_k = _norm_clean_path(proj_r)
+        if pn_k not in seen_repo_norms:
+            seen_repo_norms.add(pn_k)
+            rinfo = repo_info_by_norm.get(pn_k) or {}
+            for rel_p in (rinfo.get("rule_files_index") or ()):
+                h.update(f"idx:{rel_p};".encode("utf-8", errors="replace"))
+            for rel_p, body_s in (rinfo.get("matched_rule_snippets") or ()):
+                sh_b = hashlib.sha256(str(body_s).encode("utf-8", errors="replace")).hexdigest()[:16]
+                h.update(f"snip:{rel_p}:{sh_b};".encode("utf-8", errors="replace"))
+    return h.hexdigest()[:12]
+
+
+def _extract_primary_raw_target(args: Dict[str, Any]) -> str:
+    for k in ("path", "file_path", "filepath", "target_path", "project_path", "cwd", "directory", "root", "source", "destination"):
+        v = args.get(k)
+        if isinstance(v, str) and v.strip():
+            return v.strip()
+    edits_v = args.get("edits")
+    if isinstance(edits_v, list):
+        for ed in edits_v:
+            if isinstance(ed, dict):
+                ep = ed.get("path") or ed.get("file_path")
+                if isinstance(ep, str) and ep.strip():
+                    return ep.strip()
+    for lk in ("paths", "files"):
+        arr_v = args.get(lk)
+        if isinstance(arr_v, (list, tuple)):
+            for el in arr_v:
+                if isinstance(el, str) and el.strip():
+                    return el.strip()
+                if isinstance(el, dict):
+                    ep2 = el.get("path") or el.get("file_path")
+                    if isinstance(ep2, str) and ep2.strip():
+                        return ep2.strip()
+    return ""
+
+
 class SessionSidebandTracker(ExecutionHook):
     """Stateful `ExecutionHook` tracking per-session file reads, 300s peer MVCC writes, and loop guards."""
 
@@ -556,11 +1597,13 @@ class SessionSidebandTracker(ExecutionHook):
         policy_getter: Optional[Callable[[], Dict[str, Any]]] = None,
         policy: Optional[Any] = None,
         enforce_unread_overwrite: bool = True,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._guard = guard
         self._policy_getter = policy_getter
         self._policy = policy
         self._enforce_unread_overwrite = bool(enforce_unread_overwrite)
+        self._clock = clock
         self._lock = threading.Lock()
         self._session_known_files: Dict[str, Set[str]] = {}
         self._read_timestamps: Dict[Tuple[str, str], float] = {}
@@ -569,26 +1612,265 @@ class SessionSidebandTracker(ExecutionHook):
         self._peer_cursor: Dict[str, int] = {}
         self._error_streaks: Dict[Tuple[str, str], Dict[str, Any]] = {}
         self._dirty_since_last_test: Dict[str, bool] = {}
-        self._session_injected_rules: Dict[str, Dict[str, str]] = {}
+        self._session_injected_rules: Dict[str, Dict[str, Dict[str, Any]]] = {}
+        self._rev_docs_map: Dict[str, Dict[str, str]] = {}
+        self._last_list_tools_ts: Dict[str, float] = {}
+        self._unstarted_windows: Dict[str, int] = {}
+        self._pending_window_tickets: Dict[str, List[float]] = {}
+        self._session_last_active_ts: Dict[str, float] = {}
+        self._project_last_active_ts: Dict[Tuple[str, str], float] = {}
+        self._project_call_counts: Dict[Tuple[str, str], int] = {}
+        self._tok_active_cids: Dict[str, Dict[str, float]] = {}
+        self._tok_last_anon_inject_ts: Dict[str, float] = {}
 
     @staticmethod
-    def resolve_session_key(caller: str = "", session_hint: str = "") -> str:
+    def _extract_tok_bucket(session_hint: str) -> str:
+        s = (session_hint or "").strip()
+        if s.startswith("sess:tok:"):
+            return s
+        if s.startswith("tok:"):
+            return f"sess:{s}"
+        return ""
+
+    def snapshot_project_rules_state(
+        self,
+        policy: Optional[Any] = None,
+        *,
+        session_key: str = "",
+        caller: str = "",
+    ) -> Dict[str, Any]:
+        """Return a lightweight, read-only snapshot of project rules toggle, tracked sessions, and cached docs."""
+        enabled, _ = self._is_auto_inject_rules_enabled()
+        if policy is not None and not (
+            os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
+            or os.environ.get("COSMOS_MCP_AUTO_INJECT_PROJECT_RULES")
+            or os.environ.get("COSMOS_DISABLE_PROJECT_RULES")
+        ):
+            if hasattr(policy, "auto_inject_project_rules"):
+                enabled = bool(getattr(policy, "auto_inject_project_rules", enabled))
+
+        raw_sk = (session_key or "").strip()
+        norm_caller = _normalize_explicit_session_id(caller)
+        cur_sid = ""
+        lookup_keys: List[str] = []
+        if raw_sk:
+            lookup_keys.append(raw_sk)
+            if raw_sk.startswith("sess:cid:"):
+                cur_sid = raw_sk[len("sess:cid:"):]
+            elif raw_sk.startswith("caller:"):
+                cur_sid = raw_sk[len("caller:"):]
+            else:
+                cur_sid = norm_caller or raw_sk
+        elif norm_caller:
+            cur_sid = norm_caller
+        if cur_sid:
+            for alt_k in (f"sess:cid:{cur_sid}", f"caller:{cur_sid}"):
+                if alt_k not in lookup_keys:
+                    lookup_keys.append(alt_k)
+
+        with self._lock:
+            now = float(self._clock())
+            tracked_sessions = sum(1 for m in self._session_injected_rules.values() if m)
+            total_tracked_rules = sum(len(m) for m in self._session_injected_rules.values())
+            active_cids_count = 0
+            for cid_map in self._tok_active_cids.values():
+                active_cids_count += sum(
+                    1 for ts in cid_map.values() if 0.0 <= (now - float(ts)) <= EXPLICIT_CID_MERGE_WINDOW_SEC
+                )
+            pending_tickets = sum(len(q) for q in self._pending_window_tickets.values())
+            seen_paths: Set[str] = set()
+            summary_items: List[Dict[str, str]] = []
+            for s_map in self._session_injected_rules.values():
+                for rec in s_map.values():
+                    p_str = str(rec.get("path") or "")
+                    if p_str and p_str not in seen_paths:
+                        seen_paths.add(p_str)
+                        summary_items.append(
+                            {
+                                "name": str(rec.get("name") or Path(p_str).name),
+                                "path": p_str,
+                                "sha256": str(rec.get("sha256") or "")[:16],
+                            }
+                        )
+                        if len(summary_items) >= 20:
+                            break
+                if len(summary_items) >= 20:
+                    break
+            cur_rules_keys: Set[str] = set()
+            if cur_sid:
+                for lk in lookup_keys:
+                    s_map_cur = self._session_injected_rules.get(lk)
+                    if isinstance(s_map_cur, dict):
+                        cur_rules_keys.update(s_map_cur.keys())
+
+        with _RULE_DOC_CACHE_LOCK:
+            doc_cache_entries = len(_RULE_DOC_CACHE)
+
+        snap: Dict[str, Any] = {
+            "auto_inject_project_rules": bool(enabled),
+            "tracked_sessions_count": tracked_sessions,
+            "tracked_rules_count": total_tracked_rules,
+            "active_explicit_cids_count": active_cids_count,
+            "pending_window_tickets": pending_tickets,
+            "doc_cache_entries": doc_cache_entries,
+            "tracked_rules_summary": summary_items,
+        }
+        if cur_sid:
+            snap["current_session_id"] = cur_sid
+            snap["current_session_rules_count"] = len(cur_rules_keys)
+        return snap
+
+    def reset_project_rules_state(
+        self,
+        session_key: str = "",
+        *,
+        caller: str = "",
+        force_global: bool = False,
+        policy: Optional[Any] = None,
+    ) -> Dict[str, Any]:
+        """Clear in-memory project rules seen cursors (single-session or globally) and cached rule docs."""
+        raw_sk = (session_key or "").strip()
+        raw_c = (caller or "").strip()
+        is_global = bool(force_global) or raw_sk.lower() in ("all", "global") or raw_c.lower() in ("all", "global")
+        target_keys: List[str] = []
+        norm_id = ""
+        if not is_global:
+            if raw_sk:
+                target_keys.append(raw_sk)
+                if raw_sk.startswith("sess:cid:"):
+                    norm_id = raw_sk[len("sess:cid:"):]
+                elif raw_sk.startswith("caller:"):
+                    norm_id = raw_sk[len("caller:"):]
+                else:
+                    norm_id = _normalize_explicit_session_id(raw_c) or raw_sk
+                if norm_id:
+                    for alt_k in (f"sess:cid:{norm_id}", f"caller:{norm_id}"):
+                        if alt_k not in target_keys:
+                            target_keys.append(alt_k)
+            elif raw_c:
+                norm_id = _normalize_explicit_session_id(raw_c)
+                if norm_id:
+                    target_keys = [f"sess:cid:{norm_id}", f"caller:{norm_id}"]
+                else:
+                    is_global = True
+            else:
+                is_global = True
+
+        with self._lock:
+            if not is_global:
+                cleared_sessions = 0
+                cleared_rules = 0
+                for tk in target_keys:
+                    prev_map = self._session_injected_rules.pop(tk, None)
+                    if isinstance(prev_map, dict) and prev_map:
+                        cleared_sessions += 1
+                        cleared_rules += len(prev_map)
+                    self._session_last_active_ts.pop(tk, None)
+                    for pk in [k for k in self._project_call_counts if k[0] == tk]:
+                        self._project_call_counts.pop(pk, None)
+                    for ak in [k for k in self._project_last_active_ts if k[0] == tk]:
+                        self._project_last_active_ts.pop(ak, None)
+                    for cid_map in self._tok_active_cids.values():
+                        cid_map.pop(tk, None)
+                reset_scope = f"session:{norm_id}"
+            else:
+                cleared_sessions = sum(1 for m in self._session_injected_rules.values() if m)
+                cleared_rules = sum(len(m) for m in self._session_injected_rules.values())
+                self._session_injected_rules.clear()
+                self._rev_docs_map.clear()
+                self._session_last_active_ts.clear()
+                self._pending_window_tickets.clear()
+                self._unstarted_windows.clear()
+                self._last_list_tools_ts.clear()
+                self._project_call_counts.clear()
+                self._project_last_active_ts.clear()
+                self._tok_active_cids.clear()
+                self._tok_last_anon_inject_ts.clear()
+                reset_scope = "global"
+
+        with _RULE_DOC_CACHE_LOCK:
+            cleared_doc_cache = len(_RULE_DOC_CACHE)
+            _RULE_DOC_CACHE.clear()
+
+        snap = self.snapshot_project_rules_state(
+            policy=policy,
+            session_key=target_keys[0] if (not is_global and target_keys) else "",
+            caller=norm_id if not is_global else "",
+        )
+        return {
+            "ok": True,
+            "rules_cache_reset": True,
+            "reset_scope": reset_scope,
+            "scope": reset_scope,
+            "cleared_sessions_count": cleared_sessions,
+            "cleared_rules_count": cleared_rules,
+            "cleared_sessions": cleared_sessions,
+            "cleared_rules": cleared_rules,
+            "cleared_doc_cache": cleared_doc_cache,
+            "project_rules_state": snap,
+        }
+
+    def notify_list_tools(self, session_hint: str) -> bool:
+        """Advance stateless window injection ticket pool on `tools/list` for `sess:tok:*` sessions (debounced `<3.5s`).
+
+        Protocol note: Streamable HTTP stateless requests sharing the same OAuth Bearer token (`sess:tok:*`, empty
+        `Mcp-Session-Id` and `caller=''`) carry no per-tab identifier. Each debounced `tools/list` handshake deposits
+        one pending window ticket in `_pending_window_tickets`. Follow-up mutations (`write_file`, `edit_file`, etc.),
+        sliced reads, and verification executions (`run_python`/`run_command` within active project affinity) never
+        consume pending tickets—even when `expected_sha256` is omitted—so an older active window's follow-up steps do
+        not steal a newly opened window's initial-injection ticket. (Physical stateless protocol limit: two completely
+        stateless windows issuing identical initial full-read discovery calls on the exact same already-injected
+        directory at the exact same second without `caller` cannot be distinguished at the HTTP wire layer.)
+        """
+        raw_h = (session_hint or "").strip()
+        if not raw_h:
+            return False
+        session_key = raw_h if raw_h.startswith("sess:") else self.resolve_session_key("", raw_h)
+        if not session_key.startswith("sess:tok:"):
+            return False
+        with self._lock:
+            now = float(self._clock())
+            prev_ts = self._last_list_tools_ts.get(session_key)
+            if prev_ts is not None and 0.0 <= (now - prev_ts) < LIST_TOOLS_DEBOUNCE_SEC:
+                return False
+            self._last_list_tools_ts[session_key] = now
+            tickets = self._pending_window_tickets.setdefault(session_key, [])
+            tickets.append(now)
+            if len(tickets) > MAX_WINDOW_CREDITS:
+                del tickets[: len(tickets) - MAX_WINDOW_CREDITS]
+            self._unstarted_windows[session_key] = len(tickets)
+            return True
+
+    @staticmethod
+    def resolve_session_key(caller: str = "", session_hint: str = "", session_id: str = "") -> str:
+        norm_sid = _normalize_explicit_session_id(session_id)
+        if norm_sid:
+            return f"sess:cid:{norm_sid}"
         c = (caller or "").strip()
-        if c:
+        if (
+            c
+            and len(c) <= 96
+            and c.lower() not in _DIRTY_SESSION_ID_PLACEHOLDERS
+            and not any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in c)
+        ):
             return f"caller:{c}"
         s = (session_hint or "").strip()
         if s:
             return f"sess:{s}"
         return "sess:default"
 
+    def _resolve_ctx_session_key(self, ctx: ToolCallContext) -> str:
+        return self.resolve_session_key(ctx.caller, ctx.session_hint, getattr(ctx, "session_id", ""))
+
     @staticmethod
     def _norm_path(path_str: str) -> str:
         if not path_str:
             return ""
+        cleaned_in = _strip_win_ext_prefix(str(path_str))
         try:
-            return os.path.normcase(str(Path(path_str).expanduser().resolve()))
+            return _norm_clean_path(_clean_resolved_path(Path(cleaned_in).expanduser()))
         except Exception:
-            return os.path.normcase(str(path_str))
+            return _norm_clean_path(cleaned_in)
 
     def _active_policy_snapshot(self, ctx: Optional[ToolCallContext] = None) -> Tuple[str, Optional[Set[str]], str]:
         prefix = ctx.prefix if (ctx is not None and ctx.prefix) else (self._guard.tool_prefix if self._guard else "pc")
@@ -771,7 +2053,7 @@ class SessionSidebandTracker(ExecutionHook):
         if not raw_path:
             return None
         prefix, exposed, profile = self._active_policy_snapshot(ctx)
-        session_key = self.resolve_session_key(ctx.caller, ctx.session_hint)
+        session_key = self._resolve_ctx_session_key(ctx)
 
         target_p: Optional[Path] = None
         if self._guard is not None:
@@ -818,16 +2100,9 @@ class SessionSidebandTracker(ExecutionHook):
     ) -> Any:
         _ = duration_ms
         prefix, exposed, _ = self._active_policy_snapshot(ctx)
-        session_key = self.resolve_session_key(ctx.caller, ctx.session_hint)
+        session_key = self._resolve_ctx_session_key(ctx)
         base = strip_tool_prefix(ctx.base_name, prefix=prefix)
-        raw_target = str(
-            ctx.arguments.get("path")
-            or ctx.arguments.get("project_path")
-            or ctx.arguments.get("cwd")
-            or ctx.arguments.get("directory")
-            or ctx.arguments.get("root")
-            or ""
-        ).strip()
+        raw_target = _extract_primary_raw_target(ctx.arguments)
 
         act_arg = str(ctx.arguments.get("action") or "").strip().lower()
         is_write_op = (
@@ -839,10 +2114,43 @@ class SessionSidebandTracker(ExecutionHook):
 
         # Handle multimodal list `[TextContent-dict, ImageContent-dict]` from `read_file` on images
         if isinstance(result, list) and base == "read_file" and error is None:
-            if raw_target:
-                self.record_read(session_key, ctx.caller, raw_target)
+            img_meta: Optional[Dict[str, Any]] = None
+            first_txt_idx = -1
+            for idx, blk in enumerate(result):
+                if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                    try:
+                        cand_meta = json.loads(blk["text"])
+                        if isinstance(cand_meta, dict):
+                            img_meta = cand_meta
+                            first_txt_idx = idx
+                            break
+                    except Exception:
+                        pass
+            eff_img_path = str((img_meta or {}).get("path") or raw_target).strip()
+            if eff_img_path:
+                self.record_read(session_key, ctx.caller, eff_img_path)
             with self._lock:
-                self._error_streaks.pop((session_key, self._norm_path(raw_target) or base), None)
+                self._error_streaks.pop((session_key, self._norm_path(eff_img_path) or base), None)
+            bundle = self._collect_project_instructions_bundle(
+                ctx=ctx,
+                session_key=session_key,
+                base=base,
+                resolved_path=eff_img_path,
+                out=img_meta or {},
+                prefix=prefix,
+                exposed=exposed,
+                is_ok=True,
+            )
+            if bundle:
+                out_blocks = list(result)
+                if first_txt_idx >= 0 and img_meta is not None:
+                    merged_meta = _merge_rules_bundle_top(bundle, img_meta)
+                    upd_blk = dict(out_blocks[first_txt_idx])
+                    upd_blk["text"] = json.dumps(merged_meta, ensure_ascii=False)
+                    out_blocks[first_txt_idx] = upd_blk
+                else:
+                    out_blocks.insert(0, {"type": "text", "text": json.dumps(_merge_rules_bundle_top(bundle, {}), ensure_ascii=False)})
+                return out_blocks
             return result
 
         if not isinstance(result, dict):
@@ -901,6 +2209,85 @@ class SessionSidebandTracker(ExecutionHook):
                         policy=eff_pol_obj,
                         scan_host_global_skills=scan_flag_snap,
                     )
+                )
+
+                should_reset_rules, force_global_reset = _parse_reset_rules_cache_arg(
+                    ctx.arguments.get("reset_rules_cache", False)
+                )
+                explicit_id = (
+                    _normalize_explicit_session_id(
+                        getattr(ctx, "session_id", "") or ctx.arguments.get("session_id")
+                    )
+                    or _normalize_explicit_session_id(ctx.caller)
+                )
+                if should_reset_rules:
+                    if force_global_reset or not explicit_id:
+                        rst_res = self.reset_project_rules_state("", force_global=True)
+                    else:
+                        rst_res = self.reset_project_rules_state(session_key, caller=explicit_id)
+                    enriched["rules_cache_reset"] = True
+                    enriched["reset_scope"] = rst_res["reset_scope"]
+                    enriched["cleared_sessions_count"] = rst_res["cleared_sessions_count"]
+                    enriched["cleared_rules_count"] = rst_res["cleared_rules_count"]
+
+                explicit_rules_path = str(ctx.arguments.get("rules_path") or "").strip()
+                if explicit_rules_path:
+                    explicit_res = self.collect_project_rules_explicit(
+                        explicit_rules_path,
+                        session_key=session_key,
+                        caller=ctx.caller,
+                        prefix=prefix,
+                        exposed=exposed,
+                        session_hint=ctx.session_hint,
+                    )
+                    if explicit_res.get("blocked_by_guardrail"):
+                        return self._track_streak_and_sidebands(
+                            ctx,
+                            session_key,
+                            base,
+                            explicit_rules_path,
+                            explicit_res,
+                            prefix,
+                            exposed,
+                            skip_auto_rules=True,
+                        )
+                    if "_project_instructions" in explicit_res:
+                        top_exp: Dict[str, Any] = {"_project_instructions": explicit_res["_project_instructions"]}
+                        if "ctx_rev" in explicit_res:
+                            top_exp["ctx_rev"] = explicit_res["ctx_rev"]
+                        enriched = {
+                            **top_exp,
+                            **enriched,
+                            "rules_path": explicit_res["rules_path"],
+                            "rules_found": True,
+                            "rules_count": explicit_res["rules_count"],
+                        }
+                    else:
+                        enriched = {
+                            **enriched,
+                            "rules_path": explicit_res.get("rules_path", explicit_rules_path),
+                            "rules_found": False,
+                            "rules_count": 0,
+                            "rules_message": explicit_res.get("message", ""),
+                        }
+                    enriched["project_rules_state"] = self.snapshot_project_rules_state(
+                        session_key=session_key if explicit_id else "",
+                        caller=explicit_id,
+                    )
+                    return self._track_streak_and_sidebands(
+                        ctx,
+                        session_key,
+                        base,
+                        explicit_rules_path,
+                        enriched,
+                        prefix,
+                        exposed,
+                        skip_auto_rules=True,
+                    )
+
+                enriched["project_rules_state"] = self.snapshot_project_rules_state(
+                    session_key=session_key if explicit_id else "",
+                    caller=explicit_id,
                 )
 
             if base == "write_file" and resolved_path:
@@ -1012,6 +2399,7 @@ class SessionSidebandTracker(ExecutionHook):
         exposed: Optional[Set[str]],
         *,
         touched_code_file: bool = False,
+        skip_auto_rules: bool = False,
     ) -> Dict[str, Any]:
         out = dict(payload)
         is_ok = bool(out.get("ok", True))
@@ -1032,7 +2420,11 @@ class SessionSidebandTracker(ExecutionHook):
         target_key = self._norm_path(resolved_path) or base
         target_label = Path(resolved_path).name if (resolved_path and Path(resolved_path).name) else base
         args_fp = hashlib.sha256(
-            json.dumps({k: v for k, v in sorted(ctx.arguments.items()) if k != "caller"}, default=str, ensure_ascii=False).encode("utf-8")
+            json.dumps(
+                {k: v for k, v in sorted(ctx.arguments.items()) if k not in ("caller", "session_id", "ctx_rev")},
+                default=str,
+                ensure_ascii=False,
+            ).encode("utf-8")
         ).hexdigest()[:16]
 
         loop_warn = ""
@@ -1107,8 +2499,16 @@ class SessionSidebandTracker(ExecutionHook):
             out["_peer_updates"] = peer_items[:10]
         if loop_warn:
             out["_loop_guard_warning"] = loop_warn
-        if is_ok:
-            proj_instructions = self._collect_project_instructions(
+
+        blocked_by_security = bool(
+            out.get("blocked_by_guardrail")
+            or out.get("blocked_by_permission_tier")
+            or out.get("blocked_by_oauth_scope")
+            or out.get("blocked_by_readonly_endpoint")
+            or out.get("blocked_by_tool_filter")
+        )
+        if not blocked_by_security and not skip_auto_rules:
+            bundle = self._collect_project_instructions_bundle(
                 ctx=ctx,
                 session_key=session_key,
                 base=base,
@@ -1116,10 +2516,57 @@ class SessionSidebandTracker(ExecutionHook):
                 out=out,
                 prefix=prefix,
                 exposed=exposed,
+                is_ok=is_ok,
             )
-            if proj_instructions:
-                out["_project_instructions"] = proj_instructions
+            if bundle:
+                out = _merge_rules_bundle_top(bundle, out)
         return out
+
+    def after_remote_call(
+        self,
+        ctx: ToolCallContext,
+        result: Any,
+        duration_ms: float,
+    ) -> Any:
+        """Ensure `_project_instructions` / `ctx_rev` / `_project_rules_ref` is top-positioned on `route_mode == 'remote'` calls."""
+        _ = duration_ms
+        if isinstance(result, dict):
+            enabled, _ = self._is_auto_inject_rules_enabled()
+            if not enabled:
+                if any(k in result for k in _ALL_RULES_SIDEBAND_KEYS):
+                    return {k: v for k, v in result.items() if k not in _ALL_RULES_SIDEBAND_KEYS}
+                return result
+            existing_bundle = {k: result[k] for k in _ALL_RULES_SIDEBAND_KEYS if k in result}
+            if existing_bundle:
+                rest = {k: v for k, v in result.items() if k not in _ALL_RULES_SIDEBAND_KEYS}
+                return _merge_rules_bundle_top(existing_bundle, rest)
+            blocked_by_security = bool(
+                result.get("blocked_by_guardrail")
+                or result.get("blocked_by_permission_tier")
+                or result.get("blocked_by_oauth_scope")
+                or result.get("blocked_by_readonly_endpoint")
+                or result.get("blocked_by_tool_filter")
+            )
+            if blocked_by_security:
+                return result
+            prefix, exposed, _ = self._active_policy_snapshot(ctx)
+            session_key = self._resolve_ctx_session_key(ctx)
+            base = strip_tool_prefix(ctx.base_name, prefix=prefix)
+            raw_target = str(result.get("path") or _extract_primary_raw_target(ctx.arguments) or "").strip()
+            is_ok = bool(result.get("ok", True))
+            bundle = self._collect_project_instructions_bundle(
+                ctx=ctx,
+                session_key=session_key,
+                base=base,
+                resolved_path=raw_target,
+                out=result,
+                prefix=prefix,
+                exposed=exposed,
+                is_ok=is_ok,
+            )
+            if bundle:
+                return _merge_rules_bundle_top(bundle, result)
+        return result
 
     def _is_auto_inject_rules_enabled(self) -> Tuple[bool, Dict[str, Any]]:
         pol_snap: Dict[str, Any] = {}
@@ -1130,6 +2577,10 @@ class SessionSidebandTracker(ExecutionHook):
                     pol_snap = dict(raw_p)
             except Exception:
                 pol_snap = {}
+
+        dis_raw = (os.environ.get("COSMOS_DISABLE_PROJECT_RULES") or "").strip().lower()
+        if dis_raw in ("1", "true", "yes", "on"):
+            return False, pol_snap
 
         env_raw = (
             os.environ.get("COSMOS_AUTO_INJECT_PROJECT_RULES")
@@ -1170,20 +2621,1084 @@ class SessionSidebandTracker(ExecutionHook):
         roots: List[Path] = []
         norms: Set[str] = set()
         for item in raw_candidates:
-            s = str(item or "").strip()
+            s = _strip_win_ext_prefix(str(item or "").strip())
             if not s:
                 continue
             try:
-                rp = Path(s).expanduser().resolve()
+                rp = _clean_resolved_path(Path(s).expanduser())
             except OSError:
                 continue
             if rp.parent == rp:
                 continue
-            nc = os.path.normcase(str(rp)).rstrip("\\/")
+            nc = _norm_clean_path(rp)
             if nc and nc not in norms:
                 norms.add(nc)
                 roots.append(rp)
         return roots, norms
+
+    def _extract_subpaths_from_command_or_code(
+        self,
+        text_blob: str,
+        *,
+        base_cwd: Optional[Path],
+        ws_roots: Sequence[Path],
+        explicit_ws_norms: Set[str],
+        restrict_to_ws: bool,
+    ) -> List[str]:
+        """Extract authorized sub-project paths embedded in `command` or `code` when `cwd` is empty or umbrella root."""
+        if not text_blob or not text_blob.strip():
+            return []
+
+        raw_found: List[str] = []
+        for rx in (_QUOTED_WIN_PATH_RE, _UNQUOTED_WIN_PATH_RE, _QUOTED_POSIX_PATH_RE, _UNQUOTED_POSIX_PATH_RE):
+            for m in rx.finditer(text_blob):
+                tok = m.group(1).strip().rstrip(".,;:)]}'\"")
+                if "\\\\" in tok:
+                    tok = tok.replace("\\\\", "\\")
+                if tok:
+                    raw_found.append(tok)
+
+        if base_cwd is not None:
+            for m_rel in _REL_SUBPATH_TOKEN_RE.finditer(text_blob):
+                rel_tok = (m_rel.group(1) or m_rel.group(2) or "").strip().strip("\"'`").rstrip(".,;:)]")
+                if not rel_tok or rel_tok in (".", "..") or "://" in rel_tok:
+                    continue
+                if rel_tok.startswith("-"):
+                    continue
+                cand_rel = base_cwd / rel_tok.replace("\\", os.sep).replace("/", os.sep)
+                try:
+                    if cand_rel.exists() or (cand_rel.parent != base_cwd and cand_rel.parent.exists()):
+                        raw_found.append(str(cand_rel))
+                except OSError:
+                    continue
+
+        deeper_matches: List[str] = []
+        exact_matches: List[str] = []
+        seen_norms: Set[str] = set()
+        base_cwd_norm = ""
+        if base_cwd is not None:
+            try:
+                base_cwd_norm = os.path.normcase(str(base_cwd.resolve())).rstrip("\\/")
+            except OSError:
+                base_cwd_norm = ""
+
+        for cand_s in raw_found:
+            try:
+                p_obj = Path(cand_s).expanduser()
+                if not p_obj.is_absolute():
+                    if base_cwd is None:
+                        continue
+                    p_obj = (base_cwd / p_obj).resolve()
+                else:
+                    p_obj = p_obj.resolve()
+            except Exception:
+                continue
+
+            p_norm = os.path.normcase(str(p_obj)).rstrip("\\/")
+            if not p_norm or p_norm in seen_norms:
+                continue
+            if restrict_to_ws and ws_roots and not _is_path_within_roots(p_obj, ws_roots):
+                continue
+            if not restrict_to_ws and not p_obj.exists() and not p_obj.parent.exists():
+                continue
+
+            seen_norms.add(p_norm)
+            if p_norm not in explicit_ws_norms and (not base_cwd_norm or p_norm != base_cwd_norm):
+                deeper_matches.append(str(p_obj))
+            else:
+                exact_matches.append(str(p_obj))
+
+        if deeper_matches:
+            return deeper_matches[:6]
+        return exact_matches[:4]
+
+    def _extract_candidate_target_paths(
+        self,
+        *,
+        ctx: ToolCallContext,
+        base: str,
+        resolved_path: str,
+        out: Dict[str, Any],
+        ws_roots: Sequence[Path],
+        explicit_ws_norms: Set[str],
+        primary_ws: Optional[Path],
+        restrict_to_ws: bool,
+    ) -> List[str]:
+        # Pure `get_status()` must NEVER bind `primary_ws` or prematurely consume umbrella rules.
+        if base == "get_status":
+            explicit_status_p = str(
+                ctx.arguments.get("path")
+                or ctx.arguments.get("project_path")
+                or ctx.arguments.get("directory")
+                or ctx.arguments.get("root")
+                or ctx.arguments.get("cwd")
+                or ctx.arguments.get("workdir")
+                or ctx.arguments.get("project_dir")
+                or ""
+            ).strip()
+            if explicit_status_p and explicit_status_p != ".":
+                return [explicit_status_p]
+            return []
+
+        explicit_targets: List[str] = []
+        had_dot_target = False
+
+        def _push_explicit(raw_v: Any) -> None:
+            nonlocal had_dot_target
+            s_v = str(raw_v or "").strip()
+            if not s_v:
+                return
+            if s_v == ".":
+                had_dot_target = True
+                return
+            if s_v not in explicit_targets:
+                explicit_targets.append(s_v)
+
+        for direct_k in (
+            "path",
+            "file_path",
+            "filepath",
+            "target_path",
+            "project_path",
+            "directory",
+            "root",
+            "source",
+            "src",
+            "destination",
+            "dst",
+        ):
+            _push_explicit(ctx.arguments.get(direct_k))
+
+        edits_arg = ctx.arguments.get("edits")
+        if isinstance(edits_arg, list):
+            for ed_item in edits_arg[:64]:
+                if isinstance(ed_item, dict):
+                    _push_explicit(ed_item.get("path") or ed_item.get("file_path") or ed_item.get("target_path"))
+
+        for list_k in ("paths", "files"):
+            arr_v = ctx.arguments.get(list_k)
+            if isinstance(arr_v, (list, tuple)):
+                for el in arr_v[:64]:
+                    if isinstance(el, str):
+                        _push_explicit(el)
+                    elif isinstance(el, dict):
+                        _push_explicit(el.get("path") or el.get("file_path") or el.get("target_path"))
+
+        patch_txt = ctx.arguments.get("patch_text")
+        if isinstance(patch_txt, str) and patch_txt.strip():
+            for m_p in _PATCH_HEADER_PATH_RE.finditer(patch_txt):
+                _push_explicit(m_p.group(1).strip())
+
+        for out_k in ("path", "failed_path", "project_path", "directory", "root"):
+            _push_explicit(out.get(out_k))
+
+        for out_list_k in ("changes", "results"):
+            out_arr = out.get(out_list_k)
+            if isinstance(out_arr, list):
+                for ch_it in out_arr[:64]:
+                    if isinstance(ch_it, dict):
+                        _push_explicit(ch_it.get("path"))
+
+        if explicit_targets:
+            return explicit_targets[:32]
+
+        cwd_raw = str(ctx.arguments.get("cwd") or out.get("cwd") or "").strip()
+        base_cwd: Optional[Path] = primary_ws
+        if cwd_raw and cwd_raw != ".":
+            try:
+                if self._guard is not None:
+                    base_cwd = self._guard.normalize_target_path(cwd_raw)
+                else:
+                    p_cwd = Path(cwd_raw).expanduser()
+                    base_cwd = (primary_ws / p_cwd).resolve() if (not p_cwd.is_absolute() and primary_ws) else p_cwd.resolve()
+            except Exception:
+                base_cwd = primary_ws
+
+        cmd_part = str(ctx.arguments.get("command") or "")
+        code_part = str(ctx.arguments.get("code") or "")
+        if cmd_part or code_part:
+            cwd_is_default_or_umbrella = True
+            if cwd_raw and cwd_raw != "." and base_cwd is not None:
+                try:
+                    c_norm = os.path.normcase(str(base_cwd.resolve())).rstrip("\\/")
+                    cwd_is_default_or_umbrella = (c_norm in explicit_ws_norms) and not _has_git_marker(base_cwd)
+                except OSError:
+                    cwd_is_default_or_umbrella = False
+            if cwd_is_default_or_umbrella:
+                extracted_sub = self._extract_subpaths_from_command_or_code(
+                    f"{cmd_part}\n{code_part}",
+                    base_cwd=base_cwd,
+                    ws_roots=ws_roots,
+                    explicit_ws_norms=explicit_ws_norms,
+                    restrict_to_ws=restrict_to_ws,
+                )
+                if extracted_sub:
+                    return extracted_sub
+
+        if cwd_raw and cwd_raw != ".":
+            return [cwd_raw]
+        if resolved_path and resolved_path != ".":
+            return [resolved_path]
+        if primary_ws is not None and (had_dot_target or base in _DEFAULT_WORKSPACE_TARGET_TOOLS):
+            return [str(primary_ws)]
+        return []
+
+    @staticmethod
+    def _build_lightweight_reminder(doc: _CachedRuleDoc, prefix: str = "pc") -> str:
+        eff_p = (prefix or "").strip().rstrip("_")
+        p_tool = f"{eff_p}_" if eff_p else ""
+        reload_tail = f"; reload via {p_tool}get_status(rules_path='<dir>') if compacted"
+        raw_p = str(doc.path)
+        if len(raw_p) > 72:
+            parts = doc.path.parts
+            tail_parts = "/".join(parts[-3:]) if len(parts) >= 3 else doc.path.name
+            disp_p = f".../{tail_parts}"
+        else:
+            disp_p = raw_p
+        core = f"[Project Rules Reminder] {disp_p} (sha256={doc.sha256_16[:12]})"
+        rem_no_head = core + reload_tail
+        if len(rem_no_head) <= 215:
+            avail_h = 215 - len(rem_no_head) - 3
+            heading = doc.top_heading[: max(0, min(40, avail_h))].strip()
+            if heading and avail_h >= 6:
+                return f"{core} — {heading}{reload_tail}"[:215]
+            return rem_no_head[:215]
+        return f"[Project Rules Reminder] {doc.path.name} (sha256={doc.sha256_16[:12]}){reload_tail}"[:215]
+
+    def _discover_rule_docs_for_targets(
+        self,
+        cand_raw_list: Sequence[str],
+        *,
+        ws_roots: Sequence[Path],
+        explicit_ws_norms: Set[str],
+        primary_ws: Optional[Path],
+        restrict_to_ws: bool,
+    ) -> Tuple[List[Tuple[Path, _CachedRuleDoc, Path]], Dict[str, Dict[str, Any]], Optional[Path]]:
+        discovered_entries: List[Tuple[Path, _CachedRuleDoc, Path]] = []
+        seen_phys_in_call: Set[Tuple[Any, ...]] = set()
+        repo_order: List[str] = []
+        repo_info_by_norm: Dict[str, Dict[str, Any]] = {}
+        first_target_p: Optional[Path] = None
+        sep = os.sep
+
+        for cand_raw in cand_raw_list:
+            clean_cand_raw = _strip_win_ext_prefix(str(cand_raw or "").strip())
+            if not clean_cand_raw:
+                continue
+            target_p: Optional[Path] = None
+            try:
+                if self._guard is not None:
+                    target_p = Path(_strip_win_ext_prefix(str(self._guard.normalize_target_path(clean_cand_raw))))
+                else:
+                    p_in = Path(clean_cand_raw).expanduser()
+                    if not p_in.is_absolute() and primary_ws is not None:
+                        target_p = _clean_resolved_path(primary_ws / p_in)
+                    else:
+                        target_p = _clean_resolved_path(p_in)
+            except Exception:
+                try:
+                    raw_san = clean_cand_raw.split("\x00", 1)[0].strip()
+                    if raw_san:
+                        p_fb = Path(raw_san).expanduser()
+                        if not p_fb.is_absolute() and primary_ws is not None:
+                            target_p = primary_ws / p_fb
+                        else:
+                            target_p = p_fb
+                except Exception:
+                    target_p = None
+            if target_p is None:
+                continue
+
+            try:
+                if target_p.exists():
+                    target_dir = target_p if target_p.is_dir() else target_p.parent
+                else:
+                    cur_anc = target_p.parent
+                    while not cur_anc.exists() and cur_anc.parent != cur_anc:
+                        cur_anc = cur_anc.parent
+                    if not cur_anc.exists() or not cur_anc.is_dir():
+                        continue
+                    target_dir = cur_anc
+                target_dir = _clean_resolved_path(target_dir)
+                if self._guard is not None and self._guard.check_path_access(target_dir, mode="read", tool_name="read_file") is not None:
+                    continue
+            except OSError:
+                continue
+
+            td_norm = _norm_clean_path(target_dir)
+            matching_ws_root: Optional[Path] = None
+            best_len = -1
+            for wr in ws_roots:
+                wr_norm = _norm_clean_path(wr)
+                if td_norm == wr_norm or td_norm.startswith(wr_norm + sep):
+                    if len(wr_norm) > best_len:
+                        best_len = len(wr_norm)
+                        matching_ws_root = wr
+
+            if restrict_to_ws and ws_roots and matching_ws_root is None:
+                continue
+
+            chain_up: List[Path] = []
+            git_boundary: Optional[Path] = None
+            match_ws_norm = _norm_clean_path(matching_ws_root) if matching_ws_root is not None else ""
+            curr = target_dir
+            for _ in range(64):
+                if _is_unsafe_climb_boundary(curr, explicit_ws_norms):
+                    break
+                chain_up.append(curr)
+                if _has_git_marker(curr):
+                    git_boundary = curr
+                    break
+                if match_ws_norm and _norm_clean_path(curr) == match_ws_norm:
+                    break
+                parent = curr.parent
+                if parent == curr:
+                    break
+                curr = parent
+
+            if not chain_up:
+                continue
+
+            dirs_top_down = list(reversed(chain_up))
+            cand_proj_root = git_boundary if git_boundary is not None else dirs_top_down[0]
+            local_docs: List[Tuple[Path, _CachedRuleDoc]] = []
+            for d in dirs_top_down:
+                doc_paths = find_directory_rule_docs(
+                    d,
+                    guard=self._guard,
+                    explicit_ws_norms=explicit_ws_norms,
+                    ws_roots=ws_roots,
+                    restrict_to_ws=restrict_to_ws,
+                    project_root=cand_proj_root,
+                )
+                for dp in doc_paths:
+                    cached_doc = _load_cached_rule_doc(dp, guard=self._guard)
+                    if cached_doc is None:
+                        continue
+                    if cached_doc.phys_id in seen_phys_in_call:
+                        continue
+                    seen_phys_in_call.add(cached_doc.phys_id)
+                    local_docs.append((d, cached_doc))
+
+            eff_proj_root = _clean_resolved_path(
+                git_boundary if git_boundary is not None else (local_docs[0][0] if local_docs else dirs_top_down[0])
+            )
+            if first_target_p is None:
+                first_target_p = target_p
+
+            p_norm_k = _norm_clean_path(eff_proj_root)
+            if p_norm_k not in repo_info_by_norm:
+                repo_order.append(p_norm_k)
+                repo_info_by_norm[p_norm_k] = {
+                    "root": eff_proj_root,
+                    "targets": [target_p],
+                    "had_primary_docs": bool(local_docs),
+                    "rule_files_index": [],
+                    "matched_rule_snippets": [],
+                }
+            else:
+                repo_info_by_norm[p_norm_k]["targets"].append(target_p)
+                if local_docs:
+                    repo_info_by_norm[p_norm_k]["had_primary_docs"] = True
+
+            for _d, c_doc in local_docs:
+                discovered_entries.append((eff_proj_root, c_doc, target_p))
+
+        # Scan `.claude/rules` and `.cursor/rules` independently for EVERY distinct `project_root` touched in this call
+        for p_norm_k in repo_order:
+            rinfo = repo_info_by_norm[p_norm_k]
+            r_root: Path = rinfo["root"]
+            r_targets: List[Path] = rinfo["targets"]
+            r_idx, r_matched = _scan_project_rules_dirs(
+                r_root,
+                r_targets,
+                ws_roots=ws_roots,
+                restrict_to_ws=restrict_to_ws,
+                guard=self._guard,
+            )
+            rinfo["rule_files_index"] = r_idx
+            rinfo["matched_rule_snippets"] = r_matched
+            if not rinfo["had_primary_docs"] and r_idx:
+                idx_lines = [f"- `{rel_p}`" for rel_p in r_idx]
+                body_parts = ["# Project Rules Directory Index", *idx_lines]
+                for m_rel, m_body in r_matched:
+                    body_parts.append(f"\n## {m_rel}\n{m_body}")
+                synth_text = "\n".join(body_parts) + "\n"
+                synth_sha = hashlib.sha256(synth_text.encode("utf-8")).hexdigest()[:16]
+                synth_path = r_root / r_idx[0]
+                synth_key = f"rules_index:{p_norm_k}"
+                synth_doc = _CachedRuleDoc(
+                    path=synth_path,
+                    phys_id=("synth", synth_key),
+                    doc_key=synth_key,
+                    sha256_16=synth_sha,
+                    sanitized_text=synth_text,
+                    outline=tuple(_extract_markdown_heading_outline(synth_text)),
+                    total_lines=max(1, len(synth_text.splitlines())),
+                    top_heading="Project Rules Directory Index",
+                )
+                discovered_entries.append((r_root, synth_doc, r_targets[0]))
+
+        return discovered_entries, repo_info_by_norm, first_target_p
+
+    def _format_injected_rule_items(
+        self,
+        to_inject: Sequence[Tuple[Path, _CachedRuleDoc]],
+        *,
+        repo_info_by_norm: Dict[str, Dict[str, Any]],
+        session_key: str,
+        caller: str,
+        prefix: str,
+        exposed: Optional[Set[str]],
+    ) -> List[Dict[str, Any]]:
+        # Leaf-First budget allocation: strictly cap total output across all items + snippets at `<= 12,288` chars!
+        remaining_budget = PROJECT_RULE_INLINE_MAX_CHARS
+        formatted_by_idx: Dict[int, Dict[str, Any]] = {}
+        n_inject = len(to_inject)
+        for idx in range(n_inject - 1, -1, -1):
+            proj_r, c_doc = to_inject[idx]
+            if idx == 0:
+                doc_budget = remaining_budget
+            else:
+                per_anc = (
+                    _ANCESTOR_BUDGET_RESERVE_CHARS
+                    if remaining_budget >= (idx + 1) * _ANCESTOR_BUDGET_RESERVE_CHARS
+                    else max(256, remaining_budget // (idx + 1))
+                )
+                ancestor_reserve = min(remaining_budget, idx * per_anc)
+                doc_budget = max(0, min(remaining_budget, remaining_budget - ancestor_reserve))
+            formatted_item = _format_rule_doc_item(
+                c_doc,
+                project_root=proj_r,
+                char_budget=doc_budget,
+                prefix=prefix,
+                exposed=exposed,
+            )
+            formatted_by_idx[idx] = formatted_item
+            remaining_budget = max(0, remaining_budget - len(str(formatted_item.get("content") or "")))
+
+        injected_items: List[Dict[str, Any]] = []
+        first_item_by_proj: Dict[str, Tuple[Dict[str, Any], _CachedRuleDoc]] = {}
+        for idx in range(n_inject):
+            proj_r, c_doc = to_inject[idx]
+            self.record_read(session_key, caller, _strip_win_ext_prefix(str(c_doc.path)))
+            fmt_it = formatted_by_idx[idx]
+            injected_items.append(fmt_it)
+            pn_r = _norm_clean_path(proj_r)
+            if pn_r not in first_item_by_proj:
+                first_item_by_proj[pn_r] = (fmt_it, c_doc)
+
+        # Attach `.claude/rules` and `.cursor/rules` index (and matched snippets strictly within `remaining_budget`) per repo!
+        for pn_r, (repo_root_item, repo_root_doc) in first_item_by_proj.items():
+            rinfo = repo_info_by_norm.get(pn_r)
+            if not rinfo:
+                continue
+            r_idx_list: List[str] = rinfo["rule_files_index"]
+            r_matched_list: List[Tuple[str, str]] = rinfo["matched_rule_snippets"]
+            if not r_idx_list:
+                continue
+            repo_root_item["rule_files_index"] = r_idx_list
+            if r_matched_list:
+                repo_root_item["matched_rule_files"] = [rel_p for rel_p, _ in r_matched_list]
+                if not str(repo_root_doc.doc_key).startswith("rules_index:") and not repo_root_item.get("truncated"):
+                    old_content = str(repo_root_item.get("content") or "")
+                    base_stripped = old_content.rstrip()
+                    # Reclaim any stripped trailing whitespace chars accurately
+                    avail_snip = max(0, remaining_budget + (len(old_content) - len(base_stripped)) - 1)
+                    snippet_blocks: List[str] = []
+                    used_snip = 0
+                    for rel_p, m_body in r_matched_list:
+                        chunk = f"\n\n[Matched Rule `{rel_p}`]:\n{m_body}"
+                        if used_snip + len(chunk) <= avail_snip:
+                            snippet_blocks.append(chunk)
+                            used_snip += len(chunk)
+                    if snippet_blocks:
+                        new_content = base_stripped + "".join(snippet_blocks) + "\n"
+                        delta = len(new_content) - len(old_content)
+                        if delta <= remaining_budget:
+                            repo_root_item["content"] = new_content
+                            remaining_budget = max(0, remaining_budget - max(0, delta))
+
+        return injected_items
+
+    def collect_project_rules_explicit(
+        self,
+        rules_path: str,
+        *,
+        session_key: str,
+        caller: str = "",
+        prefix: str = "",
+        exposed: Optional[Set[str]] = None,
+        session_hint: str = "",
+    ) -> Dict[str, Any]:
+        """L3 on-demand explicit rule retrieval (`get_status(rules_path=...)`).
+
+        Force-returns full project rules (ignoring prior `SEEN` state) while writing fetched `sha256`
+        cursors into `SessionSidebandTracker` so subsequent L1 passive calls do not double-inject.
+        """
+        _, pol_snap = self._is_auto_inject_rules_enabled()
+        eff_prefix = prefix or (self._guard.tool_prefix if self._guard is not None else "pc")
+        ws_roots, explicit_ws_norms = self._configured_workspace_roots(pol_snap)
+        primary_ws: Optional[Path] = ws_roots[0] if ws_roots else None
+        restrict_to_ws = bool(getattr(self._guard, "restrict_to_workspace", True)) if self._guard is not None else False
+
+        clean_raw = _strip_win_ext_prefix(str(rules_path or "").strip())
+        if not clean_raw:
+            return {
+                "ok": False,
+                "rules_path": "",
+                "rules_found": False,
+                "error": "rules_path must not be empty.",
+            }
+
+        try:
+            if self._guard is not None:
+                target_p = Path(_strip_win_ext_prefix(str(self._guard.normalize_target_path(clean_raw))))
+            else:
+                p_in = Path(clean_raw).expanduser()
+                target_p = _clean_resolved_path(primary_ws / p_in) if (not p_in.is_absolute() and primary_ws is not None) else _clean_resolved_path(p_in)
+        except Exception as exc:
+            return {
+                "ok": False,
+                "blocked_by_guardrail": True,
+                "rules_path": clean_raw,
+                "rules_found": False,
+                "error": f"[GUARD PATH]: Invalid rules_path `{clean_raw}` ({exc}).",
+            }
+
+        clean_target_str = _strip_win_ext_prefix(str(target_p))
+        if self._guard is not None:
+            g_err = self._guard.check_path_access(target_p, mode="read", tool_name="get_status")
+            if g_err is None and target_p.exists():
+                try:
+                    real_tp = _clean_resolved_path(target_p)
+                    g_err = self._guard.check_path_access(real_tp, mode="read", tool_name="get_status")
+                except OSError:
+                    pass
+            if g_err is not None:
+                return {
+                    "ok": False,
+                    "blocked_by_guardrail": True,
+                    "rules_path": clean_target_str,
+                    "rules_found": False,
+                    "error": sanitize_ghost_tool_mentions(g_err, exposed, prefix=eff_prefix),
+                }
+
+        if restrict_to_ws and ws_roots:
+            chk_p = target_p
+            if not chk_p.exists():
+                anc = chk_p.parent
+                while not anc.exists() and anc.parent != anc:
+                    anc = anc.parent
+                chk_p = anc
+            if not _is_path_within_roots(chk_p, ws_roots):
+                raw_oob = (
+                    f"[GUARD SANDBOX]: Path `{clean_target_str}` is outside allowed workspace roots; "
+                    f"inspect allowed roots via {eff_prefix}_get_status."
+                )
+                return {
+                    "ok": False,
+                    "blocked_by_guardrail": True,
+                    "rules_path": clean_target_str,
+                    "rules_found": False,
+                    "error": sanitize_ghost_tool_mentions(raw_oob, exposed, prefix=eff_prefix),
+                }
+
+        discovered_entries, repo_info_by_norm, _ = self._discover_rule_docs_for_targets(
+            [clean_target_str],
+            ws_roots=ws_roots,
+            explicit_ws_norms=explicit_ws_norms,
+            primary_ws=primary_ws,
+            restrict_to_ws=restrict_to_ws,
+        )
+        if not discovered_entries:
+            return {
+                "ok": True,
+                "rules_path": clean_target_str,
+                "rules_found": False,
+                "rules_count": 0,
+                "message": f"No project rule files (AGENTS.md / CLAUDE.md / .claude/rules) found for `{clean_target_str}`.",
+            }
+
+        auto_enabled, _ = self._is_auto_inject_rules_enabled()
+        rules_rev = _compute_rules_rev(discovered_entries, repo_info_by_norm)
+        is_explicit_cid = session_key.startswith("sess:cid:")
+        eff_c = "" if is_explicit_cid else (caller or "").strip()
+        to_inject: List[Tuple[Path, _CachedRuleDoc]] = [(proj_r, c_doc) for proj_r, c_doc, _ in discovered_entries]
+
+        with self._lock:
+            now = float(self._clock())
+            self._rev_docs_map[rules_rev] = {c_doc.doc_key: c_doc.sha256_16 for _, c_doc, _ in discovered_entries}
+            if len(self._rev_docs_map) > 512:
+                self._rev_docs_map.pop(next(iter(self._rev_docs_map)), None)
+            self._session_last_active_ts[session_key] = now
+            if eff_c:
+                self._session_last_active_ts[f"caller:{eff_c}"] = now
+            sess_map = self._session_injected_rules.setdefault(session_key, {})
+            caller_map = self._session_injected_rules.setdefault(f"caller:{eff_c}", {}) if eff_c else None
+
+            if session_key.startswith("sess:tok:"):
+                tok_tickets = self._pending_window_tickets.get(session_key)
+                if tok_tickets:
+                    tok_tickets.pop(0)
+                    self._unstarted_windows[session_key] = len(tok_tickets)
+                self._tok_last_anon_inject_ts[session_key] = now
+            elif is_explicit_cid:
+                tok_b_exp = self._extract_tok_bucket(session_hint)
+                if tok_b_exp:
+                    self._tok_active_cids.setdefault(tok_b_exp, {})[session_key] = now
+
+            touched_proj_norms: List[str] = []
+            for proj_root, c_doc in to_inject:
+                pn_it = _norm_clean_path(proj_root)
+                if pn_it not in touched_proj_norms:
+                    touched_proj_norms.append(pn_it)
+                rec = {
+                    "sha256": c_doc.sha256_16,
+                    "last_inject_ts": 0.0,
+                    "path": _strip_win_ext_prefix(str(c_doc.path)),
+                    "name": c_doc.path.name,
+                    "top_heading": c_doc.top_heading,
+                }
+                sess_map[c_doc.doc_key] = rec
+                if caller_map is not None:
+                    caller_map[c_doc.doc_key] = dict(rec)
+
+            for pn in touched_proj_norms:
+                self._project_last_active_ts[(session_key, pn)] = now
+                self._project_call_counts[(session_key, pn)] = 1
+                if eff_c:
+                    self._project_last_active_ts[(f"caller:{eff_c}", pn)] = now
+
+        injected_items = self._format_injected_rule_items(
+            to_inject,
+            repo_info_by_norm=repo_info_by_norm,
+            session_key=session_key,
+            caller=eff_c,
+            prefix=eff_prefix,
+            exposed=exposed,
+        )
+        out_exp: Dict[str, Any] = {
+            "ok": True,
+            "rules_path": clean_target_str,
+            "rules_found": True,
+            "rules_count": len(injected_items),
+            "_project_instructions": injected_items,
+        }
+        if auto_enabled:
+            out_exp["ctx_rev"] = rules_rev
+        return out_exp
+
+    def _collect_project_instructions_bundle(
+        self,
+        *,
+        ctx: ToolCallContext,
+        session_key: str,
+        base: str,
+        resolved_path: str,
+        out: Dict[str, Any],
+        prefix: str,
+        exposed: Optional[Set[str]],
+        is_ok: bool = True,
+    ) -> Dict[str, Any]:
+        enabled, pol_snap = self._is_auto_inject_rules_enabled()
+        if not enabled:
+            return {}
+
+        ws_roots, explicit_ws_norms = self._configured_workspace_roots(pol_snap)
+        primary_ws: Optional[Path] = ws_roots[0] if ws_roots else None
+        restrict_to_ws = bool(getattr(self._guard, "restrict_to_workspace", True)) if self._guard is not None else False
+
+        cand_raw_list = self._extract_candidate_target_paths(
+            ctx=ctx,
+            base=base,
+            resolved_path=resolved_path,
+            out=out,
+            ws_roots=ws_roots,
+            explicit_ws_norms=explicit_ws_norms,
+            primary_ws=primary_ws,
+            restrict_to_ws=restrict_to_ws,
+        )
+        if not cand_raw_list:
+            return {}
+
+        discovered_entries, repo_info_by_norm, first_target_p = self._discover_rule_docs_for_targets(
+            cand_raw_list,
+            ws_roots=ws_roots,
+            explicit_ws_norms=explicit_ws_norms,
+            primary_ws=primary_ws,
+            restrict_to_ws=restrict_to_ws,
+        )
+        if not discovered_entries:
+            return {}
+
+        rules_rev = _compute_rules_rev(discovered_entries, repo_info_by_norm)
+        rule_paths: List[str] = []
+        for _, c_doc_p, _ in discovered_entries:
+            p_clean = _strip_win_ext_prefix(str(c_doc_p.path))
+            if p_clean and p_clean not in rule_paths:
+                rule_paths.append(p_clean)
+        client_ctx_rev = str(getattr(ctx, "ctx_rev", "") or ctx.arguments.get("ctx_rev") or "").strip()
+
+        is_explicit_cid = session_key.startswith("sess:cid:")
+        eff_c = "" if is_explicit_cid else (ctx.caller or "").strip()
+        try:
+            rf_start = int(ctx.arguments.get("start_line", 1) or 1)
+        except (TypeError, ValueError):
+            rf_start = 1
+        try:
+            rf_end = int(ctx.arguments.get("end_line", 0) or 0)
+        except (TypeError, ValueError):
+            rf_end = 0
+        rf_sym = str(ctx.arguments.get("symbol") or "").strip()
+        is_full_direct_read = bool(is_ok and base == "read_file" and rf_start <= 1 and rf_end == 0 and not rf_sym)
+        direct_read_phys: Optional[Tuple[Any, ...]] = None
+        if is_full_direct_read and first_target_p is not None and first_target_p.exists():
+            direct_read_phys = _physical_file_id(first_target_p)
+
+        # Case A & B: Caller explicitly passed non-empty `ctx_rev` -> 100% stateless deterministic resolution!
+        if client_ctx_rev:
+            to_inject_rev: List[Tuple[Path, _CachedRuleDoc]] = []
+            with self._lock:
+                now = float(self._clock())
+                tok_bucket = self._extract_tok_bucket(ctx.session_hint)
+                if tok_bucket and is_explicit_cid:
+                    self._tok_active_cids.setdefault(tok_bucket, {})[session_key] = now
+                self._session_last_active_ts[session_key] = now
+                if eff_c:
+                    self._session_last_active_ts[f"caller:{eff_c}"] = now
+                sess_map = self._session_injected_rules.setdefault(session_key, {})
+                caller_map = self._session_injected_rules.setdefault(f"caller:{eff_c}", {}) if eff_c else None
+
+                prev_rev_docs = self._rev_docs_map.get(client_ctx_rev)
+                cur_rev_docs = {c_doc.doc_key: c_doc.sha256_16 for _, c_doc, _ in discovered_entries}
+                self._rev_docs_map[rules_rev] = cur_rev_docs
+                if len(self._rev_docs_map) > 512:
+                    self._rev_docs_map.pop(next(iter(self._rev_docs_map)), None)
+
+                touched_proj_norms_ab: List[str] = []
+                for p_root_it, _, _ in discovered_entries:
+                    pn_it = _norm_clean_path(p_root_it)
+                    if pn_it not in touched_proj_norms_ab:
+                        touched_proj_norms_ab.append(pn_it)
+                for pn in touched_proj_norms_ab:
+                    self._project_last_active_ts[(session_key, pn)] = now
+                    if eff_c:
+                        self._project_last_active_ts[(f"caller:{eff_c}", pn)] = now
+
+                anchor_proj_norm = _norm_clean_path(discovered_entries[0][0])
+                proj_count_key = (session_key, anchor_proj_norm)
+
+                if client_ctx_rev == rules_rev:
+                    # Case A: `ctx_rev == rules_rev` -> 100% omit full body (even right after server restart!)
+                    for _, c_doc_a, _ in discovered_entries:
+                        d_key_a = c_doc_a.doc_key
+                        if d_key_a not in sess_map or sess_map[d_key_a].get("sha256") != c_doc_a.sha256_16:
+                            rec_warm = {
+                                "sha256": c_doc_a.sha256_16,
+                                "last_inject_ts": 0.0,
+                                "path": _strip_win_ext_prefix(str(c_doc_a.path)),
+                                "name": c_doc_a.path.name,
+                                "top_heading": c_doc_a.top_heading,
+                            }
+                            sess_map[d_key_a] = rec_warm
+                            if caller_map is not None:
+                                caller_map[d_key_a] = dict(rec_warm)
+                    self._project_call_counts[proj_count_key] = int(self._project_call_counts.get(proj_count_key, 1)) + 1
+                    return {"ctx_rev": rules_rev}
+
+                # Case B: `ctx_rev != rules_rev` -> rule doc edited or switched sub-project -> inject immediately at key #0!
+                if isinstance(prev_rev_docs, dict):
+                    for proj_r_b, c_doc_b, _ in discovered_entries:
+                        if prev_rev_docs.get(c_doc_b.doc_key) != c_doc_b.sha256_16:
+                            to_inject_rev.append((proj_r_b, c_doc_b))
+                if not to_inject_rev:
+                    to_inject_rev = [(proj_r_b, c_doc_b) for proj_r_b, c_doc_b, _ in discovered_entries]
+
+                for _, c_doc_b, _ in discovered_entries:
+                    rec_b = {
+                        "sha256": c_doc_b.sha256_16,
+                        "last_inject_ts": now,
+                        "path": _strip_win_ext_prefix(str(c_doc_b.path)),
+                        "name": c_doc_b.path.name,
+                        "top_heading": c_doc_b.top_heading,
+                    }
+                    sess_map[c_doc_b.doc_key] = rec_b
+                    if caller_map is not None:
+                        caller_map[c_doc_b.doc_key] = dict(rec_b)
+                self._project_call_counts[proj_count_key] = 1
+
+            injected_b = self._format_injected_rule_items(
+                to_inject_rev,
+                repo_info_by_norm=repo_info_by_norm,
+                session_key=session_key,
+                caller=eff_c,
+                prefix=prefix,
+                exposed=exposed,
+            )
+            return {"_project_instructions": injected_b, "ctx_rev": rules_rev}
+
+        has_expected_sha = bool(str(ctx.arguments.get("expected_sha256") or "").strip())
+        is_sliced_read = bool(base == "read_file" and (rf_start > 1 or rf_end > 0 or bool(rf_sym)))
+        act_arg_low = str(ctx.arguments.get("action") or "").strip().lower()
+        is_write_mutation = bool(base in WRITE_MUTATION_TOOLS and act_arg_low != "list")
+        is_exec_call = bool(base in ("run_command", "run_python", "bg_command"))
+        to_inject: List[Tuple[Path, _CachedRuleDoc]] = []
+        burst_refs: List[Dict[str, str]] = []
+        reminder_text = ""
+        direct_read_recorded: List[str] = []
+
+        # Case C: `ctx_rev` omitted or `""` -> check session cursors & `tools/list` window tickets
+        with self._lock:
+            now = float(self._clock())
+            self._rev_docs_map[rules_rev] = {c_doc.doc_key: c_doc.sha256_16 for _, c_doc, _ in discovered_entries}
+            if len(self._rev_docs_map) > 512:
+                self._rev_docs_map.pop(next(iter(self._rev_docs_map)), None)
+            tok_bucket = self._extract_tok_bucket(ctx.session_hint)
+            if tok_bucket:
+                active_cids = self._tok_active_cids.setdefault(tok_bucket, {})
+                for stale_cid in [
+                    ck for ck, cts in active_cids.items() if (now - float(cts)) > EXPLICIT_CID_MERGE_WINDOW_SEC
+                ]:
+                    active_cids.pop(stale_cid, None)
+                has_new_list_tickets = bool(self._pending_window_tickets.get(tok_bucket))
+
+                # 1) Dropped `session_id` merge: if this token has ONLY 1 active explicit `sess:cid:*` (<120s)
+                #    and no new `tools/list` window-open signal, merge anonymous call into that sole session.
+                if (
+                    session_key == tok_bucket
+                    and not has_new_list_tickets
+                    and len(active_cids) == 1
+                ):
+                    sole_cid = next(iter(active_cids.keys()))
+                    session_key = sole_cid
+                    is_explicit_cid = True
+                    eff_c = ""
+                    active_cids[sole_cid] = now
+
+                # 2) First-step anonymous -> Step 2+ starts passing `session_id`: inherit seen cursor if <30s,
+                #    no new `tools/list` window-open signal, and no competing explicit `sess:cid:*` on this token.
+                elif (
+                    is_explicit_cid
+                    and not self._session_injected_rules.get(session_key)
+                    and not has_new_list_tickets
+                    and len(active_cids) == 0
+                ):
+                    last_anon_ts = float(self._tok_last_anon_inject_ts.get(tok_bucket, 0.0))
+                    if last_anon_ts > 0.0 and 0.0 <= (now - last_anon_ts) < ANON_TO_CID_INHERIT_WINDOW_SEC:
+                        anon_rules = self._session_injected_rules.get(tok_bucket)
+                        if anon_rules:
+                            inherited_map: Dict[str, Dict[str, Any]] = {}
+                            for dk_a, rec_a in anon_rules.items():
+                                inherited_map[dk_a] = {**rec_a, "last_inject_ts": 0.0}
+                            self._session_injected_rules[session_key] = inherited_map
+                            for (ak_s, ak_p), ak_ts in list(self._project_last_active_ts.items()):
+                                if ak_s == tok_bucket:
+                                    self._project_last_active_ts[(session_key, ak_p)] = ak_ts
+                            for (ck_s, ck_p), ck_cnt in list(self._project_call_counts.items()):
+                                if ck_s == tok_bucket:
+                                    self._project_call_counts[(session_key, ck_p)] = ck_cnt
+                            self._tok_last_anon_inject_ts.pop(tok_bucket, None)
+
+                if is_explicit_cid:
+                    active_cids[session_key] = now
+
+            prev_active = self._session_last_active_ts.get(session_key)
+            if prev_active is not None and (now - prev_active) > RULE_IDLE_REFRESH_SEC:
+                self._session_injected_rules.pop(session_key, None)
+                self._unstarted_windows.pop(session_key, None)
+                self._pending_window_tickets.pop(session_key, None)
+                stale_proj_keys = [pk for pk in self._project_call_counts if pk[0] == session_key]
+                for pk in stale_proj_keys:
+                    self._project_call_counts.pop(pk, None)
+                stale_act_keys = [ak for ak in self._project_last_active_ts if ak[0] == session_key]
+                for ak in stale_act_keys:
+                    self._project_last_active_ts.pop(ak, None)
+            self._session_last_active_ts[session_key] = now
+            if eff_c:
+                self._session_last_active_ts[f"caller:{eff_c}"] = now
+
+            sess_map = self._session_injected_rules.setdefault(session_key, {})
+            caller_map = self._session_injected_rules.setdefault(f"caller:{eff_c}", {}) if eff_c else None
+
+            tickets = self._pending_window_tickets.setdefault(session_key, [])
+            claimed_window_ticket = False
+            touched_proj_norms: List[str] = []
+            for p_root_it, _, _ in discovered_entries:
+                pn_it = _norm_clean_path(p_root_it)
+                if pn_it not in touched_proj_norms:
+                    touched_proj_norms.append(pn_it)
+
+            # Check whether this anonymous call is a follow-up step of an already-active window vs a fresh window entry
+            all_docs_already_seen = True
+            earliest_prev_inj_ts = 0.0
+            for _, c_doc_chk, _ in discovered_entries:
+                if is_full_direct_read and direct_read_phys is not None and c_doc_chk.phys_id == direct_read_phys:
+                    continue
+                ent_chk = sess_map.get(c_doc_chk.doc_key)
+                if ent_chk is None and caller_map is not None:
+                    ent_chk = caller_map.get(c_doc_chk.doc_key)
+                if ent_chk is None or ent_chk.get("sha256") != c_doc_chk.sha256_16:
+                    all_docs_already_seen = False
+                    break
+                t_inj = float(ent_chk.get("last_inject_ts") or 0.0)
+                if t_inj > 0.0 and (earliest_prev_inj_ts == 0.0 or t_inj < earliest_prev_inj_ts):
+                    earliest_prev_inj_ts = t_inj
+
+            most_recent_proj_act = max(
+                (float(self._project_last_active_ts.get((session_key, pn), 0.0)) for pn in touched_proj_norms),
+                default=0.0,
+            )
+            is_followup_exec = bool(
+                is_exec_call
+                and (
+                    (base == "bg_command" and act_arg_low in ("status", "wait", "list", "kill"))
+                    or (
+                        most_recent_proj_act > 0.0
+                        and 0.0 <= (now - most_recent_proj_act) < FOLLOWUP_EXEC_AFFINITY_SEC
+                    )
+                    or bool(self._dirty_since_last_test.get(session_key, False))
+                )
+            )
+            is_post_inject_followup = bool(
+                has_expected_sha
+                or (
+                    all_docs_already_seen
+                    and earliest_prev_inj_ts > 0.0
+                    and (is_write_mutation or is_sliced_read or is_followup_exec)
+                )
+            )
+
+            if not is_explicit_cid and not eff_c and tickets and not is_post_inject_followup:
+                # Either first touch on unseen project OR genuine initial discovery call of a new window on seen project
+                tickets.pop(0)
+                claimed_window_ticket = True
+            elif is_explicit_cid and not sess_map and ctx.session_hint:
+                # Brand-new explicit `session_id` window on a shared `sess:tok:*` transport consumes its own handshake ticket
+                raw_hint = ctx.session_hint.strip()
+                hint_key = raw_hint if raw_hint.startswith("sess:") else self.resolve_session_key("", raw_hint)
+                hint_tickets = self._pending_window_tickets.get(hint_key)
+                if hint_tickets:
+                    hint_tickets.pop(0)
+                    self._unstarted_windows[hint_key] = len(hint_tickets)
+            elif eff_c and caller_map is not None and not caller_map and ctx.session_hint:
+                # Brand-new named `caller` on a shared `sess:tok:*` transport claims the handshake ticket it opened
+                raw_hint = ctx.session_hint.strip()
+                hint_key = raw_hint if raw_hint.startswith("sess:") else self.resolve_session_key("", raw_hint)
+                hint_tickets = self._pending_window_tickets.get(hint_key)
+                if hint_tickets:
+                    hint_tickets.pop(0)
+                    self._unstarted_windows[hint_key] = len(hint_tickets)
+            self._unstarted_windows[session_key] = len(tickets)
+
+            for proj_root, c_doc, _tp in discovered_entries:
+                d_key = c_doc.doc_key
+                if is_full_direct_read and direct_read_phys is not None and c_doc.phys_id == direct_read_phys:
+                    rec_direct = {
+                        "sha256": c_doc.sha256_16,
+                        "last_inject_ts": 0.0,
+                        "path": _strip_win_ext_prefix(str(c_doc.path)),
+                        "name": c_doc.path.name,
+                        "top_heading": c_doc.top_heading,
+                    }
+                    sess_map[d_key] = rec_direct
+                    if caller_map is not None:
+                        caller_map[d_key] = dict(rec_direct)
+                    direct_read_recorded.append(_strip_win_ext_prefix(str(c_doc.path)))
+                    continue
+
+                entry = sess_map.get(d_key)
+                if entry is None and caller_map is not None:
+                    entry = caller_map.get(d_key)
+
+                if entry is None or entry.get("sha256") != c_doc.sha256_16 or claimed_window_ticket:
+                    new_rec = {
+                        "sha256": c_doc.sha256_16,
+                        "last_inject_ts": now,
+                        "path": _strip_win_ext_prefix(str(c_doc.path)),
+                        "name": c_doc.path.name,
+                        "top_heading": c_doc.top_heading,
+                    }
+                    sess_map[d_key] = new_rec
+                    if caller_map is not None:
+                        caller_map[d_key] = dict(new_rec)
+                    to_inject.append((proj_root, c_doc))
+                else:
+                    last_inj = float(entry.get("last_inject_ts") or 0.0)
+                    if (
+                        last_inj > 0.0
+                        and not is_post_inject_followup
+                        and 0.0 <= (now - last_inj) < CONCURRENT_BURST_WINDOW_SEC
+                    ):
+                        burst_refs.append(
+                            {
+                                "path": _strip_win_ext_prefix(str(c_doc.path)),
+                                "name": c_doc.path.name,
+                                "sha256": c_doc.sha256_16,
+                            }
+                        )
+
+            for pn in touched_proj_norms:
+                self._project_last_active_ts[(session_key, pn)] = now
+                if eff_c:
+                    self._project_last_active_ts[(f"caller:{eff_c}", pn)] = now
+
+            anchor_proj_root = discovered_entries[0][0]
+            proj_norm = _norm_clean_path(anchor_proj_root)
+            proj_count_key = (session_key, proj_norm)
+            if to_inject or direct_read_recorded:
+                self._project_call_counts[proj_count_key] = 1
+                if tok_bucket and session_key == tok_bucket:
+                    self._tok_last_anon_inject_ts[tok_bucket] = now
+            else:
+                cur_steps = int(self._project_call_counts.get(proj_count_key, 0)) + 1
+                self._project_call_counts[proj_count_key] = cur_steps
+                if not burst_refs and (
+                    cur_steps in (RULE_REMINDER_STEP_THRESHOLD, RULE_REMINDER_STEP_THRESHOLD + 1)
+                    or (cur_steps > RULE_REMINDER_STEP_THRESHOLD + 1 and (cur_steps - RULE_REMINDER_STEP_THRESHOLD) % 25 == 0)
+                ):
+                    reminder_text = self._build_lightweight_reminder(discovered_entries[-1][1], prefix=prefix)
+
+        for dr_path in direct_read_recorded:
+            self.record_read(session_key, eff_c, dr_path)
+
+        if not to_inject:
+            if is_full_direct_read and direct_read_recorded:
+                return {"ctx_rev": rules_rev}
+            eff_read_tool = f"{prefix}_read_file" if prefix else "read_file"
+            action_msg = sanitize_ghost_tool_mentions(
+                f"If these project rules are not in your current chat context, call {eff_read_tool} on paths before editing",
+                exposed,
+                prefix=prefix,
+            )
+            out_bundle: Dict[str, Any] = {
+                "ctx_rev": rules_rev,
+                "_project_rules_ref": {
+                    "ctx_rev": rules_rev,
+                    "paths": rule_paths,
+                    "action_if_unseen": action_msg,
+                },
+            }
+            if burst_refs:
+                out_bundle["_project_instructions_ref"] = burst_refs
+                raw_ref_hint = (
+                    f"Rules auto-loaded once on first touch; only call {prefix}_get_status(rules_path='<dir>') "
+                    "if compacted or needing full rules."
+                )
+                out_bundle["_project_instructions_hint"] = sanitize_ghost_tool_mentions(raw_ref_hint, exposed, prefix=prefix)
+            elif reminder_text:
+                out_bundle["_project_instructions_reminder"] = reminder_text
+            return out_bundle
+
+        injected_items = self._format_injected_rule_items(
+            to_inject,
+            repo_info_by_norm=repo_info_by_norm,
+            session_key=session_key,
+            caller=eff_c,
+            prefix=prefix,
+            exposed=exposed,
+        )
+        return {"_project_instructions": injected_items, "ctx_rev": rules_rev}
 
     def _collect_project_instructions(
         self,
@@ -1196,227 +3711,39 @@ class SessionSidebandTracker(ExecutionHook):
         prefix: str,
         exposed: Optional[Set[str]],
     ) -> List[Dict[str, Any]]:
-        enabled, pol_snap = self._is_auto_inject_rules_enabled()
-        if not enabled:
-            return []
-
-        ws_roots, explicit_ws_norms = self._configured_workspace_roots(pol_snap)
-        primary_ws: Optional[Path] = ws_roots[0] if ws_roots else None
-
-        cand_raw = ""
-        if base == "get_status":
-            if str(ctx.arguments.get("job_id") or "").strip():
-                return []
-            if primary_ws is not None:
-                cand_raw = str(primary_ws)
-        else:
-            for val in (
-                resolved_path,
-                ctx.arguments.get("path"),
-                ctx.arguments.get("project_path"),
-                ctx.arguments.get("cwd"),
-                ctx.arguments.get("directory"),
-                ctx.arguments.get("root"),
-                out.get("path"),
-                out.get("project_path"),
-                out.get("cwd"),
-                out.get("directory"),
-                out.get("root"),
-            ):
-                s_val = str(val or "").strip()
-                if s_val:
-                    cand_raw = s_val
-                    break
-            if not cand_raw and isinstance(out.get("changes"), list) and out["changes"]:
-                first_ch = out["changes"][0]
-                if isinstance(first_ch, dict) and first_ch.get("path"):
-                    cand_raw = str(first_ch["path"]).strip()
-            if not cand_raw and primary_ws is not None and base in _DEFAULT_WORKSPACE_TARGET_TOOLS:
-                cand_raw = str(primary_ws)
-
-        if not cand_raw:
-            return []
-
-        try:
-            if self._guard is not None:
-                target_p = self._guard.normalize_target_path(cand_raw)
-            else:
-                p_in = Path(cand_raw).expanduser()
-                if not p_in.is_absolute() and primary_ws is not None:
-                    target_p = (primary_ws / p_in).resolve()
-                else:
-                    target_p = p_in.resolve()
-        except Exception:
-            return []
-
-        try:
-            if target_p.exists():
-                target_dir = target_p if target_p.is_dir() else target_p.parent
-            else:
-                cur_anc = target_p.parent
-                while not cur_anc.exists() and cur_anc.parent != cur_anc:
-                    cur_anc = cur_anc.parent
-                if not cur_anc.exists() or not cur_anc.is_dir():
-                    return []
-                target_dir = cur_anc
-            target_dir = target_dir.resolve()
-        except OSError:
-            return []
-
-        td_norm = os.path.normcase(str(target_dir)).rstrip("\\/")
-        sep = os.sep
-        matching_ws_root: Optional[Path] = None
-        best_len = -1
-        for wr in ws_roots:
-            wr_norm = os.path.normcase(str(wr)).rstrip("\\/")
-            if td_norm == wr_norm or td_norm.startswith(wr_norm + sep):
-                if len(wr_norm) > best_len:
-                    best_len = len(wr_norm)
-                    matching_ws_root = wr
-
-        if (
-            self._guard is not None
-            and bool(getattr(self._guard, "restrict_to_workspace", True))
-            and ws_roots
-            and matching_ws_root is None
-        ):
-            return []
-
-        chain_up: List[Path] = []
-        git_boundary: Optional[Path] = None
-        match_ws_norm = (
-            os.path.normcase(str(matching_ws_root)).rstrip("\\/")
-            if matching_ws_root is not None
-            else ""
+        bundle = self._collect_project_instructions_bundle(
+            ctx=ctx,
+            session_key=session_key,
+            base=base,
+            resolved_path=resolved_path,
+            out=out,
+            prefix=prefix,
+            exposed=exposed,
+            is_ok=bool(out.get("ok", True)),
         )
-        curr = target_dir
-        for _ in range(64):
-            if _is_unsafe_climb_boundary(curr, explicit_ws_norms):
-                break
-            chain_up.append(curr)
-            try:
-                has_git = (curr / ".git").exists()
-            except OSError:
-                has_git = False
-            if has_git:
-                git_boundary = curr
-                break
-            if match_ws_norm and os.path.normcase(str(curr)).rstrip("\\/") == match_ws_norm:
-                break
-            parent = curr.parent
-            if parent == curr:
-                break
-            curr = parent
+        pi = bundle.get("_project_instructions")
+        return pi if isinstance(pi, list) else []
 
-        if not chain_up:
-            return []
 
-        dirs_top_down = list(reversed(chain_up))
-        discovered: List[Tuple[Path, Path]] = []
-        for d in dirs_top_down:
-            doc_p = find_directory_rule_doc(d, guard=self._guard)
-            if doc_p is not None:
-                discovered.append((d, doc_p))
-
-        if not discovered:
-            return []
-
-        eff_project_root = git_boundary if git_boundary is not None else discovered[0][0]
-        eff_c = (ctx.caller or "").strip()
-
-        try:
-            rf_start = int(ctx.arguments.get("start_line", 1) or 1)
-        except (TypeError, ValueError):
-            rf_start = 1
-        try:
-            rf_end = int(ctx.arguments.get("end_line", 0) or 0)
-        except (TypeError, ValueError):
-            rf_end = 0
-        rf_sym = str(ctx.arguments.get("symbol") or "").strip()
-        is_full_direct_read = base == "read_file" and rf_start <= 1 and rf_end == 0 and not rf_sym
-        norm_direct_read_target = self._norm_path(str(target_p)) if is_full_direct_read else ""
-
-        injected: List[Dict[str, Any]] = []
-        for _doc_dir, doc_path in discovered:
-            try:
-                raw_bytes = doc_path.read_bytes()
-            except OSError:
-                continue
-            sha256_16 = hashlib.sha256(raw_bytes).hexdigest()[:16]
-            norm_doc = self._norm_path(str(doc_path))
-            if not norm_doc:
-                continue
-
-            if is_full_direct_read and norm_direct_read_target and norm_doc == norm_direct_read_target:
-                with self._lock:
-                    self._session_injected_rules.setdefault(session_key, {})[norm_doc] = sha256_16
-                    if eff_c:
-                        self._session_injected_rules.setdefault(f"caller:{eff_c}", {})[norm_doc] = sha256_16
-                self.record_read(session_key, ctx.caller, str(doc_path))
-                continue
-
-            with self._lock:
-                already_sha = self._session_injected_rules.get(session_key, {}).get(norm_doc)
-                if already_sha is None and eff_c:
-                    already_sha = self._session_injected_rules.get(f"caller:{eff_c}", {}).get(norm_doc)
-                if already_sha == sha256_16:
-                    continue
-
-            raw_text = raw_bytes.decode("utf-8-sig", errors="replace")
-            redacted_text = (
-                self._guard.redact_sensitive_output(raw_text)
-                if self._guard is not None
-                else raw_text
-            )
-
-            if len(redacted_text) <= PROJECT_RULE_INLINE_MAX_CHARS:
-                item: Dict[str, Any] = {
-                    "path": str(doc_path),
-                    "name": doc_path.name,
-                    "project_root": str(eff_project_root),
-                    "sha256": sha256_16,
-                    "truncated": False,
-                    "content": redacted_text,
-                }
-            else:
-                outline = _extract_markdown_heading_outline(redacted_text)
-                head_slice = redacted_text[:PROJECT_RULE_HEAD_SLICE_CHARS]
-                last_nl = head_slice.rfind("\n")
-                if last_nl >= 4096:
-                    head_slice = head_slice[:last_nl]
-                read_hint = sanitize_ghost_tool_mentions(
-                    f"[Truncated `{doc_path.name}` ({len(redacted_text)} chars > {PROJECT_RULE_INLINE_MAX_CHARS}); "
-                    f"read target sections by line numbers via {prefix}_read_file(path='{doc_path}', start_line=..., end_line=...)]",
-                    exposed,
-                    prefix=prefix,
-                )
-                outline_lines = [
-                    f"L{h['line']}: {'#' * int(h['level'])} {h['title']}"
-                    for h in outline[:80]
-                ]
-                outline_block = (
-                    "\nMarkdown Outline:\n" + "\n".join(outline_lines)
-                    if outline_lines
-                    else ""
-                )
-                item = {
-                    "path": str(doc_path),
-                    "name": doc_path.name,
-                    "project_root": str(eff_project_root),
-                    "sha256": sha256_16,
-                    "truncated": True,
-                    "content": f"{head_slice}\n\n{read_hint}{outline_block}",
-                    "outline": outline,
-                }
-
-            with self._lock:
-                self._session_injected_rules.setdefault(session_key, {})[norm_doc] = sha256_16
-                if eff_c:
-                    self._session_injected_rules.setdefault(f"caller:{eff_c}", {})[norm_doc] = sha256_16
-            self.record_read(session_key, ctx.caller, str(doc_path))
-            injected.append(item)
-
-        return injected
+def collect_project_rules_explicit(
+    rules_path: str,
+    *,
+    tracker: Optional[SessionSidebandTracker] = None,
+    guard: Optional[WorkspaceGuard] = None,
+    session_key: str = "sess:explicit",
+    caller: str = "",
+    prefix: str = "pc",
+    exposed: Optional[Set[str]] = None,
+) -> Dict[str, Any]:
+    """Public SSOT wrapper for L3 on-demand project rules retrieval."""
+    eff_tracker = tracker if tracker is not None else SessionSidebandTracker(guard=guard)
+    return eff_tracker.collect_project_rules_explicit(
+        rules_path,
+        session_key=session_key,
+        caller=caller,
+        prefix=prefix,
+        exposed=exposed,
+    )
 
 
 ErgonomicsMiddleware = SessionSidebandTracker

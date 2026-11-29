@@ -736,6 +736,10 @@
                 <h2 class="card-title" style="margin:0;">开放工作目录</h2>
                 <span class="tab-count-pill" id="tab-badge-workspace">1</span>
               </div>
+              <button type="button" class="wb-rules-jump-btn" id="wb-project-rules-jump-btn" title="前往「工具与扩展」管理项目规范自动附带">
+                <span id="wb-project-rules-status-text">项目规范：自动附带已开启</span>
+                <span aria-hidden="true">▸</span>
+              </button>
             </div>
 
             <!-- Live Permission Setting Box (visually distinct from view tabs) -->
@@ -764,9 +768,9 @@
 
             <div class="wb-ws-add-bar">
               <div class="copy-row">
-                <input type="text" id="manual-ws-input" class="flex-input" placeholder="输入或粘贴文件夹路径，回车添加">
-                <button type="button" class="btn" id="add-manual-ws-btn">添加</button>
-                <button type="button" class="btn" id="pick-local-folder-btn" title="调用系统文件夹选择框">选文件夹</button>
+                <button type="button" class="btn btn-primary" id="open-tree-picker-btn" title="在页内直接展开本机盘符与目录树，不弹系统窗口">浏览目录树</button>
+                <input type="text" id="manual-ws-input" class="flex-input" placeholder="或输入、粘贴文件夹路径，回车添加">
+                <button type="button" class="btn btn-tonal" id="add-manual-ws-btn">添加</button>
               </div>
               <div class="wb-ws-add-meta">
                 <label class="chk-inline wb-ro-add-chk">
@@ -774,7 +778,6 @@
                   <span>以只读参考目录添加</span>
                 </label>
                 <div class="wb-ws-helper-links">
-                  <button type="button" class="btn-link-subtle" id="open-tree-picker-btn" title="展开页内目录树">浏览目录树</button>
                   <details id="discover-dirs-details" class="wb-discover-details">
                     <summary class="wb-discover-summary">常用目录快选 ▸</summary>
                     <div class="wb-discover-body">
@@ -785,6 +788,7 @@
                       <div class="chip-grid" id="discovered-dirs-list"></div>
                     </div>
                   </details>
+                  <button type="button" class="btn-link-subtle" id="pick-local-folder-btn" title="备选：调用系统原生文件夹选择框">系统弹窗选目录</button>
                 </div>
               </div>
             </div>
@@ -1511,6 +1515,13 @@
                     </div>
                     <input type="checkbox" class="apple-switch" id="chk-tray-enabled" checked>
                   </label>
+                  <label class="setting-row" id="reset-l4-on-reboot-box">
+                    <div class="setting-row-text">
+                      <div class="setting-row-title">重启后若上次为全盘开发（L4）自动回落工作区开发（L3）</div>
+                      <div class="setting-row-sub">默认开启以防跨次开机遗留全盘读写权限；固定个人开发机可关闭以保留上次全盘开发档位</div>
+                    </div>
+                    <input type="checkbox" class="apple-switch" id="chk-reset-l4-on-reboot" checked>
+                  </label>
                 </div>
               </div>
 
@@ -1535,6 +1546,7 @@
                   <div id="service-control-confirm-text" class="service-confirm-text">确认执行后台服务操作？</div>
                   <div class="ws-actions">
                     <button type="button" class="btn btn-danger btn-sm" id="confirm-service-action-btn">确认执行</button>
+                    <button type="button" class="btn btn-danger btn-sm" id="confirm-stop-disable-autostart-btn" style="display:none;">停止并关闭开机自启</button>
                     <button type="button" class="btn btn-sm" id="cancel-service-action-btn">取消</button>
                   </div>
                 </div>
@@ -1560,6 +1572,19 @@
               </div>
 
               <div id="settings-env-lock-tools" class="callout callout-warn env-lock-banner" style="display:none;margin-bottom:12px;font-size:12.5px;" role="status"></div>
+
+              <div class="settings-group" id="project-rules-settings-group">
+                <div class="settings-group-title">项目上下文与规范</div>
+                <div class="settings-rows-list">
+                  <label class="setting-row" id="auto-inject-rules-box">
+                    <div class="setting-row-text">
+                      <div class="setting-row-title">自动附带项目规范说明（AGENTS.md / AGENT.md / CLAUDE.md）</div>
+                      <div class="setting-row-sub">首次访问项目目录自动附带规范（同目录按序命中首个文件，子目录局部规范叠加，支持无状态 ctx_rev 跨窗口防漏）；跑纯净盲测时可关闭</div>
+                    </div>
+                    <input type="checkbox" class="apple-switch" id="chk-auto-inject-rules" checked>
+                  </label>
+                </div>
+              </div>
 
               <div class="settings-group">
                 <div class="settings-group-title">安全确认与扩展包</div>
@@ -1639,13 +1664,6 @@
                       <div class="setting-row-sub">默认关闭以保留项目源码与日志原文（本服务自身连接口令与隧道密钥始终脱敏）；开启后额外自动掩码通用 API 密钥格式</div>
                     </div>
                     <input type="checkbox" class="apple-switch" id="chk-redact-project-secrets">
-                  </label>
-                  <label class="setting-row" id="auto-inject-rules-box">
-                    <div class="setting-row-text">
-                      <div class="setting-row-title">自动注入项目目录规范文件（AGENTS.md / AGENT.md / CLAUDE.md）</div>
-                      <div class="setting-row-sub">默认开启，首次访问某项目目录时自动附带其规范文档（同一会话不重复注入）；需纯净无提示环境时可关闭</div>
-                    </div>
-                    <input type="checkbox" class="apple-switch" id="chk-auto-inject-rules" checked>
                   </label>
                 </div>
               </div>
