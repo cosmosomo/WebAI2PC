@@ -1146,7 +1146,7 @@ def run_release_checks(
                 errors.append(f"Forbidden pip/uv `.exe` script wrapper inside `python-embed`: {arc}")
             if is_embed_entry and low_arc == "python-embed/lib/site-packages/.lock":
                 errors.append(f"Forbidden `.lock` residue inside `python-embed`: {arc}")
-            if "build/lib" in low_arc or (
+            if "/build/lib/" in f"/{low_arc}/" or (
                 not is_bundled_wheel
                 and not is_embed_entry
                 and any(
