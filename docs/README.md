@@ -64,6 +64,10 @@
 | `pc_run_python` | 命令运行 | 通过标准输入直接运行多行 Python 代码 |
 | `pc_bg_command` | 命令运行 | 启动、查状态、等待、读尾部日志或终止后台长耗时任务 |
 
+> **平台与文档格式支持边界**：
+> - **跨平台说明**：核心 MCP 服务端、三路公网隧道与本地控制台均支持 Windows / macOS / Linux；系统托盘与 `pc_cua_window` 桌面窗口操控扩展包目前仅限 Windows；Linux 使用 `systemd --user` 开机自启时，如需登出后保持后台常驻请开启 `loginctl enable-linger`。
+> - **文档与多模态说明**：`pc_read_file` 支持图片、PDF（文本提取与页面渲染）、SVG、音频元数据及 `.docx` / `.xlsx` / `.pptx` 内容提取；`pc_edit_file` 保留原排版/公式的直接修订支持 `.docx` 与 `.xlsx`，`.pptx` 与 `.pdf` 目前为只读提取。
+
 ## 6. 工程与安全规范
 
 - [项目架构与维护规范（AGENTS.md）](../AGENTS.md)

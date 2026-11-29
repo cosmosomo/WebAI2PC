@@ -62,6 +62,10 @@ The default tool prefix is `pc_` (for multi-device setups, you can hot-change it
 | `pc_run_python` | Execution | Execute multi-line Python code directly via stdin pipe |
 | `pc_bg_command` | Execution | Start, check status, wait, read tail logs, or kill long-running background jobs |
 
+> **Platform & Document Format Boundaries**:
+> - **Cross-platform support**: The core MCP server, three gateway channels, and local console run on Windows, macOS, and Linux. The system tray and `pc_cua_window` desktop automation pack are Windows-only. On Linux, `systemd --user` autostart requires `loginctl enable-linger` if you want the service to remain active after logout.
+> - **Documents & multimodal**: `pc_read_file` supports images, PDFs (text extraction & page rendering), SVG, audio metadata, and `.docx` / `.xlsx` / `.pptx` extraction. Format-preserving in-place editing via `pc_edit_file` supports `.docx` and `.xlsx`; `.pptx` and `.pdf` are currently read-only extraction.
+
 ## 6. Engineering & Security Policies
 
 - [Project Architecture & Maintenance Specification (`AGENTS.md`)](../../AGENTS.md)

@@ -44,6 +44,10 @@ This document describes the authentication architecture, cross-endpoint audience
 - **Desktop Window Automation Pack (`desktop`, Windows only)**: Disabled under `L1`/`L2`, restricted to windows belonging to open workspace directories under `L3`, and equipped with active keyboard/mouse yielding plus unsaved-window close protection under `L4`.
 - **OS-level container and sandbox configs (`sandbox/`)**: The default `L1..L4` tiers are application-layer path and command guardrails. For untrusted inputs or stronger isolation, the repository includes ready-to-use `sandbox/Dockerfile`, `sandbox/docker-compose.yml` (non-`root` `uid=1000`, `cap_drop: ALL`), and `sandbox/CosmosMCP_WindowsSandbox.wsb`.
 
+### 3. Public Relay TLS Termination & Untrusted Content Guidance
+- **Public relay TLS boundaries**: Channel 1's default `srv.us` public relay and fallback `trycloudflare` tunnel terminate public TLS at a third-party edge before forwarding over an encrypted tunnel to your machine (not end-to-end zero-knowledge passthrough). For privacy-sensitive or enterprise workloads, use Channel 3 (`vps_hub` / `vps`) so public TLS terminates exclusively on your own server.
+- **Untrusted external content & indirect prompt injection**: Under the default `L3` (workspace read/write + execution) tier with confirmation prompts disabled, when asking web AI to inspect untrusted repositories, web pages, or documents, switch to `L1` read-only mode, enable confirmation prompts in the console, or run inside `sandbox/` to reduce the risk of untrusted text triggering unintended local commands.
+
 ## 4. Reporting Security Issues
 
 If you discover a permission bypass, path traversal, OAuth authentication flaw, or SSRF bypass, please do not post live tokens or unpatched exploit chains in public discussions:

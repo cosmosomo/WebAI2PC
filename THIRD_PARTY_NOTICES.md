@@ -27,11 +27,10 @@ Full CPython and bundled C library license texts are included inside `python-emb
 | `python-multipart` | Apache-2.0 | https://github.com/Kludex/python-multipart |
 | `Pillow` | MIT-CMU (HPND) | https://github.com/python-pillow/Pillow |
 | `pypdf` | BSD-3-Clause | https://github.com/py-pdf/pypdf |
+| `pypdfium2` (including bundled PDFium / libyuv / FreeType / libjpeg-turbo) | Apache-2.0 OR BSD-3-Clause | https://github.com/pypdfium2-team/pypdfium2 |
+| `resvg-py` (including Rust `resvg` runtime) | MIT / MPL-2.0 | https://github.com/baseplate-admin/resvg-py |
+| `tinytag` | MIT | https://github.com/tinytag/tinytag |
 | `openpyxl` / `et_xmlfile` | MIT | https://foss.heptapod.net/openpyxl/openpyxl |
-| `python-docx` | MIT | https://github.com/python-openxml/python-docx |
-| `python-pptx` | MIT | https://github.com/scanny/python-pptx |
-| `lxml` | BSD-3-Clause | https://github.com/lxml/lxml |
-| `XlsxWriter` | BSD-2-Clause | https://github.com/jmcnamara/XlsxWriter |
 | `anyio` | MIT | https://github.com/agronholm/anyio |
 | `httpx` / `httpcore` | BSD-3-Clause | https://github.com/encode/httpx |
 | `httpx-sse` | MIT | https://github.com/florimondmanca/httpx-sse |
@@ -48,4 +47,8 @@ Full CPython and bundled C library license texts are included inside `python-emb
 | `typing-inspection` / `annotated-types` | MIT | https://github.com/pydantic/typing-inspection |
 | `certifi` | Mozilla Public License 2.0 (`MPL-2.0`) | https://github.com/certifi/python-certifi |
 
-Individual package `LICENSE` and `METADATA` files are preserved unmodified inside each `python-embed/Lib/site-packages/*.dist-info/` directory in `win64-full.zip`. Under `MPL-2.0`, unmodified `certifi` CA bundle files remain governed by `MPL-2.0` with source code available at https://github.com/certifi/python-certifi.
+Individual package `LICENSE` and `METADATA` files are preserved unmodified inside each `python-embed/Lib/site-packages/*.dist-info/` directory in `win64-full.zip`. Under `MPL-2.0`, unmodified `certifi` CA bundle files and `resvg` library components remain governed by `MPL-2.0` with upstream source code available at their respective repositories above.
+
+## 3. Optional Extra Packages (Not Bundled in Default Archives)
+
+When users opt in via `pip install ".[office-script]"`, `".[media]"`, `".[browser]"`, or `".[code]"`, the following third-party packages may be installed from PyPI under their respective open-source licenses: `python-docx` (MIT), `python-pptx` (MIT), `lxml` (BSD-3-Clause), `XlsxWriter` (BSD-2-Clause), `av` / PyAV (BSD-3-Clause), `playwright` (Apache-2.0), and `jedi` (MIT).

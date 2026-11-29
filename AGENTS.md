@@ -15,8 +15,8 @@
 
 ## 二、四层单向模块结构与 16 项核心工具
 
-1. `src/cosmos_mcp/core/`：纯标准库底层能力，包含四档安全策略与只读参考目录护栏（`guard.py` / `config.py`）、写前自动快照与安全回收箱（`fs_tx.py`）、代码检索与符号大纲（`code.py` / `search_nav.py`）、图片缩放与 PDF / `.docx` / `.xlsx` / `.pptx` 文档提取及修订（`fs.py`）与无窗口后台进程管理（`proc.py`）。
-2. `src/cosmos_mcp/protocol/`：Streamable HTTP 无状态传输层、OAuth 2.1 动态客户端注册（DCR）与 `PKCE S256`、中文 `/consent` 本机回环免密放行与配对码确认页、Google 客户端 `EmbeddedResource` 二进制图片封装及 16 项标准工具分发（`get_status`、`find_files`、`search_code`、`code_intel`、`read_file`、`batch_probe`、`web_research`、`skill_hub`、`edit_file`、`write_file`、`manage_files`、`workspace_memory`、`skill_manage`、`run_command`、`run_python`、`bg_command`）。
+1. `src/cosmos_mcp/core/`：模块顶层零第三方依赖底层能力，包含四档安全策略、可配置业务边界开关与只读参考目录护栏（`guard.py` / `config.py` / `contracts.py`）、外部化双栈 `Undo/Redo` 快照与安全回收箱（`fs_tx.py`）、代码检索与符号大纲（`code.py` / `search_nav.py`）、原生多模态处理（`multimodal.py` + `fs.py`：图片 `crop_box` 无损裁切、动图分镜、SVG 光栅化、PDF 文本与 `pypdfium2` 页面渲染、音频/视频按秒切片与声学波形图、`.docx` / `.xlsx` 原样修订与 `.pptx` 只读提取、`append_base64` 分片写盘及二进制覆盖拦截）、防休眠与 Fake-IP 兼容 SSRF/SOCKS5 网络层（`net_power.py`）以及无窗口后台进程管理（`proc.py`）。
+2. `src/cosmos_mcp/protocol/`：Streamable HTTP 无状态传输层、OAuth 2.1 动态客户端注册（DCR）与 `PKCE S256`、中文 `/consent` 本机回环免密放行与配对码确认页、Gemini / ChatGPT 双宿主多模态线路自适应封装与 `300s` HMAC `preview_url`、项目规范三态模式（`project_rules_mode` 默认 `hint` 轻提醒 + 无状态 `ctx_rev` 跨窗去重，`ergonomics.py`）及 16 项标准工具分发（`get_status`、`find_files`、`search_code`、`code_intel`、`read_file`、`batch_probe`、`web_research`、`skill_hub`、`edit_file`、`write_file`、`manage_files`、`workspace_memory`、`skill_manage`、`run_command`、`run_python`、`bg_command`）。
 3. `src/cosmos_mcp/capabilities/` 与 `src/cosmos_mcp/packs/`：开放工作区 `.agents/skills` 与受管技能库检索、三级 AST 供应链安全体检，以及按需热开启的受管浏览器扩展包（`browser_use`）和 Windows 离屏窗口操控包（`cua_window`）。
 4. `src/cosmos_mcp/studio/` 与 `src/cosmos_mcp/launcher/`：本地 `Cosmos Studio` 控制台、内置交互式教程中心（`/tutorials`）、四轴可替换外观风格层与 4 套 IP 图标转向包（`static/themes.css`、`static/brand-packs.js` 与 `.interface-design/system.md`）、自包含 `<状态目录>/.venv` 启动环境及多网关守护进程。
 
