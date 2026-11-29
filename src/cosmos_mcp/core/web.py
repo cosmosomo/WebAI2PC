@@ -525,8 +525,12 @@ def _perform_ssrf_safe_get(
     resolver: Optional[Callable[..., List[str]]] = None,
     transport_fn: Optional[Callable[..., Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
-    """Validate public URL via `l0_primitives.net_power.validate_public_url` and execute HTTP GET."""
-    eff_proxy = proxy_url if proxy_url is not None else (detect_configured_proxy(urlsplit(url).scheme or "https") or None)
+    """Validate public URL via `cosmos_mcp.core.net_power.validate_public_url` and execute pinned HTTP GET."""
+    eff_proxy = (
+        proxy_url
+        if proxy_url is not None
+        else (detect_configured_proxy(urlsplit(url).scheme or "https", target_host=url) or None)
+    )
     eff_resolver = _adapt_dns_resolver(resolver)
     val_info = validate_public_url(
         url,
@@ -561,6 +565,7 @@ def _perform_ssrf_safe_get(
             enforce_public_ssrf=True,
             max_bytes=max_bytes,
             resolver=eff_resolver,
+            _prevalidated_info=val_info,
         )
     out = dict(resp)
     out["validation"] = val_info

@@ -569,15 +569,70 @@ def detect_input_desktop_name_win32() -> str:
     return ""
 
 
+def is_client_area_all_black_rgb(
+    rgb_buf: Union[bytes, bytearray],
+    width: int,
+    height: int,
+    *,
+    client_offset: Optional[Sequence[int]] = None,
+    client_size: Optional[Sequence[int]] = None,
+) -> bool:
+    """Return True when the window client area (after stripping top title bar / borders) is 100% zero pixels."""
+    w = int(width or 0)
+    h = int(height or 0)
+    if w <= 0 or h <= 0 or len(rgb_buf) < w * h * 3:
+        return (len(rgb_buf) == 0) or (not any(rgb_buf))
+    ox, oy = 0, 0
+    if client_offset is not None and len(client_offset) >= 2:
+        ox = max(0, int(client_offset[0]))
+        oy = max(0, int(client_offset[1]))
+    if oy <= 0 and h > 48:
+        # Strip top caption / DWM non-client titlebar band so non-zero titlebar pixels do not mask a black client area
+        oy = min(48, max(28, h // 10))
+    cw = (w - ox) if (client_size is None or len(client_size) < 2 or int(client_size[0]) <= 0) else int(client_size[0])
+    ch = (h - oy) if (client_size is None or len(client_size) < 2 or int(client_size[1]) <= 0) else int(client_size[1])
+    x0 = min(w, max(0, ox))
+    y0 = min(h, max(0, oy))
+    x1 = min(w, max(x0, x0 + cw))
+    y1 = min(h, max(y0, y0 + ch))
+    if (x1 - x0) < 8 or (y1 - y0) < 8:
+        return not any(rgb_buf)
+    mv = memoryview(rgb_buf)
+    stride = w * 3
+    col_start = x0 * 3
+    col_end = x1 * 3
+    for row_y in range(y0, y1):
+        row_base = row_y * stride
+        if any(mv[row_base + col_start : row_base + col_end]):
+            return False
+    return True
+
+
 def check_locked_or_black_rgb_frame(
     rgb_buf: Union[bytes, bytearray],
     *,
     desktop_name: Optional[str] = None,
+    width: int = 0,
+    height: int = 0,
+    client_offset: Optional[Sequence[int]] = None,
+    client_size: Optional[Sequence[int]] = None,
 ) -> Tuple[bool, bool, bool]:
     """Return `(is_bad, is_screen_locked, is_all_black)` before drawing any coordinate grid."""
     d_name = (detect_input_desktop_name_win32() if desktop_name is None else desktop_name).strip().lower()
     is_locked = d_name == "winlogon"
-    is_black = (len(rgb_buf) == 0) or (not any(rgb_buf))
+    is_full_black = (len(rgb_buf) == 0) or (not any(rgb_buf))
+    is_client_black = (
+        is_client_area_all_black_rgb(
+            rgb_buf,
+            width,
+            height,
+            client_offset=client_offset,
+            client_size=client_size,
+        )
+        if (not is_full_black and int(width or 0) > 0 and int(height or 0) > 0)
+        else is_full_black
+    )
+    is_black = bool(is_full_black or is_client_black)
     return (is_locked or is_black), is_locked, is_black
 
 
@@ -2202,26 +2257,74 @@ def _capture_hwnd_printwindow_offscreen(
             buf = ctypes.create_string_buffer(w * h * 4)
             gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
             rgb_buf = bgra_to_rgb_packed(buf.raw, w, h)
-            if not any(rgb_buf):
+            geom_pre = _get_window_geometry_win32(hwnd)
+            if not any(rgb_buf) or is_client_area_all_black_rgb(
+                rgb_buf,
+                w,
+                h,
+                client_offset=geom_pre["client_offset"],
+                client_size=geom_pre["client_size"],
+            ):
                 if bool(u32.PrintWindow(h_arg, mem_dc, 0)):
                     pw_ok = True
                     gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
-                    rgb_buf = bgra_to_rgb_packed(buf.raw, w, h)
-            if not any(rgb_buf):
+                    cand_rgb = bgra_to_rgb_packed(buf.raw, w, h)
+                    if any(cand_rgb) and not is_client_area_all_black_rgb(
+                        cand_rgb,
+                        w,
+                        h,
+                        client_offset=geom_pre["client_offset"],
+                        client_size=geom_pre["client_size"],
+                    ):
+                        rgb_buf = cand_rgb
+                    elif not any(rgb_buf) and any(cand_rgb):
+                        rgb_buf = cand_rgb
+            if not any(rgb_buf) or is_client_area_all_black_rgb(
+                rgb_buf,
+                w,
+                h,
+                client_offset=geom_pre["client_offset"],
+                client_size=geom_pre["client_size"],
+            ):
                 _send_int_msg_timeout_win32(int(hwnd), 0x0317, int(mem_dc), 0x1E, timeout_ms=250)
                 pw_ok = True
                 gdi32.GetDIBits(mem_dc, bmp, 0, h, buf, ctypes.byref(bmi), 0)
-                rgb_buf = bgra_to_rgb_packed(buf.raw, w, h)
+                cand_rgb2 = bgra_to_rgb_packed(buf.raw, w, h)
+                if any(cand_rgb2) and not is_client_area_all_black_rgb(
+                    cand_rgb2,
+                    w,
+                    h,
+                    client_offset=geom_pre["client_offset"],
+                    client_size=geom_pre["client_size"],
+                ):
+                    rgb_buf = cand_rgb2
+                elif not any(rgb_buf) and any(cand_rgb2):
+                    rgb_buf = cand_rgb2
         finally:
             gdi32.SelectObject(mem_dc, old_bmp)
             gdi32.DeleteObject(bmp)
             gdi32.DeleteDC(mem_dc)
             u32.ReleaseDC(h_arg, hwnd_dc)
 
-    # Check lock-screen (`Winlogon`) and all-zero pure black pixels BEFORE drawing grid overlay!
-    is_bad, is_locked, is_black = check_locked_or_black_rgb_frame(rgb_buf, desktop_name=desktop_name_override)
+    geom = _get_window_geometry_win32(hwnd)
+    # Check lock-screen (`Winlogon`), full-frame all-zero black, AND client-area all-zero black BEFORE grid overlay!
+    is_full_black = (len(rgb_buf) == 0) or (not any(rgb_buf))
+    is_bad, is_locked, is_black = check_locked_or_black_rgb_frame(
+        rgb_buf,
+        desktop_name=desktop_name_override,
+        width=w,
+        height=h,
+        client_offset=geom["client_offset"],
+        client_size=geom["client_size"],
+    )
     if is_bad:
-        reason_detail = "locked Winlogon desktop" if is_locked else "all-zero pure black frame"
+        client_only_black = bool(is_black and not is_full_black)
+        if is_locked:
+            reason_detail = "locked Winlogon desktop"
+        elif client_only_black:
+            reason_detail = "all-zero black client area after stripping top title bar"
+        else:
+            reason_detail = "all-zero pure black frame"
         return {
             "ok": False,
             "hwnd": int(hwnd),
@@ -2230,10 +2333,16 @@ def _capture_hwnd_printwindow_offscreen(
             "error_code": ERR_SCREEN_LOCKED_OR_BLACK_FRAME,
             "screen_locked": is_locked,
             "black_frame": is_black,
+            "client_area_black": bool(is_black),
+            "client_offset": geom["client_offset"],
             "captured_size": [w, h],
             "error": (
                 f"{ERR_SCREEN_LOCKED_OR_BLACK_FRAME}: Offscreen PrintWindow(2) capture for HWND {hwnd} "
                 f"(`{win_title}`) detected {reason_detail} ({w}x{h}); refusing to report a blank frame as ok=True."
+            ),
+            "hint": (
+                f"Client area of HWND {hwnd} (`{win_title}`) rendered all-zero black pixels (typical of GPU/DirectComposition/WebView2 "
+                f"surfaces under offscreen PrintWindow). Inspect semantic controls via {prefix}_cua_window(action='uia_tree', hwnd={hwnd})."
             ),
         }
 
@@ -2249,7 +2358,6 @@ def _capture_hwnd_printwindow_offscreen(
     else:
         raw_png_out = encode_rgb_png_stdlib(rgb_buf, w, h)
 
-    geom = _get_window_geometry_win32(hwnd)
     owned_dialogs = _enum_owned_dialogs_win32(int(hwnd), owner_pid=owner_pid)
     return {
         "ok": bool(pw_ok),
@@ -2883,6 +2991,9 @@ def _hit_test_child_hwnd_win32(
         screen_y = wt + int(wy)
 
         def _window_to_local_client_xy(h_wnd: int) -> Tuple[int, int]:
+            pt_sc = wintypes.POINT(screen_x, screen_y)
+            if u32.ScreenToClient(wintypes.HWND(h_wnd), ctypes.byref(pt_sc)):
+                return int(pt_sc.x), int(pt_sc.y)
             if int(h_wnd) == int(parent_hwnd):
                 return int(wx) - int(p_cli_x), int(wy) - int(p_cli_y)
             rc_w = wintypes.RECT()
@@ -2897,9 +3008,7 @@ def _hit_test_child_hwnd_win32(
                     off_x = max(0, (ww - cw) // 2)
                     off_y = max(0, wh - ch - off_x)
                 return screen_x - int(rc_w.left) - off_x, screen_y - int(rc_w.top) - off_y
-            pt_fb = wintypes.POINT(screen_x, screen_y)
-            u32.ScreenToClient(wintypes.HWND(h_wnd), ctypes.byref(pt_fb))
-            return int(pt_fb.x), int(pt_fb.y)
+            return screen_x, screen_y
 
         u32.GetClientRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
         u32.GetClientRect.restype = wintypes.BOOL
@@ -3515,9 +3624,9 @@ CUA_WINDOW_INPUT_SCHEMA: Dict[str, Any] = {
         "force_discard_unsaved": {"type": "boolean", "default": False, "description": "Explicitly confirm closing unsaved window"},
         "delivery_mode": {
             "type": "string",
-            "enum": ["background_zero_focus", "foreground_physical"],
+            "enum": ["background_zero_focus"],
             "default": "background_zero_focus",
-            "description": "Input delivery mode: background_zero_focus (PostMessageW/UIA, zero focus steal) or foreground_physical",
+            "description": "Input delivery mode: only background_zero_focus (non-activating PostMessageW/UIA, zero focus steal) is supported",
         },
         "caller": {"type": "string", "default": "", "description": "Optional caller identifier"},
     },
@@ -3688,6 +3797,19 @@ class CuaWindowPackPlugin:
                 "error": f"Unsupported action `{action}` for {eff_prefix}_cua_window (expected {', '.join(CUA_WINDOW_ACTIONS)}).",
             }
 
+        if eff_delivery_mode not in ("background_zero_focus", "foreground_physical"):
+            return {
+                "ok": False,
+                "pack": "cua",
+                "action": act,
+                "blocked_by_guardrail": True,
+                "error_code": "ERR_UNSUPPORTED_DELIVERY_MODE",
+                "error": (
+                    f"Unsupported delivery_mode `{delivery_mode}` for {eff_prefix}_cua_window: "
+                    "only `background_zero_focus` (non-activating background delivery) is supported."
+                ),
+            }
+
         if short_tier in ("L1", "L2"):
             return {
                 "ok": False,
@@ -3729,6 +3851,7 @@ class CuaWindowPackPlugin:
             doc["clipboard_unchanged"] = bool(clip_before == clip_after)
             doc["delta_clip"] = int(clip_after - clip_before)
             doc["delivery_mode"] = eff_delivery_mode
+            doc["effective_delivery_mode"] = "background_zero_focus"
             return doc
 
         enforce_l3_fence = bool(short_tier == "L3" or restrict_l3)

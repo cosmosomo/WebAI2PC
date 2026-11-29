@@ -49,7 +49,11 @@ from cosmos_mcp.core.config import (
     normalize_gateways_config,
 )
 from cosmos_mcp.core.fs_tx import atomic_write_json, safe_trash_file
-from cosmos_mcp.core.net_power import detect_configured_proxy
+from cosmos_mcp.core.net_power import (
+    build_proxy_opener,
+    detect_configured_proxy,
+    is_fake_ip_address,
+)
 from cosmos_mcp.core.proc import (
     CREATE_NO_WINDOW,
     OwnedJobHandle,
@@ -334,21 +338,17 @@ def _build_url_opener(
     target_host: str = "",
     *,
     https_only: bool = False,
+    explicit_proxy: str = "",
 ) -> urllib.request.OpenerDirector:
-    handlers: List[Any] = []
+    extra: List[Any] = [_HttpsOnlyRedirectHandler()] if https_only else []
     if use_proxy:
-        proxy = detect_configured_proxy("https", target_host=target_host)
+        proxy = (explicit_proxy or "").strip() or detect_configured_proxy("https", target_host=target_host)
         if proxy:
             p_norm = proxy if "://" in proxy else f"http://{proxy}"
-            if p_norm.lower().startswith(("http://", "https://")):
-                handlers.append(urllib.request.ProxyHandler({"http": p_norm, "https": p_norm}))
-            else:
-                handlers.append(urllib.request.ProxyHandler({}))
-    else:
-        handlers.append(urllib.request.ProxyHandler({}))
-    if https_only:
-        handlers.append(_HttpsOnlyRedirectHandler())
-    return urllib.request.build_opener(*handlers)
+            if p_norm.lower().startswith(("http://", "https://", "socks5://", "socks5h://", "socks://")):
+                return build_proxy_opener(p_norm, extra_handlers=extra)
+            return urllib.request.build_opener(urllib.request.ProxyHandler({}), *extra)
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), *extra)
 
 
 def ensure_cloudflared_binary(
@@ -573,11 +573,21 @@ def probe_doh_hostname_resolved(
         return False, ""
 
     try:
-        import socket
-
         infos = socket.getaddrinfo(clean_host, 443, type=socket.SOCK_STREAM)
         if infos:
-            return True, "system_dns"
+            saw_real_ip = False
+            saw_fake_ip = False
+            for info in infos:
+                raw_addr = str(info[4][0]).split("%", 1)[0]
+                with contextlib.suppress(ValueError):
+                    ip_obj = ipaddress.ip_address(raw_addr)
+                    if is_fake_ip_address(ip_obj):
+                        saw_fake_ip = True
+                    elif not ip_obj.is_unspecified:
+                        saw_real_ip = True
+            # Never treat Clash/Sing-box `198.18.0.0/15` Fake-IP synthetic response as authoritative DNS propagation
+            if saw_real_ip and not saw_fake_ip:
+                return True, "system_dns"
     except Exception:
         pass
 
@@ -585,19 +595,61 @@ def probe_doh_hostname_resolved(
     for ep in doh_endpoints:
         q = urlencode({"name": clean_host, "type": "A"})
         sep = "&" if "?" in ep else "?"
+        ep_url = f"{ep}{sep}{q}"
+        ep_host = (urlsplit(ep_url).hostname or "").strip().lower()
         req = urllib.request.Request(
-            f"{ep}{sep}{q}",
+            ep_url,
             headers={"Accept": "application/dns-json", "User-Agent": "Cosmos-MCP/1.0"},
         )
-        try:
-            if opener is not None:
+        raw: Optional[bytes] = None
+        if opener is not None:
+            try:
                 raw = opener(req, timeout_sec)
-            else:
-                with direct_opener.open(req, timeout=timeout_sec) as resp:
-                    raw = resp.read()
+                if isinstance(raw, (bytes, bytearray)) and len(raw) > 65536:
+                    raw = bytes(raw[:65536])
+            except Exception:
+                continue
+        else:
+            cand_openers: List[urllib.request.OpenerDirector] = []
+            if detect_configured_proxy("https", target_host=ep_host):
+                with contextlib.suppress(Exception):
+                    cand_openers.append(_build_url_opener(use_proxy=True, target_host=ep_host))
+            cand_openers.append(direct_opener)
+            for cand_op in cand_openers:
+                fresh_req = urllib.request.Request(
+                    ep_url,
+                    headers={"Accept": "application/dns-json", "User-Agent": "Cosmos-MCP/1.0"},
+                )
+                try:
+                    with cand_op.open(fresh_req, timeout=timeout_sec) as resp:
+                        raw = resp.read(65536)
+                    break
+                except Exception:
+                    continue
+        if not raw:
+            continue
+        try:
             doc = json.loads(raw.decode("utf-8", errors="replace"))
             if isinstance(doc, dict) and int(doc.get("Status", -1)) == 0 and doc.get("Answer"):
-                return True, ep
+                answers = doc.get("Answer")
+                if isinstance(answers, list):
+                    non_fake_answer = False
+                    for ans in answers:
+                        if not isinstance(ans, dict):
+                            continue
+                        a_data = str(ans.get("data") or "").strip()
+                        if not a_data:
+                            continue
+                        try:
+                            ans_ip = ipaddress.ip_address(a_data.split("%", 1)[0])
+                            if not is_fake_ip_address(ans_ip):
+                                non_fake_answer = True
+                                break
+                        except ValueError:
+                            non_fake_answer = True
+                            break
+                    if non_fake_answer:
+                        return True, ep
         except Exception:
             continue
     return False, ""
@@ -1346,8 +1398,17 @@ def ensure_srvus_ssh_keypair(state_root: Path, prefix: str = "pc") -> Tuple[Path
 
 
 _SSH_PROXY_BRIDGE_PY = r'''"""Stdlib HTTP CONNECT & SOCKS5 `ProxyCommand` stdio bridge for OpenSSH."""
-import base64, os, socket, struct, sys, threading
+import base64, ipaddress, os, socket, struct, sys, threading
 from urllib.parse import unquote, urlsplit
+
+def _recv_exact(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        ch = sock.recv(n - len(buf))
+        if not ch:
+            raise ConnectionError("EOF while reading proxy handshake")
+        buf.extend(ch)
+    return bytes(buf)
 
 def _pump(rd, wr, sock_ref=None):
     try:
@@ -1381,37 +1442,51 @@ def main():
     scheme = (u.scheme or "http").lower()
     p_host = u.hostname or "127.0.0.1"
     p_port = int(u.port or (1080 if "socks" in scheme else 8080))
-    user = unquote(u.username) if u.username else ""
-    pw = unquote(u.password) if u.password else ""
+    user = unquote(u.username) if u.username is not None else ""
+    pw = unquote(u.password) if u.password is not None else ""
 
     sock = socket.create_connection((p_host, p_port), timeout=3.5)
     if "socks" in scheme:
-        if user:
+        ub, pb = user.encode("utf-8"), pw.encode("utf-8")
+        if len(ub) > 255 or len(pb) > 255:
+            raise ValueError("SOCKS5 RFC 1929 username or password exceeds 255 bytes")
+        if ub or pb:
             sock.sendall(b"\x05\x02\x00\x02")
         else:
             sock.sendall(b"\x05\x01\x00")
-        ver, method = sock.recv(2)
+        ver, method = _recv_exact(sock, 2)
         if ver != 5 or method == 0xFF:
             raise RuntimeError("SOCKS5 greeting rejected")
         if method == 0x02:
-            ub, pb = user.encode("utf-8"), pw.encode("utf-8")
             sock.sendall(b"\x01" + bytes([len(ub)]) + ub + bytes([len(pb)]) + pb)
-            av, st = sock.recv(2)
+            av, st = _recv_exact(sock, 2)
             if st != 0:
                 raise RuntimeError("SOCKS5 auth failed")
-        hb = dst_host.encode("idna")
-        sock.sendall(b"\x05\x01\x00\x03" + bytes([len(hb)]) + hb + struct.pack("!H", dst_port))
-        rep = sock.recv(4)
-        if len(rep) < 4 or rep[1] != 0:
+        elif method != 0x00:
+            raise RuntimeError(f"Unsupported SOCKS5 auth method: 0x{method:02x}")
+        clean_dst = dst_host.strip("[]")
+        try:
+            ip_obj = ipaddress.ip_address(clean_dst.split("%", 1)[0])
+            addr_part = (b"\x01" + ip_obj.packed) if ip_obj.version == 4 else (b"\x04" + ip_obj.packed)
+        except ValueError:
+            hb = clean_dst.encode("idna")
+            if len(hb) > 255:
+                raise ValueError("SOCKS5 domain exceeds 255 bytes")
+            addr_part = b"\x03" + bytes([len(hb)]) + hb
+        sock.sendall(b"\x05\x01\x00" + addr_part + struct.pack("!H", dst_port))
+        rep = _recv_exact(sock, 4)
+        if rep[0] != 5 or rep[1] != 0:
             raise RuntimeError("SOCKS5 CONNECT failed")
         atyp = rep[3]
         if atyp == 1:
-            sock.recv(6)
+            _recv_exact(sock, 6)
         elif atyp == 3:
-            ln = sock.recv(1)[0]
-            sock.recv(ln + 2)
+            ln = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, ln + 2)
         elif atyp == 4:
-            sock.recv(18)
+            _recv_exact(sock, 18)
+        else:
+            raise RuntimeError(f"Unknown SOCKS5 reply ATYP: 0x{atyp:02x}")
     else:
         safe_dst = dst_host.replace("\r", "").replace("\n", "").replace("\x00", "")
         hdrs = [f"CONNECT {safe_dst}:{dst_port} HTTP/1.1", f"Host: {safe_dst}:{dst_port}"]
@@ -1568,16 +1643,31 @@ def _validate_ssh_target_spec(raw_target: str, *, label: str = "ssh_target") -> 
 
 class _LocalTunnelIngressShim:
     """Loopback `127.0.0.1:0` HTTP guard shim preventing raw TCP reverse tunnels (`ssh -R` / `cloudflared`)
-    from spoofing pure local browser loopback (`Host: 127.0.0.1:<port>`) or reaching `/api/studio/*`.
+    from spoofing pure local browser loopback (`Host: 127.0.0.1:<port>`), reaching `/api/studio/*`,
+    or exhausting local threads via slow/idle connection floods.
     """
 
-    def __init__(self, target_port: int, *, public_host_getter: Optional[Callable[[], str]] = None) -> None:
+    MAX_CONCURRENT_CONNS: int = 64
+    HEADER_READ_TIMEOUT_SEC: float = 10.0
+
+    def __init__(
+        self,
+        target_port: int,
+        *,
+        public_host_getter: Optional[Callable[[], str]] = None,
+        max_concurrent_conns: Optional[int] = None,
+        header_timeout_sec: Optional[float] = None,
+    ) -> None:
         self.target_port = int(target_port)
         self._public_host_getter = public_host_getter
+        self.max_concurrent_conns = max(1, int(max_concurrent_conns if max_concurrent_conns is not None else self.MAX_CONCURRENT_CONNS))
+        self.header_timeout_sec = max(0.05, float(header_timeout_sec if header_timeout_sec is not None else self.HEADER_READ_TIMEOUT_SEC))
+        self._conn_sem = threading.BoundedSemaphore(self.max_concurrent_conns)
         self._srv_sock: Optional[socket.socket] = None
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.listen_port: int = 0
+        self.rejected_over_limit: int = 0
 
     def start(self) -> int:
         if self._srv_sock is not None and self.listen_port > 0:
@@ -1586,7 +1676,7 @@ class _LocalTunnelIngressShim:
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         srv.bind(("127.0.0.1", 0))
-        srv.listen(64)
+        srv.listen(min(128, max(64, self.max_concurrent_conns)))
         srv.settimeout(0.5)
         self._srv_sock = srv
         self.listen_port = int(srv.getsockname()[1])
@@ -1615,7 +1705,18 @@ class _LocalTunnelIngressShim:
                 continue
             except OSError:
                 break
-            threading.Thread(target=self._handle_conn, args=(cli,), daemon=True).start()
+            if not self._conn_sem.acquire(blocking=False):
+                self.rejected_over_limit += 1
+                with contextlib.suppress(OSError):
+                    cli.close()
+                continue
+            try:
+                threading.Thread(target=self._handle_conn, args=(cli,), daemon=True).start()
+            except Exception:
+                with contextlib.suppress(ValueError):
+                    self._conn_sem.release()
+                with contextlib.suppress(OSError):
+                    cli.close()
 
     @staticmethod
     def _is_blocked_admin_target(raw_target: str) -> bool:
@@ -1635,9 +1736,13 @@ class _LocalTunnelIngressShim:
     def _handle_conn(self, cli: socket.socket) -> None:
         up: Optional[socket.socket] = None
         try:
-            cli.settimeout(15.0)
+            hdr_deadline = time.monotonic() + self.header_timeout_sec
             head_buf = b""
             while b"\r\n\r\n" not in head_buf and len(head_buf) < 65536:
+                rem = hdr_deadline - time.monotonic()
+                if rem <= 0:
+                    return
+                cli.settimeout(rem)
                 chunk = cli.recv(8192)
                 if not chunk:
                     return
@@ -1732,6 +1837,8 @@ class _LocalTunnelIngressShim:
                     up.close()
             with contextlib.suppress(OSError):
                 cli.close()
+            with contextlib.suppress(ValueError):
+                self._conn_sem.release()
 
 
 class SrvUsSshTunnelSupervisor:
@@ -1989,11 +2096,24 @@ class SrvUsSshTunnelSupervisor:
                     if (self._popen_factory is subprocess.Popen and isinstance(ssh_pid, int) and ssh_pid > 0)
                     else None
                 )
+                abort_spawned = False
                 with self._lock:
                     if self._job_handle is not None:
                         self._job_handle.close()
-                    self._proc = proc
-                    self._job_handle = job_h
+                    if self._stop_event.is_set():
+                        abort_spawned = True
+                    else:
+                        self._proc = proc
+                        self._job_handle = job_h
+                if abort_spawned:
+                    if job_h is not None:
+                        job_h.close()
+                    for _kill_attr in ("terminate", "kill"):
+                        _fn = getattr(proc, _kill_attr, None)
+                        if callable(_fn):
+                            with contextlib.suppress(Exception):
+                                _fn()
+                    break
 
                 if proc.stdout is not None:
                     _rotate_tunnel_log_if_needed(log_file)
@@ -2048,12 +2168,26 @@ class SrvUsSshTunnelSupervisor:
             backoff = min(20.0, max(0.8, backoff * 1.7))
 
     def start(self, wait_url_timeout_sec: float = 4.0) -> str:
-        if self._thread is not None and self._thread.is_alive() and self.public_url:
+        eff_wait = max(0.05, float(wait_url_timeout_sec)) if wait_url_timeout_sec > 0 else 0.0
+        if self._thread is not None and self._thread.is_alive() and not self._stop_event.is_set():
+            if self.public_url:
+                return self.public_url
+            if eff_wait > 0:
+                deadline_existing = time.monotonic() + eff_wait
+                while (
+                    not self._url_ready_event.is_set()
+                    and not self._fast_fail_event.is_set()
+                    and not self._stop_event.is_set()
+                    and self._thread.is_alive()
+                ):
+                    rem_ex = deadline_existing - time.monotonic()
+                    if rem_ex <= 0:
+                        break
+                    self._url_ready_event.wait(timeout=min(0.05, rem_ex))
             return self.public_url
         if self._thread is not None and self._thread.is_alive():
-            self.stop(timeout_sec=0.5)
+            self.stop(timeout_sec=0.15)
 
-        eff_wait = max(0.05, float(wait_url_timeout_sec)) if wait_url_timeout_sec > 0 else 0.0
         self._startup_budget_sec = eff_wait if eff_wait > 0 else 4.0
         self.public_url = ""
         self.last_error = ""
@@ -2067,17 +2201,33 @@ class SrvUsSshTunnelSupervisor:
 
         if eff_wait > 0:
             deadline = time.monotonic() + eff_wait
-            while not self._url_ready_event.is_set() and not self._fast_fail_event.is_set():
+            while (
+                not self._url_ready_event.is_set()
+                and not self._fast_fail_event.is_set()
+                and not self._stop_event.is_set()
+            ):
                 rem = deadline - time.monotonic()
                 if rem <= 0:
                     break
                 self._url_ready_event.wait(timeout=min(0.05, rem))
 
         if not self.public_url:
+            if (
+                not self._stop_event.is_set()
+                and not self._fast_fail_event.is_set()
+                and self._thread is not None
+                and self._thread.is_alive()
+            ):
+                # Slow network / proxy handshake still in progress: do NOT suicide `ssh`;
+                # keep `_run_loop` alive in background so URL hot-refreshes once handshake completes.
+                with self._lock:
+                    if not self.last_error:
+                        self.last_error = f"srv.us SSH tunnel still handshaking after {eff_wait:.1f}s"
+                return ""
             with self._lock:
                 if not self.last_error:
                     self.last_error = f"srv.us SSH tunnel timed out after {eff_wait:.1f}s"
-            self.stop(timeout_sec=0.4)
+            self.stop(timeout_sec=0.15)
             return ""
         return self.public_url
 
@@ -2113,6 +2263,7 @@ class SrvUsSshTunnelSupervisor:
 
     def stop(self, timeout_sec: float = 5.0) -> None:
         self._stop_event.set()
+        self._url_ready_event.set()
         with self._lock:
             proc = self._proc
             self._proc = None
@@ -2124,18 +2275,27 @@ class SrvUsSshTunnelSupervisor:
             shim.stop()
         if proc is not None:
             pid = getattr(proc, "pid", None)
+            stdout_obj = getattr(proc, "stdout", None)
+            if stdout_obj is not None and hasattr(stdout_obj, "close"):
+                with contextlib.suppress(Exception):
+                    stdout_obj.close()
+            term_budget = min(0.08, max(0.02, float(timeout_sec) * 0.25))
             try:
                 term_fn = getattr(proc, "terminate", None)
                 if callable(term_fn):
                     term_fn()
                 wait_fn = getattr(proc, "wait", None)
                 if callable(wait_fn):
-                    wait_fn(timeout=min(0.4, max(0.1, float(timeout_sec) * 0.5)))
+                    wait_fn(timeout=term_budget)
             except Exception:
                 kill_fn = getattr(proc, "kill", None)
                 if callable(kill_fn):
                     with contextlib.suppress(Exception):
                         kill_fn()
+                wait_fn2 = getattr(proc, "wait", None)
+                if callable(wait_fn2):
+                    with contextlib.suppress(Exception):
+                        wait_fn2(timeout=0.05)
                 if (
                     self._popen_factory is subprocess.Popen
                     and isinstance(pid, int)
@@ -2143,14 +2303,16 @@ class SrvUsSshTunnelSupervisor:
                     and is_raw_pid_alive(pid)
                 ):
                     terminate_verified_pid_tree(pid, expected_create_token=None)
-            stdout_obj = getattr(proc, "stdout", None)
-            if stdout_obj is not None and hasattr(stdout_obj, "close"):
-                with contextlib.suppress(Exception):
-                    stdout_obj.close()
+            poll_after = getattr(proc, "poll", None)
+            if callable(poll_after) and poll_after() is None:
+                kill_fn2 = getattr(proc, "kill", None)
+                if callable(kill_fn2):
+                    with contextlib.suppress(Exception):
+                        kill_fn2()
         if job_h is not None:
             job_h.close()
         if self._thread is not None and self._thread.is_alive() and threading.current_thread() is not self._thread:
-            self._thread.join(timeout=timeout_sec)
+            self._thread.join(timeout=min(0.10, max(0.02, float(timeout_sec))))
 
 
 # ---------------------------------------------------------------------------
@@ -2257,13 +2419,11 @@ def probe_public_healthz_end_to_end(
             openers_to_try: List[urllib.request.OpenerDirector] = []
             if host_low not in ("127.0.0.1", "::1", "localhost"):
                 sys_proxy = detect_configured_proxy(parsed_pb.scheme or "https", target_host=host_low)
-                if sys_proxy and sys_proxy.lower().startswith(("http://", "https://")):
-                    openers_to_try.append(
-                        urllib.request.build_opener(
-                            urllib.request.ProxyHandler({"http": sys_proxy, "https": sys_proxy}),
-                            https_handler,
-                        )
-                    )
+                if sys_proxy:
+                    p_norm = sys_proxy if "://" in sys_proxy else f"http://{sys_proxy}"
+                    if p_norm.lower().startswith(("http://", "https://", "socks5://", "socks5h://", "socks://")):
+                        with contextlib.suppress(Exception):
+                            openers_to_try.append(build_proxy_opener(p_norm, ssl_context=ctx))
             openers_to_try.append(urllib.request.build_opener(urllib.request.ProxyHandler({}), https_handler))
             last_ue: Optional[Exception] = None
             proxy_gateway_http_err: Optional[HTTPError] = None
@@ -2284,7 +2444,7 @@ def probe_public_healthz_end_to_end(
                 try:
                     with op_cand.open(fresh_req, timeout=per_try_timeout) as resp:
                         code = int(getattr(resp, "status", 200))
-                        raw = resp.read()
+                        raw = resp.read(65536)
                     last_ue = None
                     proxy_gateway_http_err = None
                     break
