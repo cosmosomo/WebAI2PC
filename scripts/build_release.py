@@ -106,13 +106,18 @@ REQUIRED_EMBED_PACKAGES: Tuple[str, ...] = (
     "websockets",
     "PIL",
     "openpyxl",
-    "docx",
-    "pptx",
     "pypdf",
+    "pypdfium2",
+    "resvg_py",
+    "tinytag",
 )
 
 _EMBED_REDUNDANT_SP_PREFIXES: Tuple[str, ...] = (
     "pywin32",
+    "lxml",
+    "python_docx",
+    "python_pptx",
+    "xlsxwriter",
 )
 _EMBED_REDUNDANT_SP_EXACT: frozenset[str] = frozenset(
     {
@@ -127,6 +132,8 @@ _EMBED_REDUNDANT_SP_EXACT: frozenset[str] = frozenset(
         "win32comext",
         "pythoncom.py",
         "pywin32.chm",
+        "docx",
+        "pptx",
     }
 )
 
@@ -1215,10 +1222,17 @@ def run_release_checks(
         ):
             errors.append("Release ZIP contains `python-embed/` without `python-embed/python.exe` (or `bin/python3`)")
         if not has_bundled_wheels:
+            low_zip_names = {n.lower() for n in zip_name_set}
             for req_pkg in REQUIRED_EMBED_PACKAGES:
-                pkg_init = f"python-embed/Lib/site-packages/{req_pkg}/__init__.py"
-                pkg_mod = f"python-embed/Lib/site-packages/{req_pkg}.py"
-                if pkg_init not in zip_name_set and pkg_mod not in zip_name_set:
+                pkg_low = req_pkg.lower()
+                pkg_init = f"python-embed/lib/site-packages/{pkg_low}/__init__.py"
+                pkg_mod = f"python-embed/lib/site-packages/{pkg_low}.py"
+                has_native_ext = any(
+                    nm.startswith(f"python-embed/lib/site-packages/{pkg_low}.")
+                    and nm.endswith((".pyd", ".so"))
+                    for nm in low_zip_names
+                )
+                if pkg_init not in low_zip_names and pkg_mod not in low_zip_names and not has_native_ext:
                     errors.append(
                         f"Embedded Python `win64-full` archive is missing required package `{req_pkg}` under `python-embed/Lib/site-packages/`"
                     )

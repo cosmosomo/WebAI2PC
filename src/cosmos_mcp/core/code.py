@@ -27,10 +27,13 @@ from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 from cosmos_mcp.core.fs_io import (
     CREATE_NO_WINDOW,
     MAX_DEFAULT_READ_BYTES,
+    UTF16_BE_BOM,
+    UTF16_LE_BOM,
     atomic_validate_and_replace,
     auto_check_syntax,
     check_office_or_os_file_lock,
     detect_and_decode_bytes,
+    detect_known_binary_magic,
     encode_with_detected_encoding,
     preserve_line_endings_for_edit,
     split_lines_exact_nl,
@@ -724,6 +727,9 @@ def check_struct_field_naming_consistency(path_str: str, content: str) -> List[D
     return diags
 
 
+MAX_CODE_OUTLINE_BYTES: int = 4 * 1024 * 1024
+
+
 def extract_outline(path: Union[Path, str], *, guard: Optional[WorkspaceGuard] = None) -> Dict[str, Any]:
     g = _default_guard(guard)
     r_info = heal_and_resolve_path(str(path), g, mode="read", must_exist=True, tool_name="code_outline")
@@ -734,9 +740,57 @@ def extract_outline(path: Union[Path, str], *, guard: Optional[WorkspaceGuard] =
         return {"ok": False, "path": str(fp), "error": f"Expected a file path for code_outline, got directory: {fp}"}
     if is_link_or_junction(fp):
         return {"ok": False, "path": str(fp), "error": f"Refusing symlink or junction file: {fp}"}
+    try:
+        st_size = fp.stat().st_size
+    except OSError as exc:
+        return {"ok": False, "path": str(fp), "error": f"{type(exc).__name__}: {exc}"}
+    if st_size > MAX_CODE_OUTLINE_BYTES:
+        return {
+            "ok": False,
+            "error_code": "ERR_NOT_TEXT_SOURCE_FILE",
+            "path": str(fp),
+            "total_bytes": st_size,
+            "error": (
+                f"[ERR_NOT_TEXT_SOURCE_FILE]: File `{fp.name}` ({st_size} bytes) exceeds 4 MiB code outline limit."
+            ),
+        }
+    try:
+        with fp.open("rb") as fh:
+            head = fh.read(4096)
+    except OSError as exc:
+        lk = check_office_or_os_file_lock(fp, exc=exc, for_write=False)
+        if lk is not None:
+            return lk
+        return {"ok": False, "path": str(fp), "error": f"{type(exc).__name__}: {exc}"}
+    magic_hit = detect_known_binary_magic(head, suffix=fp.suffix)
+    if magic_hit is not None:
+        return {
+            "ok": False,
+            "error_code": "ERR_NOT_TEXT_SOURCE_FILE",
+            "is_binary": True,
+            "mime_type": magic_hit[0],
+            "detected_format": magic_hit[1],
+            "path": str(fp),
+            "total_bytes": st_size,
+            "error": (
+                f"[ERR_NOT_TEXT_SOURCE_FILE]: Binary file `{fp.name}` ({magic_hit[0]}) cannot be outlined as source code."
+            ),
+        }
     raw_bytes = fp.read_bytes()
     sha = hashlib.sha256(raw_bytes).hexdigest().lower()
     content, enc_tag = detect_and_decode_bytes(raw_bytes, strict_for_edit=False)
+    if enc_tag == "binary" or (
+        b"\x00" in head and not head.startswith((UTF16_LE_BOM, UTF16_BE_BOM)) and enc_tag not in ("utf-16-le", "utf-16-be")
+    ):
+        return {
+            "ok": False,
+            "error_code": "ERR_NOT_TEXT_SOURCE_FILE",
+            "is_binary": True,
+            "path": str(fp),
+            "total_bytes": len(raw_bytes),
+            "sha256": sha,
+            "error": f"[ERR_NOT_TEXT_SOURCE_FILE]: File `{fp.name}` contains binary bytes and is not a text source file.",
+        }
     lines = content.splitlines()
     symbols = extract_symbols_from_text(content, str(fp))
     out: Dict[str, Any] = {

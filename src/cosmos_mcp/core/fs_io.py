@@ -38,6 +38,7 @@ import tempfile
 import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
+import unicodedata
 import zlib
 
 try:
@@ -81,10 +82,166 @@ IMAGE_EXTENSIONS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp", 
 MAX_RAW_IMAGE_BYTES: int = 2 * 1024 * 1024
 MAX_IMAGE_HEADER_SCAN_BYTES: int = 512 * 1024
 
+BINARY_WRITE_GUARD_EXTS: frozenset[str] = frozenset(
+    {
+        ".pdf",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".png",
+        ".jpg",
+        ".jpeg",
+        ".webp",
+        ".gif",
+        ".mp3",
+        ".wav",
+        ".mp4",
+    }
+)
+
 
 # ---------------------------------------------------------------------------
-# 1. Multi-Encoding Detection & Round-Trip Encoding
+# 1. Binary Magic Detection & Multi-Encoding Detection
 # ---------------------------------------------------------------------------
+
+
+def detect_known_binary_magic(head: bytes, suffix: str = "") -> Optional[Tuple[str, str]]:
+    """Identify binary container `(mime_type, format_tag)` from file magic bytes using pure stdlib."""
+    if not head:
+        return None
+    sfx = (suffix or "").strip().lower()
+    if sfx and not sfx.startswith("."):
+        sfx = f".{sfx}"
+    n = len(head)
+
+    if n >= 5 and head.startswith(b"%PDF-"):
+        return ("application/pdf", "pdf")
+
+    if n >= 4 and head.startswith((b"PK\x03\x04", b"PK\x05\x06", b"PK\x07\x08")):
+        if sfx == ".docx":
+            return ("application/vnd.openxmlformats-officedocument.wordprocessingml.document", "docx")
+        if sfx == ".xlsx":
+            return ("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", "xlsx")
+        if sfx == ".pptx":
+            return ("application/vnd.openxmlformats-officedocument.presentationml.presentation", "pptx")
+        return ("application/zip", "zip")
+
+    if n >= 4 and head.startswith(b"\xd0\xcf\x11\xe0"):
+        if sfx == ".doc":
+            return ("application/msword", "doc")
+        if sfx == ".xls":
+            return ("application/vnd.ms-excel", "xls")
+        if sfx == ".ppt":
+            return ("application/vnd.ms-powerpoint", "ppt")
+        return ("application/x-ole-storage", "ole2")
+
+    if n >= 8 and head.startswith(b"\x89PNG\r\n\x1a\n"):
+        if b"acTL" in head[:128] or sfx == ".apng":
+            return ("image/apng", "apng")
+        return ("image/png", "png")
+
+    if n >= 3 and head.startswith(b"\xff\xd8\xff"):
+        return ("image/jpeg", "jpeg")
+
+    if n >= 6 and head.startswith((b"GIF87a", b"GIF89a")):
+        return ("image/gif", "gif")
+
+    if n >= 12 and head[:4] == b"RIFF":
+        sub = head[8:12]
+        if sub == b"WAVE":
+            return ("audio/wav", "wav")
+        if sub == b"AVI ":
+            return ("video/x-msvideo", "avi")
+        if sub == b"WEBP":
+            return ("image/webp", "webp")
+
+    if n >= 22 and head[:2] == b"BM" and head[6:10] == b"\x00\x00\x00\x00":
+        dib_sz = struct.unpack("<I", head[14:18])[0]
+        if dib_sz in (12, 16, 40, 52, 56, 64, 108, 124):
+            return ("image/bmp", "bmp")
+
+    if n >= 4 and head.startswith((b"II*\x00", b"MM\x00*")):
+        return ("image/tiff", "tiff")
+
+    if n >= 6 and head.startswith(b"\x00\x00\x01\x00"):
+        ico_cnt = int.from_bytes(head[4:6], "little")
+        if 1 <= ico_cnt <= 256:
+            return ("image/x-icon", "ico")
+
+    if n >= 10 and head[:3] == b"ID3" and head[3] <= 10 and head[4] <= 10 and all(b < 0x80 for b in head[6:10]):
+        return ("audio/mpeg", "mp3")
+
+    if n >= 4 and head[0] == 0xFF and (head[1] & 0xE0) == 0xE0:
+        ver_bits = (head[1] >> 3) & 0x03
+        layer_bits = (head[1] >> 1) & 0x03
+        if layer_bits == 0 and ver_bits in (2, 3) and ((head[2] >> 2) & 0x0F) < 13:
+            return ("audio/aac", "aac")
+        if ver_bits != 1 and layer_bits in (1, 2, 3):
+            br_idx = (head[2] >> 4) & 0x0F
+            sr_idx = (head[2] >> 2) & 0x03
+            if br_idx not in (0, 15) and sr_idx != 3:
+                return ("audio/mpeg", "mp3")
+
+    if n >= 4 and head.startswith(b"fLaC"):
+        return ("audio/flac", "flac")
+
+    if n >= 5 and head.startswith(b"OggS") and head[4] == 0:
+        if b"OpusHead" in head[:128] or sfx == ".opus":
+            return ("audio/opus", "opus")
+        return ("audio/ogg", "ogg")
+
+    if n >= 12 and head[4:8] == b"ftyp":
+        box_sz = int.from_bytes(head[:4], "big")
+        if box_sz == 1 or 8 <= box_sz <= 4096:
+            brand = head[8:12]
+            compat = head[16 : min(n, 64)]
+            if brand in (b"avif", b"avis") or b"avif" in compat:
+                return ("image/avif", "avif")
+            if brand in (b"heic", b"heix", b"heim", b"heis"):
+                return ("image/heic", "heic")
+            if brand in (b"mif1", b"msf1", b"hevc", b"hevx") and sfx not in (".mp4", ".m4a", ".mov"):
+                if sfx == ".heic":
+                    return ("image/heic", "heic")
+                return ("image/heif", "heif")
+            if brand in (b"M4A ", b"M4B ") or sfx == ".m4a":
+                return ("audio/mp4", "m4a")
+            if brand == b"qt  " or sfx == ".mov":
+                return ("video/quicktime", "mov")
+            return ("video/mp4", "mp4")
+
+    if n >= 4 and head.startswith(b"\x1a\x45\xdf\xa3"):
+        if b"webm" in head[:128].lower() or sfx == ".webm":
+            return ("video/webm", "webm")
+        return ("video/x-matroska", "mkv")
+
+    if n >= 16 and head.startswith(b"SQLite format 3\x00"):
+        return ("application/vnd.sqlite3", "sqlite3")
+
+    if n >= 4 and head.startswith(b"\x7fELF"):
+        return ("application/x-elf", "elf")
+
+    if n >= 4 and head[:2] == b"MZ" and (
+        b"\x00" in head[:64] or sfx in (".exe", ".dll", ".pyd", ".sys", ".scr", ".ocx")
+    ):
+        return ("application/vnd.microsoft.portable-executable", "pe")
+
+    if n >= 4 and head.startswith((b"\xfe\xed\xfa\xce", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xcf\xfa\xed\xfe")):
+        return ("application/x-mach-binary", "macho")
+    if n >= 8 and head[:4] == b"\xca\xfe\xba\xbe":
+        fat_cnt = int.from_bytes(head[4:8], "big")
+        if 1 <= fat_cnt <= 20:
+            return ("application/x-mach-binary", "macho")
+
+    if n >= 3 and head.startswith(b"\x1f\x8b\x08"):
+        return ("application/gzip", "gzip")
+    if n >= 4 and head.startswith(b"\x28\xb5\x2f\xfd"):
+        return ("application/zstd", "zstd")
+    if n >= 6 and head.startswith(b"7z\xbc\xaf\x27\x1c"):
+        return ("application/x-7z-compressed", "7z")
+    if n >= 7 and head.startswith((b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")):
+        return ("application/vnd.rar", "rar")
+
+    return None
 
 
 def _is_plausible_utf16_text(txt_cand: str) -> bool:
@@ -106,26 +263,105 @@ def _is_plausible_utf16_text(txt_cand: str) -> bool:
     return good >= max(1, int(len(sample) * 0.85))
 
 
+def _nonprintable_or_unassigned_ratio(txt: str, *, check_pua_unassigned: bool = True) -> float:
+    if not txt:
+        return 0.0
+    sample = txt[:16384]
+    bad = 0
+    for ch in sample:
+        cp = ord(ch)
+        if ch in ("\t", "\n", "\r", "\f", "\v", "\x1b"):
+            continue
+        if cp < 0x20 or (0x7F <= cp <= 0x9F) or cp == 0xFFFD:
+            bad += 1
+            continue
+        if check_pua_unassigned and unicodedata.category(ch) in ("Co", "Cn", "Cs"):
+            bad += 1
+    return bad / float(len(sample))
+
+
+def _looks_like_pseudo_gb18030_binary(raw_bytes: bytes, dec_gb: str) -> bool:
+    """Reject pseudo-GB18030 high-byte binary streams (control/PUA/unassigned >2% or dense 4-byte/GBK-ext noise)."""
+    if _nonprintable_or_unassigned_ratio(dec_gb, check_pua_unassigned=True) > 0.02:
+        return True
+    sample_b = raw_bytes[:8192]
+    if len(sample_b) < 16:
+        return False
+    # Walk raw GB18030 byte units to detect 4-byte linear mappings and rare non-GB2312 extension pairs
+    i = 0
+    n = len(sample_b)
+    units = 0
+    four_byte_units = 0
+    rare_ext_units = 0
+    while i < n:
+        b0 = sample_b[i]
+        if b0 < 0x80:
+            units += 1
+            i += 1
+            continue
+        if i + 3 < n and 0x81 <= b0 <= 0xFE and 0x30 <= sample_b[i + 1] <= 0x39 and 0x81 <= sample_b[i + 2] <= 0xFE and 0x30 <= sample_b[i + 3] <= 0x39:
+            units += 1
+            four_byte_units += 1
+            i += 4
+            continue
+        if i + 1 < n and 0x81 <= b0 <= 0xFE:
+            b1 = sample_b[i + 1]
+            units += 1
+            # Standard GB2312 punctuation/hanzi sits in lead 0xA1..0xF7 with trail 0xA1..0xFE
+            if b0 < 0xA1 or b0 > 0xF7 or b1 < 0xA1:
+                rare_ext_units += 1
+            i += 2
+            continue
+        i += 1
+    if units >= 8:
+        if four_byte_units / float(units) > 0.05:
+            return True
+        if rare_ext_units / float(units) > 0.45:
+            return True
+    return False
+
+
+def _reject_binary_decode(strict_for_edit: bool) -> Tuple[str, str]:
+    if strict_for_edit:
+        raise ValueError(
+            "File contains non-text binary or undecodable bytes (failed UTF-8, UTF-16, and GB18030 decoding); "
+            "refusing text modification to prevent silent character corruption."
+        )
+    return "", "binary"
+
+
 def detect_and_decode_bytes(raw_bytes: bytes, strict_for_edit: bool = False) -> Tuple[str, str]:
     """
     Auto-detect `utf-8-sig` (UTF-8-BOM), `utf-8`, `utf-16-le-bom`, `utf-16-be-bom`,
-    `utf-16-le`, `utf-16-be`, or `gb18030` without silent U+FFFD corruption.
+    `utf-16-le`, `utf-16-be`, or `gb18030` without silent U+FFFD or binary mojibake corruption.
+    Returns `("", "binary")` for non-text binary byte streams when `strict_for_edit=False`.
     """
     if not raw_bytes:
         return "", "utf-8"
+    if detect_known_binary_magic(raw_bytes[:64]) is not None:
+        return _reject_binary_decode(strict_for_edit)
+
     if raw_bytes.startswith(UTF8_BOM):
-        try:
-            return raw_bytes[len(UTF8_BOM) :].decode("utf-8"), "utf-8-sig"
-        except UnicodeDecodeError:
-            pass
+        body_u8 = raw_bytes[len(UTF8_BOM) :]
+        if b"\x00" not in body_u8[:8192]:
+            try:
+                dec_bom = body_u8.decode("utf-8")
+                if _nonprintable_or_unassigned_ratio(dec_bom, check_pua_unassigned=False) <= 0.02:
+                    return dec_bom, "utf-8-sig"
+            except UnicodeDecodeError:
+                pass
     if raw_bytes.startswith(UTF16_LE_BOM):
         try:
-            return raw_bytes[len(UTF16_LE_BOM) :].decode("utf-16-le"), "utf-16-le-bom"
+            dec_u16le = raw_bytes[len(UTF16_LE_BOM) :].decode("utf-16-le")
+            if "\x00" not in dec_u16le[:4096] and _nonprintable_or_unassigned_ratio(dec_u16le) <= 0.05:
+                return dec_u16le, "utf-16-le-bom"
         except UnicodeDecodeError:
             pass
     if raw_bytes.startswith(UTF16_BE_BOM):
         try:
-            return raw_bytes[len(UTF16_BE_BOM) :].decode("utf-16-be"), "utf-16-be-bom"
+            dec_u16be = raw_bytes[len(UTF16_BE_BOM) :].decode("utf-16-be")
+            if "\x00" not in dec_u16be[:4096] and _nonprintable_or_unassigned_ratio(dec_u16be) <= 0.05:
+                return dec_u16be, "utf-16-be-bom"
         except UnicodeDecodeError:
             pass
 
@@ -133,7 +369,10 @@ def detect_and_decode_bytes(raw_bytes: bytes, strict_for_edit: bool = False) -> 
     has_nul_head = b"\x00" in raw_bytes[:8192]
     if not has_nul_head:
         try:
-            return raw_bytes.decode("utf-8"), "utf-8"
+            dec_u8 = raw_bytes.decode("utf-8")
+            if _nonprintable_or_unassigned_ratio(dec_u8, check_pua_unassigned=False) <= 0.02:
+                return dec_u8, "utf-8"
+            return _reject_binary_decode(strict_for_edit)
         except UnicodeDecodeError:
             pass
 
@@ -162,18 +401,25 @@ def detect_and_decode_bytes(raw_bytes: bytes, strict_for_edit: bool = False) -> 
             except UnicodeDecodeError:
                 pass
 
-    if not has_nul_head:
-        try:
-            return raw_bytes.decode("gb18030"), "gb18030"
-        except UnicodeDecodeError:
-            pass
+    # NUL byte in first 8192 bytes that failed plausible UTF-16 check is strictly binary
+    if has_nul_head:
+        return _reject_binary_decode(strict_for_edit)
+
+    try:
+        dec_gb = raw_bytes.decode("gb18030")
+        if not _looks_like_pseudo_gb18030_binary(raw_bytes, dec_gb):
+            return dec_gb, "gb18030"
+        return _reject_binary_decode(strict_for_edit)
+    except UnicodeDecodeError:
+        pass
 
     if strict_for_edit:
-        raise ValueError(
-            "File contains non-text binary or undecodable bytes (failed UTF-8, UTF-16, and GB18030 decoding); "
-            "refusing text modification to prevent silent character corruption."
-        )
-    return raw_bytes.decode("utf-8", errors="replace"), "binary-fallback"
+        return _reject_binary_decode(True)
+
+    fb = raw_bytes.decode("utf-8", errors="replace")
+    if fb.count("\ufffd") / float(max(1, len(fb))) > 0.01 or _nonprintable_or_unassigned_ratio(fb, check_pua_unassigned=False) > 0.02:
+        return "", "binary"
+    return fb, "binary-fallback"
 
 
 def encode_with_detected_encoding(text: str, encoding_tag: str) -> bytes:
@@ -192,7 +438,7 @@ def encode_with_detected_encoding(text: str, encoding_tag: str) -> bytes:
         return clean.encode("utf-16-be")
     if tag in ("gb18030", "gbk", "gb2312"):
         return clean.encode("gb18030")
-    if tag in ("", "utf-8", "utf8"):
+    if tag in ("", "utf-8", "utf8", "binary", "binary-fallback"):
         return clean.encode("utf-8")
     return clean.encode(tag)
 
@@ -289,16 +535,17 @@ def prepare_write_file_bytes(
     mode: str = "overwrite",
     encoding: str = "",
 ) -> Dict[str, Any]:
-    """Encode `write_file` payload preserving original encoding/CRLF or decoding `encoding='base64'` binary bytes."""
+    """Encode `write_file` payload preserving original encoding/CRLF or decoding `encoding='base64'` / `mode='append_base64'` binary bytes."""
     explicit_enc = (encoding or "").strip().lower()
-    if explicit_enc == "base64":
+    eff_mode = (mode or "overwrite").strip().lower()
+    if eff_mode == "append_base64" or explicit_enc == "base64":
         decoded = decode_base64_payload(content)
-        if mode == "overwrite":
+        if eff_mode == "overwrite":
             final_payload = decoded
-        elif mode == "append":
+        elif eff_mode in ("append", "append_base64"):
             final_payload = (old_raw + decoded) if existed_before else decoded
         else:
-            raise ValueError(f"Unsupported write mode {mode!r}: expected 'overwrite' or 'append'")
+            raise ValueError(f"Unsupported write mode {mode!r}: expected 'overwrite', 'append', or 'append_base64'")
         return {
             "final_payload": final_payload,
             "encoding": "base64",
@@ -309,13 +556,16 @@ def prepare_write_file_bytes(
 
     if existed_before and old_raw:
         old_txt, detected_enc = detect_and_decode_bytes(old_raw, strict_for_edit=False)
+        if detected_enc in ("binary", "binary-fallback"):
+            old_txt = ""
+            detected_enc = "utf-8-sig" if content.startswith("\ufeff") else "utf-8"
     else:
         old_txt = ""
         detected_enc = "utf-8-sig" if content.startswith("\ufeff") else "utf-8"
 
     enc_tag = explicit_enc if explicit_enc else detected_enc
 
-    if mode == "overwrite":
+    if eff_mode == "overwrite":
         if not explicit_enc and content.startswith("\ufeff") and enc_tag == "utf-8":
             enc_tag = "utf-8-sig"
         clean_in = content.removeprefix("\ufeff")
@@ -325,7 +575,7 @@ def prepare_write_file_bytes(
             formatted = clean_in
         final_payload = encode_with_detected_encoding(formatted, enc_tag)
         chunk_len = len(final_payload)
-    elif mode == "append":
+    elif eff_mode == "append":
         clean_append = content.removeprefix("\ufeff")
         use_crlf = detect_dominant_crlf(old_txt) or old_txt.endswith("\r\n")
         norm_append = restore_line_endings(clean_append, use_crlf)
@@ -341,7 +591,7 @@ def prepare_write_file_bytes(
         final_payload = encode_with_detected_encoding(merged_txt, enc_tag)
         chunk_len = max(0, len(final_payload) - len(old_raw))
     else:
-        raise ValueError(f"Unsupported write mode {mode!r}: expected 'overwrite' or 'append'")
+        raise ValueError(f"Unsupported write mode {mode!r}: expected 'overwrite', 'append', or 'append_base64'")
 
     return {
         "final_payload": final_payload,
@@ -994,18 +1244,39 @@ def write_file(
     - >50% truncation guard (`allow_shrink=False` default) + optional `disallow_overwrite` (`overwrite=False` guard)
     - Staged syntax precheck + externalized history snapshot + 6-retry backoff `os.replace`
     """
-    if mode not in ("overwrite", "append"):
-        return {"ok": False, "path": str(path_str), "error": "mode must be 'overwrite' or 'append'"}
+    eff_mode = (mode or "overwrite").strip().lower()
+    if eff_mode not in ("overwrite", "append", "append_base64"):
+        return {
+            "ok": False,
+            "path": str(path_str),
+            "error": "mode must be 'overwrite', 'append', or 'append_base64'",
+        }
 
     file_p = Path(path_str).expanduser().resolve()
     target_s = str(file_p)
+    ext_low = file_p.suffix.lower()
+    explicit_enc_low = (encoding or "").strip().lower()
+
+    if ext_low in BINARY_WRITE_GUARD_EXTS and eff_mode != "append_base64" and explicit_enc_low != "base64":
+        return {
+            "ok": False,
+            "error_code": "ERR_BINARY_EXT_REQUIRES_BASE64",
+            "blocked_by_guardrail": True,
+            "path": target_s,
+            "extension": ext_low,
+            "error": (
+                f"[ERR_BINARY_EXT_REQUIRES_BASE64]: Refusing plain-text write to binary file `{file_p.name}` ({ext_low}). "
+                "Pass `encoding='base64'` (or `mode='append_base64'` for chunked >2.9 MiB writes) with valid Base64 data, "
+                "or use `edit_file` to modify existing `.docx`/`.xlsx` documents."
+            ),
+        }
 
     with get_file_lock(file_p):
         ext_lock = check_office_or_os_file_lock(file_p, exc=None, for_write=True)
         if ext_lock is not None:
             return ext_lock
 
-        if disallow_overwrite and mode == "overwrite" and (file_p.exists() or file_p.is_symlink()):
+        if disallow_overwrite and eff_mode == "overwrite" and (file_p.exists() or file_p.is_symlink()):
             return {
                 "ok": False,
                 "already_exists": True,
@@ -1028,21 +1299,25 @@ def write_file(
                 return {"ok": False, "path": target_s, "error": f"{type(rd_exc).__name__}: {rd_exc}"}
 
         old_bytes = len(old_raw)
-        lock_err = verify_expected_sha256(old_raw, expected_sha256)
-        if lock_err:
-            return {
-                "ok": False,
-                "optimistic_lock_conflict": True,
-                "path": target_s,
-                "error": lock_err,
-            }
+        is_post_write_integrity_sha = eff_mode == "append_base64" or (
+            explicit_enc_low == "base64" and not existed_before
+        )
+        if not is_post_write_integrity_sha:
+            lock_err = verify_expected_sha256(old_raw, expected_sha256)
+            if lock_err:
+                return {
+                    "ok": False,
+                    "optimistic_lock_conflict": True,
+                    "path": target_s,
+                    "error": lock_err,
+                }
 
         try:
             prep_res = prepare_write_file_bytes(
                 old_raw,
                 existed_before,
                 content,
-                mode=mode,
+                mode=eff_mode,
                 encoding=encoding,
             )
         except (LookupError, UnicodeEncodeError, ValueError) as enc_exc:
@@ -1051,12 +1326,34 @@ def write_file(
         final_payload: bytes = prep_res["final_payload"]
         is_binary_write = bool(prep_res.get("is_binary"))
 
+        exp_sha_clean = (expected_sha256 or "").strip().lower()
+        if is_post_write_integrity_sha and exp_sha_clean:
+            actual_final_sha = hashlib.sha256(final_payload).hexdigest().lower()
+            sha_ok = (
+                actual_final_sha == exp_sha_clean
+                if len(exp_sha_clean) >= 64
+                else (len(exp_sha_clean) >= 8 and actual_final_sha.startswith(exp_sha_clean))
+            )
+            if not sha_ok:
+                return {
+                    "ok": False,
+                    "error_code": "ERR_SHA256_MISMATCH",
+                    "sha256_mismatch": True,
+                    "path": target_s,
+                    "expected_sha256": exp_sha_clean,
+                    "actual_sha256": actual_final_sha,
+                    "error": (
+                        f"[ERR_SHA256_MISMATCH]: Assembled binary payload SHA-256 mismatch for `{file_p.name}` "
+                        f"(expected={exp_sha_clean}, actual={actual_final_sha}); write aborted cleanly."
+                    ),
+                }
+
         shrink_notice = check_shrink_guard(
             file_p,
             old_bytes,
             len(final_payload),
             existed_before=existed_before,
-            mode=mode,
+            mode=eff_mode,
             allow_shrink=allow_shrink,
             strict_shrink_guard=strict_shrink_guard,
             min_guard_bytes=min_shrink_guard_bytes,
@@ -1097,7 +1394,7 @@ def write_file(
     out_ok: Dict[str, Any] = {
         "ok": True,
         "path": target_s,
-        "mode": mode,
+        "mode": eff_mode,
         "encoding": prep_res["encoding"],
         "existed_before": existed_before,
         "bom_preserved": prep_res["bom_preserved"],
@@ -1109,6 +1406,8 @@ def write_file(
         "sha256_prefix": commit["sha256_prefix"],
         "syntax_check": commit["syntax_check"],
     }
+    if is_post_write_integrity_sha and exp_sha_clean:
+        out_ok["sha256_verified"] = True
     if shrink_notice is not None and shrink_notice.get("shrink_warning"):
         out_ok["shrink_warning"] = True
         out_ok["old_bytes"] = old_bytes
@@ -1321,6 +1620,11 @@ def _scan_stream_text_encoding(stream: Any) -> Tuple[str, str, bytes, bool, int,
     NUL-parity convention, otherwise strict UTF-8 then GB18030 validation.
     """
     head = stream.read(8192)
+    magic_bin = detect_known_binary_magic(head[:64])
+    if magic_bin is not None:
+        raise ValueError(
+            f"[ERR_BINARY_UNSUPPORTED_AS_TEXT]: Binary stream ({magic_bin[0]}) cannot be decoded as text."
+        )
     if head.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
         raise ValueError("Unsupported text encoding UTF-32; convert to UTF-8 or UTF-16.")
     has_utf8_bom = head.startswith(UTF8_BOM)
@@ -1617,6 +1921,19 @@ def read_file(
 
     sha = hashlib.sha256(raw).hexdigest().lower()
     txt, enc_tag = detect_and_decode_bytes(raw, strict_for_edit=False)
+    if enc_tag == "binary":
+        bin_magic = detect_known_binary_magic(raw[:64], suffix=fp.suffix)
+        det_mime = bin_magic[0] if bin_magic else "application/octet-stream"
+        return {
+            "ok": False,
+            "error_code": "ERR_BINARY_UNSUPPORTED_AS_TEXT",
+            "is_binary": True,
+            "mime_type": det_mime,
+            "path": str(fp),
+            "byte_size": len(raw),
+            "sha256": sha,
+            "error": f"[ERR_BINARY_UNSUPPORTED_AS_TEXT]: Binary file `{fp.name}` ({det_mime}) cannot be decoded as text.",
+        }
     has_bom = enc_tag.endswith("-bom") or enc_tag == "utf-8-sig"
     lines = txt.splitlines(keepends=True)
     tlines = len(lines)
@@ -1653,6 +1970,7 @@ def read_file(
 
 
 __all__ = [
+    "BINARY_WRITE_GUARD_EXTS",
     "CREATE_NO_WINDOW",
     "IMAGE_EXTENSIONS",
     "MAX_DEFAULT_READ_BYTES",
@@ -1671,6 +1989,7 @@ __all__ = [
     "detect_and_decode_bytes",
     "detect_dominant_crlf",
     "detect_image_magic",
+    "detect_known_binary_magic",
     "encode_rgb_png_stdlib",
     "encode_with_detected_encoding",
     "find_office_temp_lock_file",

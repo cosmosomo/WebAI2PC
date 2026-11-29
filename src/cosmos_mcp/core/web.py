@@ -11,11 +11,14 @@ Includes DuckDuckGo HTML, `cn.bing.com` domestic/proxy fallback, and GitHub REST
 import html as _html
 from html.parser import HTMLParser
 import json
+from pathlib import Path
 import re
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import parse_qs, quote_plus, unquote, urljoin, urlsplit
 
+from cosmos_mcp.core.fs_io import detect_known_binary_magic
 from cosmos_mcp.core.guard import WorkspaceGuard
+from cosmos_mcp.core.multimodal import process_fetched_http_media
 from cosmos_mcp.core.net_power import (
     ERR_SSRF_BLOCKED,
     detect_configured_proxy,
@@ -659,7 +662,7 @@ def fetch_public_page(
     transport_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     guard: Optional[WorkspaceGuard] = None,
     wrap_untrusted: bool = True,
-) -> Dict[str, Any]:
+) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
     raw_u = (url or "").strip()
     if not raw_u:
         return {"ok": False, "action": "fetch", "error": "`url` is required when action='fetch'."}
@@ -670,7 +673,7 @@ def fetch_public_page(
         resp = _perform_ssrf_safe_get(
             raw_u,
             timeout=15.0,
-            max_bytes=min(8 * 1024 * 1024, max(524288, (start_off + char_cap) * 8)),
+            max_bytes=min(8 * 1024 * 1024, max(2 * 1024 * 1024, (start_off + char_cap) * 8)),
             proxy_url=proxy_url,
             resolver=resolver,
             transport_fn=transport_fn,
@@ -700,6 +703,39 @@ def fetch_public_page(
     ctype = headers_lower.get("content-type", "").lower()
     raw_text = str(resp.get("text") or "")
     final_url = str(resp.get("url") or raw_u)
+
+    ctype_main = ctype.split(";", 1)[0].strip().lower()
+    raw_body_obj = resp.get("body_bytes")
+    if isinstance(raw_body_obj, (bytes, bytearray)):
+        raw_body_bytes: Optional[bytes] = bytes(raw_body_obj)
+    elif isinstance(resp.get("body"), (bytes, bytearray)):
+        raw_body_bytes = bytes(resp["body"])
+    else:
+        raw_body_bytes = None
+
+    url_sfx = Path(urlsplit(final_url).path).suffix.lower()
+    inferred_media_ct = ""
+    if ctype_main.startswith("image/") or ctype_main == "application/pdf":
+        inferred_media_ct = ctype
+    elif raw_body_bytes and ctype_main in ("", "application/octet-stream", "binary/octet-stream"):
+        magic_hit = detect_known_binary_magic(raw_body_bytes[:128], suffix=url_sfx)
+        if magic_hit is not None and (magic_hit[0].startswith("image/") or magic_hit[0] == "application/pdf"):
+            inferred_media_ct = magic_hit[0]
+
+    if inferred_media_ct:
+        payload_bytes = raw_body_bytes if raw_body_bytes is not None else raw_text.encode("latin-1", errors="replace")
+        return process_fetched_http_media(
+            payload_bytes,
+            content_type=inferred_media_ct,
+            url=final_url,
+            status=int(resp.get("status") or 200),
+            offset=start_off,
+            max_chars=char_cap,
+            redact_fn=guard.redact_sensitive_output if guard is not None else None,
+            wrap_untrusted=wrap_untrusted,
+            untrusted_open_tag=UNTRUSTED_WEB_OPEN_TAG,
+            untrusted_close_tag=UNTRUSTED_WEB_CLOSE_TAG,
+        )
 
     title = ""
     if "html" in ctype or ("<html" in raw_text[:1024].lower() or "<body" in raw_text[:1024].lower()):
@@ -894,7 +930,7 @@ def run_web_research(
     transport_fn: Optional[Callable[..., Dict[str, Any]]] = None,
     guard: Optional[WorkspaceGuard] = None,
     wrap_untrusted: bool = True,
-) -> Dict[str, Any]:
+) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
     """Unified entry point for `web_research(action='search'|'github_search'|'fetch')`."""
     act = (action or "search").strip().lower()
     if act == "search":

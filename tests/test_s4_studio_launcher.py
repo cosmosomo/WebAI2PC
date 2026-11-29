@@ -53,8 +53,12 @@ def test_bootstrap_specs_include_pillow_and_pypdf() -> None:
     specs_joined = " | ".join(bootstrap.CORE_RUNTIME_PIP_SPECS)
     assert "Pillow>=12.2.0" in specs_joined
     assert "pypdf>=6.0.0" in specs_joined
-    assert "PIL" in bootstrap.CORE_RUNTIME_IMPORTS
-    assert "pypdf" in bootstrap.CORE_RUNTIME_IMPORTS
+    assert "openpyxl>=3.1.5" in specs_joined
+    assert "pypdfium2>=5.0.0" in specs_joined
+    assert "resvg-py>=0.5.0" in specs_joined
+    assert "tinytag>=2.1.0" in specs_joined
+    for mod_name in ("PIL", "pypdf", "openpyxl", "pypdfium2", "resvg_py", "tinytag"):
+        assert mod_name in bootstrap.CORE_RUNTIME_IMPORTS
 
 
 def test_cold_start_defaults_cwd_keep_awake_and_system_dir_fallback(tmp_path: Path) -> None:

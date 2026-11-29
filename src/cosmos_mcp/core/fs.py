@@ -42,12 +42,29 @@ from cosmos_mcp.core.fs_io import (
     check_office_or_os_file_lock,
     detect_and_decode_bytes,
     detect_image_magic,
+    detect_known_binary_magic,
     encode_with_detected_encoding,
     parse_image_dimensions_stdlib,
     read_local_image_payload as _io_read_local_image_payload,
     stream_read_text_window,
     verify_expected_sha256,
     write_file as _io_write_file,
+)
+from cosmos_mcp.core.multimodal import (
+    AUDIO_EXTS,
+    OFFICE_ZIP_EXTS,
+    RASTER_IMAGE_EXTS,
+    RENDER_MODES,
+    SVG_EXTS,
+    VIDEO_EXTS,
+    extract_ipynb_cell_image_blocks,
+    extract_office_embedded_media_blocks,
+    inspect_office_zip_metadata,
+    read_audio_multimodal,
+    read_image_file_multimodal,
+    read_pdf_multimodal,
+    read_svg_multimodal,
+    read_video_multimodal,
 )
 from cosmos_mcp.core.fs_tx import (
     MultiFileLock,
@@ -210,6 +227,52 @@ def _check_redacted_placeholder_writeback(
             f"拒绝将脱敏占位符 {joined} 回写覆盖 `{fp.name}`，以免破坏磁盘原文件中的真实凭据。"
         ),
     }
+
+
+def _build_binary_unsupported_as_text_error(
+    fp: Path,
+    raw_head: bytes,
+    total_bytes: int,
+    sha256: str = "",
+    *,
+    forced_text: bool = False,
+) -> Dict[str, Any]:
+    magic_info = detect_known_binary_magic(raw_head, suffix=fp.suffix)
+    mime_type = magic_info[0] if magic_info is not None else "application/octet-stream"
+    detected_format = magic_info[1] if magic_info is not None else "binary"
+    rec_params: Dict[str, Any] = {"path": str(fp)}
+    if mime_type.startswith("image/"):
+        rec_params = {"path": str(fp), "render": "auto"}
+    elif mime_type == "application/pdf":
+        rec_params = {"path": str(fp), "render": "image", "pages": "1-4"}
+    elif mime_type.startswith("audio/"):
+        rec_params = {"path": str(fp), "render": "auto", "start_sec": 0.0, "end_sec": 30.0}
+    elif mime_type.startswith("video/"):
+        rec_params = {"path": str(fp), "render": "auto", "start_sec": 0.0, "end_sec": 30.0, "fps": 10.0}
+
+    reason_note = (
+        f"cannot extract plain text when `render='text'` is forced on `{fp.name}` ({mime_type})"
+        if forced_text
+        else f"refusing to decode binary file `{fp.name}` ({mime_type}, {total_bytes} bytes) as plain text"
+    )
+    out_err: Dict[str, Any] = {
+        "ok": False,
+        "error_code": "ERR_BINARY_UNSUPPORTED_AS_TEXT",
+        "path": str(fp),
+        "is_binary": True,
+        "mime_type": mime_type,
+        "detected_format": detected_format,
+        "total_bytes": int(total_bytes),
+        "recommended_params": rec_params,
+        "error": (
+            f"[ERR_BINARY_UNSUPPORTED_AS_TEXT]: {reason_note}. "
+            f"Recommended `read_file` parameters: {json.dumps(rec_params, ensure_ascii=False)}."
+        ),
+    }
+    if sha256:
+        out_err["sha256"] = sha256
+        out_err["sha256_prefix"] = sha256[:12]
+    return out_err
 
 
 def _build_legacy_office_error(fp: Path, ext: str) -> Dict[str, Any]:
@@ -512,191 +575,26 @@ def read_image_as_mcp_blocks(
     file_path: Path,
     *,
     use_pillow: Optional[bool] = None,
+    crop_box: Optional[List[int]] = None,
+    pages: str = "",
 ) -> List[Dict[str, Any]]:
     """
     Read a local image and return standard MCP `[TextContent-dict, ImageContent-dict]`:
-    - Small PNG (`<= 340 KiB` and `<= 1440px`): lossless raw PNG passthrough.
+    - Small PNG (`<= 340 KiB` and `<= 1440px`): lossless raw PNG passthrough with `original_width`/`original_height`.
+    - `crop_box=[ymin, xmin, ymax, xmax]`: 1:1 lossless `image/png` crop preserving Alpha channel.
+    - Animated `.gif/.webp/.apng`: `2x2`/`3x3` storyboard grid (`<= 380 KiB`) with frame `#idx` + `ms` badges.
     - With Pillow: auto-transpose EXIF, resize long edge `<=1440px`, compress to `<=340KiB` JPEG.
     - Without Pillow: convert uncompressed BMP via stdlib PNG encoder or return verified raw bytes.
     """
-    st_size = file_path.stat().st_size
-    if st_size > MAX_IMAGE_FILE_BYTES:
-        raise ValueError(f"Image file `{file_path.name}` exceeds 50 MiB limit ({st_size} bytes).")
-    with file_path.open("rb") as fh:
-        head = fh.read(32)
-    magic_mime = detect_image_magic(head)
-    if magic_mime is None:
-        raise ValueError(
-            f"Invalid image header for `{file_path.name}`: expected PNG/JPEG/GIF/WebP/BMP magic bytes."
-        )
-
-    pil_available = False
-    if use_pillow is not False:
-        try:
-            from PIL import Image, ImageOps  # type: ignore
-
-            pil_available = True
-        except ImportError:
-            pil_available = False
-
-    # Lossless raw PNG passthrough when `<= 160 KiB` (up to 8192px flat UI/monitoring images)
-    # or `<= 340 KiB` with dimensions `<= 1440px`
-    if magic_mime == "image/png" and st_size <= MAX_PIL_IMAGE_BYTES:
-        raw_png_bytes = file_path.read_bytes()
-        png_w, png_h = parse_image_dimensions_stdlib(raw_png_bytes, "image/png")
-        if (png_w <= 0 or png_h <= 0) and pil_available:
-            from PIL import Image  # type: ignore
-
-            with Image.open(io.BytesIO(raw_png_bytes)) as src_png:
-                png_w, png_h = int(src_png.width), int(src_png.height)
-        is_small_flat_png = (
-            0 < png_w <= 8192
-            and 0 < png_h <= 8192
-            and len(raw_png_bytes) <= MAX_SMALL_LOSSLESS_PNG_BYTES
-        )
-        is_medium_bounded_png = (
-            0 < png_w <= MAX_PIL_LONG_EDGE
-            and 0 < png_h <= MAX_PIL_LONG_EDGE
-            and len(raw_png_bytes) <= MAX_PIL_IMAGE_BYTES
-        )
-        if is_small_flat_png or is_medium_bounded_png:
-            sha_png = hashlib.sha256(raw_png_bytes).hexdigest().lower()
-            b64_png = base64.b64encode(raw_png_bytes).decode("ascii")
-            meta_png: Dict[str, Any] = {
-                "ok": True,
-                "path": str(file_path),
-                "is_image": True,
-                "encoder": "png_lossless_passthrough",
-                "compression_mode": "png_lossless_passthrough",
-                "resized": False,
-                "mime_type": "image/png",
-                "source_mime_type": "image/png",
-                "uri": "file:///localpc_capture_1.png",
-                "width": int(png_w),
-                "height": int(png_h),
-                "byte_size": len(raw_png_bytes),
-                "source_byte_size": len(raw_png_bytes),
-                "sha256": sha_png,
-                "sha256_prefix": sha_png[:12],
-            }
-            return [
-                {"type": "text", "text": json.dumps(meta_png, ensure_ascii=False)},
-                {"type": "image", "data": b64_png, "mimeType": "image/png"},
-            ]
-
-    if pil_available:
-        from PIL import Image, ImageOps  # type: ignore
-
-        raw_bytes = file_path.read_bytes()
-        sha = hashlib.sha256(raw_bytes).hexdigest().lower()
-        with Image.open(io.BytesIO(raw_bytes)) as src_im:
-            if getattr(src_im, "is_animated", False):
-                with contextlib.suppress(Exception):
-                    src_im.seek(0)
-            try:
-                im = ImageOps.exif_transpose(src_im)
-            except Exception:
-                im = src_im.copy()
-            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-                rgba = im.convert("RGBA")
-                canvas = Image.new("RGB", rgba.size, (255, 255, 255))
-                canvas.paste(rgba, mask=rgba.split()[3])
-                im = canvas
-            elif im.mode != "RGB":
-                im = im.convert("RGB")
-
-            resample_lanczos = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-            if max(im.size) > MAX_PIL_LONG_EDGE:
-                scale = float(MAX_PIL_LONG_EDGE) / float(max(im.size))
-                nw = max(1, int(round(im.width * scale)))
-                nh = max(1, int(round(im.height * scale)))
-                im = im.resize((nw, nh), resample=resample_lanczos)
-
-            png_cand_bytes: Optional[bytes] = None
-            if magic_mime == "image/png":
-                buf_png = io.BytesIO()
-                im.save(buf_png, format="PNG", optimize=True)
-                cand_v = buf_png.getvalue()
-                if len(cand_v) <= MAX_PIL_IMAGE_BYTES:
-                    png_cand_bytes = cand_v
-
-            img_bytes = b""
-            for quality in (86, 78, 70, 62, 54, 46, 38, 30):
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=quality, optimize=True)
-                img_bytes = buf.getvalue()
-                if len(img_bytes) <= MAX_PIL_IMAGE_BYTES:
-                    break
-            while len(img_bytes) > MAX_PIL_IMAGE_BYTES and max(im.size) > 160:
-                nw = max(1, int(round(im.width * 0.82)))
-                nh = max(1, int(round(im.height * 0.82)))
-                im = im.resize((nw, nh), resample=resample_lanczos)
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=38, optimize=True)
-                img_bytes = buf.getvalue()
-
-            out_mime = "image/jpeg"
-            encoder_name = "pillow_jpeg"
-            if png_cand_bytes is not None and len(png_cand_bytes) <= len(img_bytes):
-                img_bytes = png_cand_bytes
-                out_mime = "image/png"
-                encoder_name = "pillow_png"
-
-            w, h = int(im.width), int(im.height)
-            b64_data = base64.b64encode(img_bytes).decode("ascii")
-            meta: Dict[str, Any] = {
-                "ok": True,
-                "path": str(file_path),
-                "is_image": True,
-                "encoder": encoder_name,
-                "mime_type": out_mime,
-                "source_mime_type": magic_mime,
-                "width": w,
-                "height": h,
-                "byte_size": len(img_bytes),
-                "source_byte_size": len(raw_bytes),
-                "sha256": sha,
-                "sha256_prefix": sha[:12],
-            }
-            return [
-                {"type": "text", "text": json.dumps(meta, ensure_ascii=False)},
-                {"type": "image", "data": b64_data, "mimeType": out_mime},
-            ]
-
-    # Pure-stdlib fallback (no Pillow)
-    raw_bytes = file_path.read_bytes()
-    sha = hashlib.sha256(raw_bytes).hexdigest().lower()
-    if magic_mime == "image/bmp":
-        conv = _try_bmp_to_png_stdlib(raw_bytes)
-        if conv is not None:
-            png_bytes, w, h = conv
-            if len(png_bytes) <= MAX_DEFAULT_READ_BYTES:
-                meta_bmp: Dict[str, Any] = {
-                    "ok": True,
-                    "path": str(file_path),
-                    "is_image": True,
-                    "encoder": "stdlib_png",
-                    "mime_type": "image/png",
-                    "source_mime_type": "image/bmp",
-                    "width": w,
-                    "height": h,
-                    "byte_size": len(png_bytes),
-                    "source_byte_size": len(raw_bytes),
-                    "sha256": sha,
-                    "sha256_prefix": sha[:12],
-                }
-                return [
-                    {"type": "text", "text": json.dumps(meta_bmp, ensure_ascii=False)},
-                    {"type": "image", "data": base64.b64encode(png_bytes).decode("ascii"), "mimeType": "image/png"},
-                ]
-
-    fallback = _io_read_local_image_payload(file_path, max_raw_bytes=MAX_DEFAULT_READ_BYTES)
-    meta_fb = dict(fallback["meta"])
-    meta_fb["encoder"] = "stdlib_raw"
-    return [
-        {"type": "text", "text": json.dumps(meta_fb, ensure_ascii=False)},
-        {"type": "image", "data": fallback["b64_data"], "mimeType": fallback["mime"]},
-    ]
+    res = read_image_file_multimodal(
+        file_path,
+        crop_box=crop_box,
+        pages=pages,
+        use_pillow=use_pillow,
+    )
+    if isinstance(res, dict):
+        raise ValueError(str(res.get("error") or f"Failed to read image `{file_path.name}`."))
+    return res
 
 
 # ---------------------------------------------------------------------------
@@ -935,12 +833,17 @@ def _extract_xlsx_lines_from_zf(zf: zipfile.ZipFile, label: str = "") -> List[st
                         formula_txt = shared_formulas[si_key]
 
                 cell_val = ""
+                norm_formula = (
+                    (formula_txt if formula_txt.startswith("=") else f"={formula_txt}")
+                    if formula_txt
+                    else ""
+                )
                 if ctype == "inlineStr":
                     cell_val = "".join((t.text or "") for t in c_el.iter() if _local_xml_tag(t.tag) == "t")
                 else:
                     raw_v = (v_el.text or "").strip() if v_el is not None else ""
-                    if not raw_v and formula_txt:
-                        cell_val = formula_txt if formula_txt.startswith("=") else f"={formula_txt}"
+                    if not raw_v and norm_formula:
+                        cell_val = norm_formula
                     elif ctype == "s" and raw_v.isdigit():
                         ss_i = int(raw_v)
                         cell_val = shared_strings[ss_i] if 0 <= ss_i < len(shared_strings) else raw_v
@@ -951,6 +854,8 @@ def _extract_xlsx_lines_from_zf(zf: zipfile.ZipFile, label: str = "") -> List[st
                         cell_val = iso_d if iso_d is not None else raw_v
                     else:
                         cell_val = raw_v
+                    if raw_v and norm_formula:
+                        cell_val = f"{cell_val} [formula: {norm_formula}]"
                 clean_val = cell_val.strip()
                 if clean_val:
                     vals.append(f"{cell_ref}: {clean_val}")
@@ -1164,24 +1069,37 @@ def extract_ipynb_text_stdlib(file_path: Path) -> List[str]:
     lines: List[str] = []
     image_mimes = ("image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp", "image/svg+xml")
 
-    for idx, cell in enumerate(cells, start=1):
+    for cell_idx0, cell in enumerate(cells):
+        idx = cell_idx0 + 1
         if not isinstance(cell, dict):
             continue
         ctype = str(cell.get("cell_type") or "code").strip().lower()
         if ctype == "code":
             exec_n = cell.get("execution_count")
             exec_label = str(exec_n) if exec_n is not None else " "
-            lines.append(f"[Cell {idx} | code | In[{exec_label}]]")
+            lines.append(f"[Cell {idx} (#{cell_idx0}) | code | In[{exec_label}]]")
         else:
-            lines.append(f"[Cell {idx} | {ctype}]")
+            lines.append(f"[Cell {idx} (#{cell_idx0}) | {ctype}]")
 
         src_raw = _strip_inline_b64_images(_join_ipynb_lines(cell.get("source")))
         for s_ln in src_raw.splitlines():
             lines.append(s_ln.rstrip("\r"))
 
         attachments = cell.get("attachments")
+        cell_img_counter = 0
         if isinstance(attachments, dict) and attachments:
-            lines.append(f"[Attachments: {len(attachments)} embedded attachment(s) omitted]")
+            att_img_hits = 0
+            for _att_nm, att_d in attachments.items():
+                if isinstance(att_d, dict):
+                    for im_m in image_mimes:
+                        if im_m in att_d:
+                            lines.append(
+                                f"[Cell #{cell_idx0} Output Image #{cell_img_counter}: {im_m} — pass cell_index={cell_idx0} to view]"
+                            )
+                            cell_img_counter += 1
+                            att_img_hits += 1
+            if att_img_hits == 0:
+                lines.append(f"[Attachments: {len(attachments)} embedded attachment(s) omitted]")
 
         if ctype != "code":
             continue
@@ -1210,7 +1128,10 @@ def extract_ipynb_text_stdlib(file_path: Path) -> List[str]:
                     continue
                 omitted_imgs = [m for m in image_mimes if m in data_d]
                 for im_m in omitted_imgs:
-                    lines.append(f"[Output:image ({im_m} base64 omitted)]")
+                    lines.append(
+                        f"[Cell #{cell_idx0} Output Image #{cell_img_counter}: {im_m} — pass cell_index={cell_idx0} to view]"
+                    )
+                    cell_img_counter += 1
                 if "text/plain" in data_d:
                     ptxt = _strip_inline_b64_images(_join_ipynb_lines(data_d["text/plain"])).rstrip("\r\n")
                     if ptxt:
@@ -1458,7 +1379,11 @@ def _read_office_or_pdf_summary(
     include_line_numbers: bool,
     guard: WorkspaceGuard,
     healed_note: str = "",
-) -> Dict[str, Any]:
+    cell_index: Optional[int] = None,
+    extract_media_index: Optional[int] = None,
+    crop_box: Optional[List[int]] = None,
+    use_pillow: Optional[bool] = None,
+) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
     ext = fp.suffix.lower()
     st_size = fp.stat().st_size
     if st_size > MAX_DOC_EXTRACT_BYTES:
@@ -1477,6 +1402,26 @@ def _read_office_or_pdf_summary(
 
     if ext in LEGACY_BINARY_OFFICE_EXTS or (len(raw_bytes) >= 4 and raw_bytes[:4] == OLE2_MAGIC_PREFIX):
         return _build_legacy_office_error(fp, ext)
+
+    if ext in OFFICE_ZIP_EXTS and extract_media_index is not None:
+        return extract_office_embedded_media_blocks(
+            fp,
+            raw_bytes,
+            int(extract_media_index),
+            crop_box=crop_box,
+            use_pillow=use_pillow,
+            healed_note=healed_note,
+        )
+
+    if ext == ".ipynb" and cell_index is not None:
+        return extract_ipynb_cell_image_blocks(
+            fp,
+            raw_bytes,
+            int(cell_index),
+            crop_box=crop_box,
+            use_pillow=use_pillow,
+            healed_note=healed_note,
+        )
 
     sha = hashlib.sha256(raw_bytes).hexdigest().lower()
     try:
@@ -1498,6 +1443,20 @@ def _read_office_or_pdf_summary(
             "document_format": ext.lstrip("."),
             "error": f"Failed to extract plain text from `{fp.name}` ({type(exc).__name__}: {exc}).",
         }
+
+    office_meta: Dict[str, Any] = {}
+    if ext in OFFICE_ZIP_EXTS:
+        office_meta = inspect_office_zip_metadata(raw_bytes, ext)
+        if office_meta.get("print_area_warning"):
+            doc_lines.append(f"[Print Area Warning] {office_meta['print_area_warning']}")
+        media_items = list(office_meta.get("embedded_media") or [])
+        if media_items:
+            doc_lines.append(f"[Embedded Media Inventory: {len(media_items)} item(s)]")
+            for m_item in media_items[:50]:
+                m_idx = m_item.get("index", 0)
+                doc_lines.append(
+                    f"[Media #{m_idx}: {m_item.get('zip_path')} ({m_item.get('mime_type')}, {m_item.get('byte_size')} bytes) — pass extract_media_index={m_idx} to view]"
+                )
 
     total_lines = len(doc_lines)
     eff_max = max(1, min(4000, int(max_lines or 800)))
@@ -1537,6 +1496,13 @@ def _read_office_or_pdf_summary(
             "Extracted PDF text is empty: this PDF appears to be a scanned image document without an OCR text layer "
             "or an encrypted PDF without extractable text (提取到的 PDF 文本为空：该文件可能是扫描件图片无文本层或受加密保护，请使用 OCR 或页面图像渲染读取)."
         )
+    if office_meta:
+        out["embedded_media_count"] = office_meta.get("embedded_media_count", 0)
+        out["embedded_media"] = office_meta.get("embedded_media", [])
+        if office_meta.get("print_area_warning"):
+            out["print_area_warning"] = office_meta["print_area_warning"]
+        if office_meta.get("formulas"):
+            out["formulas"] = office_meta["formulas"]
     if truncated:
         out["next_start_line"] = e_ln + 1
     if healed_note:
@@ -1555,15 +1521,27 @@ def read_file(
     max_lines: int = 800,
     include_line_numbers: bool = True,
     symbol: str = "",
+    pages: str = "",
+    render: str = "auto",
+    crop_box: Optional[List[int]] = None,
+    start_sec: float = 0.0,
+    end_sec: float = 0.0,
+    fps: float = 0.0,
+    cell_index: Optional[int] = None,
+    extract_media_index: Optional[int] = None,
     *,
     guard: Optional[WorkspaceGuard] = None,
     use_pillow: Optional[bool] = None,
+    **kwargs: Any,
 ) -> Any:
     """
     Read text slices (`>2MiB` streaming, negative tail `start_line`, `symbol=` AST slice),
-    local images (`[TextContent, ImageContent]` with small-PNG lossless passthrough, Pillow JPEG resize, or stdlib fallback),
-    or `.docx`/`.xlsx`/`.pptx`/`.ipynb`/`.pdf` read-only plain-text summaries.
+    multimodal images (`crop_box` lossless RGBA, `.heic/.avif/.tiff/.ico`, animated storyboards, `.svg` XML+PNG),
+    `.pdf` (`render='auto'|'text'|'image'|'pdf'`, `pages='1-4'`),
+    Office/Notebook (`.docx`/`.xlsx`/`.pptx`/`.ipynb` with `extract_media_index` & `cell_index`),
+    and 7 audio / 4 video formats (`start_sec`, `end_sec`, `fps`, stdlib waveform/clipping PNG).
     """
+    _ = kwargs
     g = _default_guard(guard)
     r_info = heal_and_resolve_path(str(path), g, mode="read", must_exist=True, tool_name="read_file")
     if not r_info["ok"]:
@@ -1576,22 +1554,25 @@ def read_file(
     if fp.is_dir():
         return {"ok": False, "path": str(fp), "error": f"Path is a directory, not a file: {fp} (use list_dir or find_files)."}
 
+    render_mode = (render or "auto").strip().lower()
+    if render_mode not in RENDER_MODES:
+        return {
+            "ok": False,
+            "error_code": "INVALID_PARAMETER",
+            "path": str(fp),
+            "error": f"Invalid `render` mode {render!r}; expected 'auto', 'text', 'image', or 'pdf'.",
+        }
+
     ext = fp.suffix.lower()
     healed_note = str(r_info.get("healed_note") or "")
 
-    # 1) Multimodal Image Reading
-    if ext in IMAGE_EXTENSIONS:
-        try:
-            return read_image_as_mcp_blocks(fp, use_pillow=use_pillow)
-        except Exception as exc:
-            return {"ok": False, "path": str(fp), "is_image": True, "error": str(exc)}
-
-    # 1b) Legacy Binary Office (`.doc`/`.xls`/`.ppt`) or OLE2 CFBF Magic (`\xd0\xcf\x11\xe0`)
+    # Read 128-byte header & file size upfront (surfacing OS / Office exclusive lock errors cleanly)
     if ext in LEGACY_BINARY_OFFICE_EXTS:
         return _build_legacy_office_error(fp, ext)
     try:
+        st_size = fp.stat().st_size
         with fp.open("rb") as _hdr_fh:
-            _hdr_b = _hdr_fh.read(8)
+            _hdr_b = _hdr_fh.read(128)
     except OSError as exc:
         lk = check_office_or_os_file_lock(fp, exc=exc, for_write=False)
         if lk is not None:
@@ -1600,7 +1581,97 @@ def read_file(
     if len(_hdr_b) >= 4 and _hdr_b[:4] == OLE2_MAGIC_PREFIX:
         return _build_legacy_office_error(fp, ext)
 
-    # 2) Read-Only Office / Notebook / PDF Plain-Text Summary Extraction
+    magic_info = detect_known_binary_magic(_hdr_b, suffix=ext)
+    magic_mime = magic_info[0] if magic_info is not None else ""
+
+    # 1) `.svg` / `.svgz` Dual-Channel XML + Rasterized PNG
+    if ext in SVG_EXTS:
+        try:
+            raw_svg_b = fp.read_bytes()
+        except OSError as exc:
+            return {"ok": False, "path": str(fp), "error": f"{type(exc).__name__}: {exc}"}
+        return read_svg_multimodal(
+            fp,
+            raw_svg_b,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+            include_line_numbers=include_line_numbers,
+            render=render_mode,
+            crop_box=crop_box,
+            redact_fn=g.redact_sensitive_output,
+            healed_note=healed_note,
+        )
+
+    # 2) Raster & Extended Multimodal Images (`.png/.jpg/.webp/.gif/.bmp/.tiff/.ico/.heic/.avif/.apng`)
+    if ext in RASTER_IMAGE_EXTS or ext in IMAGE_EXTENSIONS or (magic_mime.startswith("image/") and magic_mime != "image/svg+xml"):
+        if render_mode == "text":
+            return _build_binary_unsupported_as_text_error(fp, _hdr_b, st_size, forced_text=True)
+        return read_image_file_multimodal(
+            fp,
+            crop_box=crop_box,
+            pages=pages,
+            use_pillow=use_pillow,
+            healed_note=healed_note,
+        )
+
+    # 3) `.pdf` Multimodal Reading (`auto | text | image | pdf`)
+    if ext == ".pdf" or magic_mime == "application/pdf":
+        if st_size > MAX_DOC_EXTRACT_BYTES and render_mode == "text":
+            return {
+                "ok": False,
+                "path": str(fp),
+                "error": f"Document `{fp.name}` ({st_size} bytes) exceeds 32 MiB read-only text extraction limit.",
+            }
+        try:
+            raw_pdf_b = fp.read_bytes()
+        except OSError as exc:
+            lk = check_office_or_os_file_lock(fp, exc=exc, for_write=False)
+            if lk is not None:
+                return lk
+            return {"ok": False, "path": str(fp), "error": f"{type(exc).__name__}: {exc}"}
+        return read_pdf_multimodal(
+            fp,
+            raw_pdf_b,
+            path_str=str(fp),
+            file_name=fp.name,
+            pages=pages,
+            render=render_mode,
+            crop_box=crop_box,
+            start_line=start_line,
+            end_line=end_line,
+            max_lines=max_lines,
+            include_line_numbers=include_line_numbers,
+            redact_fn=g.redact_sensitive_output,
+            stdlib_text_extractor=extract_pdf_text_readonly,
+            healed_note=healed_note,
+        )
+
+    # 4) Audio (`.wav/.mp3/.m4a/.aac/.ogg/.opus/.flac`) & Video (`.mp4/.webm/.mov/.mkv`)
+    if ext in AUDIO_EXTS or magic_mime.startswith("audio/"):
+        if render_mode == "text":
+            return _build_binary_unsupported_as_text_error(fp, _hdr_b, st_size, forced_text=True)
+        return read_audio_multimodal(
+            fp,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            render=render_mode,
+            healed_note=healed_note,
+        )
+
+    if ext in VIDEO_EXTS or magic_mime.startswith("video/"):
+        if render_mode == "text":
+            return _build_binary_unsupported_as_text_error(fp, _hdr_b, st_size, forced_text=True)
+        return read_video_multimodal(
+            fp,
+            start_sec=start_sec,
+            end_sec=end_sec,
+            fps=fps,
+            render=render_mode,
+            healed_note=healed_note,
+        )
+
+    # 5) Read-Only Office (`.docx`/`.xlsx`/`.pptx`) & `.ipynb` Summary + Embedded Media / Cell Image Extraction
     if ext in READONLY_DOC_EXTRACT_EXTS:
         return _read_office_or_pdf_summary(
             fp,
@@ -1610,19 +1681,28 @@ def read_file(
             include_line_numbers=include_line_numbers,
             guard=g,
             healed_note=healed_note,
+            cell_index=cell_index,
+            extract_media_index=extract_media_index,
+            crop_box=crop_box,
+            use_pillow=use_pillow,
         )
 
-    eff_max_lines = max(1, min(4000, int(max_lines or 800)))
-    st_size = fp.stat().st_size
+    # 6) Non-Text Known Binary Magic (`.exe/.dll/.sqlite/.zip/.7z/.rar/.gz/.zst`, etc.)
+    if magic_info is not None:
+        return _build_binary_unsupported_as_text_error(fp, _hdr_b, st_size)
 
-    # 3) Symbol-Scoped Slice (`symbol="MyClass.method"`)
+    eff_max_lines = max(1, min(4000, int(max_lines or 800)))
+
+    # 7) Symbol-Scoped Slice (`symbol="MyClass.method"`)
     sym_q = (symbol or "").strip()
     resolved_sym_meta: Optional[Dict[str, Any]] = None
     if sym_q:
         if st_size > MAX_DEFAULT_READ_BYTES:
             return {"ok": False, "path": str(fp), "error": "File exceeds 2 MiB; use `start_line` and `end_line` streaming slice."}
         raw_b = fp.read_bytes()
-        full_txt, _ = detect_and_decode_bytes(raw_b, strict_for_edit=False)
+        full_txt, sym_enc = detect_and_decode_bytes(raw_b, strict_for_edit=False)
+        if sym_enc == "binary":
+            return _build_binary_unsupported_as_text_error(fp, raw_b[:128], len(raw_b))
         syms = extract_symbols_from_text(full_txt, str(fp))
         target_sym, cands = resolve_symbol_in_outline(syms, sym_q)
         if target_sym is None:
@@ -1644,6 +1724,11 @@ def read_file(
 
     # 4) Negative `start_line` Streaming Tail Read (supports `>2MiB` logs)
     if int(start_line) < 0:
+        with fp.open("rb") as _p_fh:
+            _probe_8k = _p_fh.read(8192)
+        _, _probe_enc = detect_and_decode_bytes(_probe_8k, strict_for_edit=False)
+        if _probe_enc == "binary":
+            return _build_binary_unsupported_as_text_error(fp, _probe_8k[:128], st_size)
         tail_n = min(eff_max_lines, abs(int(start_line)))
         try:
             tail_lines_list, enc_tag, total_lines, sha = stream_read_text_window(fp, tail_count=tail_n)
@@ -1676,6 +1761,11 @@ def read_file(
     req_start = max(1, int(start_line or 1))
     req_end = int(end_line or 0)
     if st_size > MAX_DEFAULT_READ_BYTES:
+        with fp.open("rb") as _p_fh2:
+            _probe_8k_big = _p_fh2.read(8192)
+        _, _probe_enc_big = detect_and_decode_bytes(_probe_8k_big, strict_for_edit=False)
+        if _probe_enc_big == "binary":
+            return _build_binary_unsupported_as_text_error(fp, _probe_8k_big[:128], st_size)
         eff_end = req_end if req_end > 0 else (req_start + eff_max_lines - 1)
         if eff_end < req_start:
             return {"ok": False, "path": str(fp), "error": f"Invalid line range {req_start}..{eff_end}: end_line < start_line."}
@@ -1723,15 +1813,8 @@ def read_file(
 
     sha = hashlib.sha256(raw_bytes).hexdigest().lower()
     text, enc_tag = detect_and_decode_bytes(raw_bytes, strict_for_edit=False)
-    if enc_tag == "binary-fallback" and b"\x00" in raw_bytes[:4096]:
-        return {
-            "ok": False,
-            "path": str(fp),
-            "is_binary": True,
-            "total_bytes": len(raw_bytes),
-            "sha256": sha,
-            "error": f"Refusing to dump binary file `{fp.name}` ({len(raw_bytes)} bytes) as text.",
-        }
+    if enc_tag == "binary" or (enc_tag == "binary-fallback" and b"\x00" in raw_bytes[:8192]):
+        return _build_binary_unsupported_as_text_error(fp, raw_bytes[:128], len(raw_bytes), sha256=sha)
 
     all_lines = text.splitlines()
     total_lines = len(all_lines)
@@ -1803,8 +1886,12 @@ def write_file(
         return lnk_err_w
 
     eff_mode = (mode or "overwrite").strip().lower()
-    if eff_mode not in ("overwrite", "append"):
-        return {"ok": False, "path": str(fp), "error": f"Invalid mode `{mode}`: expected 'overwrite' or 'append'."}
+    if eff_mode not in ("overwrite", "append", "append_base64"):
+        return {
+            "ok": False,
+            "path": str(fp),
+            "error": f"Invalid mode `{mode}`: expected 'overwrite', 'append', or 'append_base64'.",
+        }
 
     disallow_ov = bool(_legacy_disallow_overwrite) or (overwrite is False)
     existed_before = fp.exists() and fp.is_file()
@@ -1817,7 +1904,7 @@ def write_file(
         }
 
     eff_enc = (encoding or "").strip()
-    is_b64 = eff_enc.lower() == "base64"
+    is_b64 = eff_enc.lower() == "base64" or eff_mode == "append_base64"
     old_preview_txt = ""
     if not is_b64 and existed_before and isinstance(content, str):
         has_redacted_marker = any(m in content for m in REDACTED_PLACEHOLDER_MARKERS)

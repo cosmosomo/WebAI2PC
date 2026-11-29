@@ -17,6 +17,7 @@ import shutil
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 from cosmos_mcp.core.guard import WorkspaceGuard, normalize_tier
+from cosmos_mcp.core.multimodal import get_multimodal_capabilities
 from cosmos_mcp.core.proc import (
     DEFAULT_BG_MAX_TTL_SECONDS,
     ProcessManager,
@@ -423,6 +424,7 @@ def get_status(
     )
     eff_enabled_packs = [str(x) for x in raw_packs] if raw_packs is not None else []
     available_packs = ["browser", "desktop"]
+    mm_caps = get_multimodal_capabilities()
 
     clean_jid = (job_id or "").strip()
     if clean_jid:
@@ -449,6 +451,7 @@ def get_status(
             "python_path": eff_python_path,
             "available_packs": available_packs,
             "enabled_packs": eff_enabled_packs,
+            "multimodal_capabilities": mm_caps,
         }
         if disk is not None:
             merged["disk"] = disk
@@ -481,6 +484,7 @@ def get_status(
         "tool_prefix": str(pol_extra.get("prefix") or pol_extra.get("tool_prefix") or g.tool_prefix),
         "available_packs": available_packs,
         "enabled_packs": eff_enabled_packs,
+        "multimodal_capabilities": mm_caps,
         "active_jobs": active_jobs,
         "recent_jobs": recent_jobs,
         "recent_workspace_activity": read_recent_activity(default_ws, limit=5, guard=g),
