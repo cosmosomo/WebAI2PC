@@ -1239,9 +1239,12 @@ def parse_v4a_patch(patch_content: str) -> Tuple[List[PatchOperation], Optional[
     start_idx: Optional[int] = None
     end_idx: Optional[int] = None
     for i, line in enumerate(lines):
-        if "*** Begin Patch" in line or "***Begin Patch" in line:
+        if line.startswith(("+", "-", " ")):
+            continue
+        stripped_ln = line.strip()
+        if start_idx is None and stripped_ln in ("*** Begin Patch", "***Begin Patch"):
             start_idx = i
-        elif "*** End Patch" in line or "***End Patch" in line:
+        elif stripped_ln in ("*** End Patch", "***End Patch"):
             end_idx = i
             break
 

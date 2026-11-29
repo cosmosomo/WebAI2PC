@@ -1315,6 +1315,14 @@
     if ($("chk-auto-inject-rules")) {
       $("chk-auto-inject-rules").checked = autoRulesVal;
     }
+    if ($("wb-project-rules-status-text")) {
+      $("wb-project-rules-status-text").textContent = autoRulesVal
+        ? "项目规范：自动附带已开启"
+        : "项目规范：自动附带已关闭";
+    }
+    if ($("wb-project-rules-jump-btn")) {
+      $("wb-project-rules-jump-btn").classList.toggle("is-off", !autoRulesVal);
+    }
 
     var lbChk = $("chk-allow-loopback-dev");
     var lbBox = $("allow-loopback-dev-box");
@@ -2170,6 +2178,15 @@
     if ($("chk-keep-awake")) $("chk-keep-awake").checked = !!conn.keep_awake;
     if ($("chk-autostart")) $("chk-autostart").checked = !!conn.autostart_enabled;
     if ($("chk-wake-autostart")) $("chk-wake-autostart").checked = !!conn.autostart_enabled;
+    if ($("chk-reset-l4-on-reboot")) {
+      var resetL4Val =
+        conn.reset_l4_on_reboot !== undefined
+          ? Boolean(conn.reset_l4_on_reboot)
+          : doc.reset_l4_on_reboot !== undefined
+          ? Boolean(doc.reset_l4_on_reboot)
+          : true;
+      $("chk-reset-l4-on-reboot").checked = resetL4Val;
+    }
 
     var pwBox = $("conn-pw-box");
     if (pwBox) {
@@ -2368,14 +2385,14 @@
       var isPrimary = idx === 0 || r === primary;
       var curMode = !isPrimary && modesMap[r] === "readonly" ? "readonly" : "readwrite";
       badge.className = "ws-role-meta " + (isPrimary ? "is-primary" : curMode === "readonly" ? "is-ro" : "is-rw");
-      badge.textContent = isPrimary ? "主读写目录" : curMode === "readonly" ? "只读父目录" : "读写目录";
+      badge.textContent = isPrimary ? "主读写目录" : curMode === "readonly" ? "只读参考目录" : "读写目录";
       left.appendChild(pathEl);
       left.appendChild(badge);
 
       var right = document.createElement("div");
       right.className = "ws-actions";
 
-      // Clean RW / Readonly-Parent pill switcher on every row
+      // Clean RW / Readonly-Reference pill switcher on every row
       var pillGroup = document.createElement("div");
       pillGroup.className = "ws-perm-pill-group";
       var btnRw = document.createElement("button");
@@ -2390,7 +2407,7 @@
       var btnRo = document.createElement("button");
       btnRo.type = "button";
       btnRo.className = "ws-perm-pill" + (curMode === "readonly" ? " active-ro" : "");
-      btnRo.textContent = "只读父目录";
+      btnRo.textContent = "只读参考目录";
       btnRo.addEventListener("click", function () {
         if (curMode === "readonly") return;
         mutateWorkspace({ action: "set_access", path: r, access: "readonly" });
@@ -2410,7 +2427,7 @@
         optRw.textContent = "读写";
         var optRo = document.createElement("option");
         optRo.value = "readonly";
-        optRo.textContent = "只读父目录";
+        optRo.textContent = "只读参考目录";
         if (curMode === "readonly") optRo.selected = true;
         else optRw.selected = true;
         permSel.appendChild(optRw);
@@ -3564,7 +3581,7 @@
       drawer.className = isOpen ? "tree-drawer open" : "tree-drawer";
     }
     if (openBtn) {
-      openBtn.textContent = isOpen ? "收起页内目录树" : "打开页内目录树选择文件夹";
+      openBtn.textContent = isOpen ? "收起目录树" : "浏览目录树";
     }
   }
 
@@ -3672,15 +3689,23 @@
     var bar = $("service-control-confirm-bar");
     var txt = $("service-control-confirm-text");
     var btn = $("confirm-service-action-btn");
+    var stopDisBtn = $("confirm-stop-disable-autostart-btn");
     if (!bar || !txt || !btn) return;
     if (actionKind === "stop") {
-      txt.textContent = "确认停止后台服务？停止后在途命令将被终止，本页面在重新启动服务前将无法连接。";
-      btn.textContent = "确认停止后台服务";
-      btn.className = "btn btn-danger btn-sm";
+      txt.textContent = "确认停止后台服务？可选择「仅本次停止」（保留原开机自启设置）或「停止并关闭开机自启」。";
+      btn.textContent = "仅本次停止";
+      btn.className = "btn btn-tonal btn-sm";
+      if (stopDisBtn) {
+        stopDisBtn.textContent = "停止并关闭开机自启";
+        stopDisBtn.style.display = "inline-flex";
+      }
     } else {
       txt.textContent = "确认重启后台服务？在途子进程将被清理并由守护进程自动拉起新实例。";
       btn.textContent = "确认重启后台服务";
       btn.className = "btn btn-primary btn-sm";
+      if (stopDisBtn) {
+        stopDisBtn.style.display = "none";
+      }
     }
     bar.style.display = "flex";
   }
@@ -4764,22 +4789,33 @@
       pendingServiceAction = "";
       $("service-control-confirm-bar").style.display = "none";
     });
-    $("confirm-service-action-btn").addEventListener("click", function () {
-      if (!pendingServiceAction) return;
-      var act = pendingServiceAction;
+    function submitServiceControlAction(act, disableAutostart) {
       $("service-control-confirm-bar").style.display = "none";
       pendingServiceAction = "";
       apiFetch("/api/studio/service-control", {
         method: "POST",
-        body: { action: act },
+        body: { action: act, disable_autostart: Boolean(disableAutostart) },
       }).then(function (d) {
         if (!d.ok) return showToast(d.error || "服务控制操作失败", true);
         if (act === "stop") {
+          if (disableAutostart || d.autostart_disabled) {
+            if ($("chk-autostart")) $("chk-autostart").checked = false;
+            if ($("chk-wake-autostart")) $("chk-wake-autostart").checked = false;
+          }
           setStatusIndicator("offline", "后台服务已发出停止信号");
         }
         showToast(d.message || "已发出服务控制信号", false);
       });
+    }
+    $("confirm-service-action-btn").addEventListener("click", function () {
+      if (!pendingServiceAction) return;
+      submitServiceControlAction(pendingServiceAction, false);
     });
+    if ($("confirm-stop-disable-autostart-btn")) {
+      $("confirm-stop-disable-autostart-btn").addEventListener("click", function () {
+        submitServiceControlAction("stop", true);
+      });
+    }
 
     // Session unlock / lock
     $("session-unlock-form").addEventListener("submit", function (ev) {
@@ -4835,15 +4871,19 @@
       });
     }
 
-    // Keep awake & autostart
+    // Keep awake, autostart & L4-to-L3 reboot fallback
     function saveRuntimePrefs() {
+      var bodyPayload = {
+        action: "set_runtime_prefs",
+        keep_awake: $("chk-keep-awake").checked,
+        autostart: $("chk-autostart").checked,
+      };
+      if ($("chk-reset-l4-on-reboot")) {
+        bodyPayload.reset_l4_on_reboot = $("chk-reset-l4-on-reboot").checked;
+      }
       apiFetch("/api/studio/connection", {
         method: "POST",
-        body: {
-          action: "set_runtime_prefs",
-          keep_awake: $("chk-keep-awake").checked,
-          autostart: $("chk-autostart").checked,
-        },
+        body: bodyPayload,
       }).then(function (d) {
         if (!d.ok) {
           showToast(d.error || "更新失败", true);
@@ -4863,6 +4903,18 @@
       $("chk-wake-autostart").addEventListener("change", function () {
         if ($("chk-autostart")) $("chk-autostart").checked = $("chk-wake-autostart").checked;
         saveRuntimePrefs();
+      });
+    }
+    if ($("chk-reset-l4-on-reboot")) {
+      $("chk-reset-l4-on-reboot").addEventListener("change", saveRuntimePrefs);
+    }
+    if ($("wb-project-rules-jump-btn")) {
+      $("wb-project-rules-jump-btn").addEventListener("click", function () {
+        openSettings("tools");
+        var rulesBox = $("auto-inject-rules-box");
+        if (rulesBox && rulesBox.scrollIntoView) {
+          rulesBox.scrollIntoView({ behavior: "smooth", block: "nearest" });
+        }
       });
     }
 

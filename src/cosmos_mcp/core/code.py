@@ -41,7 +41,7 @@ from cosmos_mcp.core.fs_tx import (
     get_file_lock,
     pop_latest_undo_entry_quiet,
 )
-from cosmos_mcp.core.guard import WorkspaceGuard
+from cosmos_mcp.core.guard import WorkspaceGuard, canonical_realpath
 from cosmos_mcp.core.patch import make_compact_diff
 from cosmos_mcp.core.path_heal import (
     check_object_literal_mapping_consistency,
@@ -50,6 +50,72 @@ from cosmos_mcp.core.path_heal import (
     is_link_or_junction,
     is_noise_dir_name,
 )
+
+REDACTED_PLACEHOLDER_MARKERS: Tuple[str, ...] = (
+    "[REDACTED_API_CREDENTIAL]",
+    "[REDACTED_SECRET]",
+    "[REDACTED_SECRET_BY_GUARD]",
+    "[REDACTED_PRIVATE_KEY_BY_GUARD]",
+    "[REDACTED_PRIVATE_KEY]",
+    "[REDACTED_MCP_TOKEN]",
+)
+
+
+def _resolve_authorized_link_target(
+    fp: Path,
+    guard: WorkspaceGuard,
+    *,
+    mode: str,
+    tool_name: str,
+) -> Tuple[Path, Optional[Dict[str, Any]]]:
+    if not is_link_or_junction(fp):
+        return fp, None
+    real_tgt = canonical_realpath(fp)
+    g_err = guard.check_path_access(str(real_tgt), mode=mode, tool_name=tool_name)
+    if g_err is not None:
+        return fp, {
+            "ok": False,
+            "blocked_by_guardrail": True,
+            "path": str(fp),
+            "error": g_err,
+        }
+    if is_link_or_junction(real_tgt):
+        return fp, {
+            "ok": False,
+            "blocked_by_guardrail": True,
+            "path": str(fp),
+            "error": f"Refusing unresolvable or circular symlink/junction: {fp}",
+        }
+    return real_tgt, None
+
+
+def _check_redacted_placeholder_writeback(
+    fp: Path,
+    orig_disk_text: str,
+    candidate_text: str,
+) -> Optional[Dict[str, Any]]:
+    if not candidate_text:
+        return None
+    hit_markers = [
+        m for m in REDACTED_PLACEHOLDER_MARKERS
+        if m in candidate_text and m not in orig_disk_text
+    ]
+    if not hit_markers:
+        return None
+    joined = ", ".join(hit_markers)
+    return {
+        "ok": False,
+        "error_code": "ERR_REDACTED_PLACEHOLDER_WRITEBACK",
+        "blocked_by_guardrail": True,
+        "redacted_placeholder_blocked": True,
+        "redacted_markers": hit_markers,
+        "path": str(fp),
+        "error": (
+            f"[REDACTED WRITEBACK BLOCKED]: Refusing to write redacted placeholder {joined} into `{fp.name}` "
+            f"because the original file on disk does not contain that literal marker. "
+            f"拒绝将脱敏占位符 {joined} 回写覆盖 `{fp.name}`，以免破坏磁盘原文件中的真实凭据。"
+        ),
+    }
 
 CODE_OUTLINE_EXTS: Set[str] = {
     ".py", ".pyi", ".js", ".mjs", ".cjs", ".jsx", ".ts", ".tsx",
@@ -1512,6 +1578,9 @@ def replace_symbol_body(
     if not r_info["ok"]:
         return {k: (str(v) if isinstance(v, Path) else v) for k, v in r_info.items() if v is not None}
     fp: Path = r_info["path"]
+    fp, lnk_err = _resolve_authorized_link_target(fp, g, mode="write", tool_name="replace_symbol_body")
+    if lnk_err is not None:
+        return lnk_err
     ws_root = _matching_ws_root(fp, g)
     ws_roots = [Path(r) for r in getattr(g, "workspace_roots", ()) or []]
     with get_file_lock(fp):
@@ -1539,12 +1608,16 @@ def replace_symbol_body(
         if rep_block and not rep_block.endswith("\n"):
             rep_block += "\n"
         updated_lf = "".join(lf_lines[: s_ln - 1]) + rep_block + "".join(lf_lines[e_ln:])
+        red_err = _check_redacted_placeholder_writeback(fp, lf_text, updated_lf)
+        if red_err is not None:
+            return red_err
         final_bytes = encode_with_detected_encoding(preserve_line_endings_for_edit(raw_text, updated_lf), enc_tag)
         commit = atomic_validate_and_replace(
             fp,
             final_bytes,
             enforce_syntax=bool(check_syntax),
             save_snapshot=True,
+            pre_read_bytes=raw_bytes,
             workspace_root=ws_root,
             workspace_roots=ws_roots,
             state_root=g.effective_state_root(),
@@ -1582,6 +1655,9 @@ def insert_after_symbol(
     if not r_info["ok"]:
         return {k: (str(v) if isinstance(v, Path) else v) for k, v in r_info.items() if v is not None}
     fp: Path = r_info["path"]
+    fp, lnk_err_ins = _resolve_authorized_link_target(fp, g, mode="write", tool_name="insert_after_symbol")
+    if lnk_err_ins is not None:
+        return lnk_err_ins
     ws_root = _matching_ws_root(fp, g)
     ws_roots = [Path(r) for r in getattr(g, "workspace_roots", ()) or []]
     with get_file_lock(fp):
@@ -1610,12 +1686,16 @@ def insert_after_symbol(
                 prefix += "\n"
             updated_lf = prefix + "\n" + ins_block + "".join(lf_lines[e_ln:])
             inserted_at = e_ln + 1
+        red_err_ins = _check_redacted_placeholder_writeback(fp, lf_text, updated_lf)
+        if red_err_ins is not None:
+            return red_err_ins
         final_bytes = encode_with_detected_encoding(preserve_line_endings_for_edit(raw_text, updated_lf), enc_tag)
         commit = atomic_validate_and_replace(
             fp,
             final_bytes,
             enforce_syntax=bool(check_syntax),
             save_snapshot=True,
+            pre_read_bytes=raw_bytes,
             workspace_root=ws_root,
             workspace_roots=ws_roots,
             state_root=g.effective_state_root(),
@@ -2083,6 +2163,9 @@ def rename_symbol(
         return {k: (str(v) if isinstance(v, Path) else v) for k, v in r_info.items() if v is not None}
 
     root_p: Path = r_info["path"]
+    root_p, lnk_err_ren = _resolve_authorized_link_target(root_p, g, mode=req_mode, tool_name="rename_symbol")
+    if lnk_err_ren is not None:
+        return lnk_err_ren
     cand_files = _iter_workspace_code_files(root_p, g, exts=RENAMEABLE_CODE_EXTS, max_files=600)
     if not dry_run:
         cand_files = [fp for fp in cand_files if g.check_path_access(str(fp), mode="write") is None]
@@ -2167,6 +2250,9 @@ def rename_symbol(
                     upd_lf, cnt = _rename_identifier_in_code(lf_txt, old_leaf, clean_new)
 
             if cnt > 0 and upd_lf != lf_txt:
+                red_err_rn = _check_redacted_placeholder_writeback(fp, lf_txt, upd_lf)
+                if red_err_rn is not None:
+                    return {**red_err_rn, "dry_run": bool(dry_run), "failed_path": str(fp), "rolled_back_all": True}
                 final_b = encode_with_detected_encoding(preserve_line_endings_for_edit(raw_txt, upd_lf), enc_tag)
                 planned.append((fp, raw_b, final_b, cnt, make_compact_diff(lf_txt, upd_lf, filename=fp.name, max_lines=16)))
 
@@ -2200,6 +2286,7 @@ def rename_symbol(
                     final_b,
                     enforce_syntax=True,
                     save_snapshot=True,
+                    pre_read_bytes=orig_b,
                     workspace_root=ws_root,
                     workspace_roots=ws_roots,
                     state_root=sr,

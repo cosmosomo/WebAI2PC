@@ -31,7 +31,13 @@ from cosmos_mcp.core import (
     web as web_research,
 )
 from cosmos_mcp.core.config import DEFAULT_CORE_TOOLS, normalize_tier as normalize_tier_full
-from cosmos_mcp.core.contracts import ExecutionHook, SafetyBand, ToolSpec
+from cosmos_mcp.core.contracts import (
+    CTX_REV_CORE_TOOLS,
+    CTX_REV_DESCRIPTION,
+    ExecutionHook,
+    SafetyBand,
+    ToolSpec,
+)
 from cosmos_mcp.core.fs_io import encode_with_detected_encoding
 from cosmos_mcp.core.guard import WorkspaceGuard, _READONLY_CALL_CTX, normalize_tier
 from cosmos_mcp.core.path_heal import is_link_or_junction
@@ -637,9 +643,11 @@ def build_core_tools(
         guide: str = "",
         open_page: str = "",
         check_update: bool = False,
+        rules_path: str = "",
+        reset_rules_cache: Any = False,
         caller: str = "",
     ) -> Dict[str, Any]:
-        _ = caller
+        _ = (caller, rules_path, reset_rules_cache)
         is_ro_endpoint = bool(status_ro_var.get())
         is_remote_req = False
         try:
@@ -1394,6 +1402,16 @@ def build_core_tools(
                     "Optional read-only flag (default false) to check GitHub for newer Cosmos MCP releases or commits.",
                     default=False,
                 ),
+                "rules_path": _prop(
+                    "string",
+                    "Optional: directory or file path to explicitly load full project rules (AGENTS.md/CLAUDE.md/.claude/rules) on demand, e.g. after context compaction or when receiving _project_instructions_ref.",
+                    default="",
+                ),
+                "reset_rules_cache": {
+                    "anyOf": [{"type": "boolean"}, {"type": "string"}],
+                    "default": False,
+                    "description": "Optional: set true to reset the current session's project rules cursors (when caller/session_id is provided), or clear all sessions globally when caller/session_id is omitted or 'all'/'global' is passed.",
+                },
             }),
             idempotent=True,
         ),

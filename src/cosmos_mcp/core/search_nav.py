@@ -704,7 +704,7 @@ def search_code(
     rg_bin = (find_ripgrep_binary() if allow_subprocess else None) if not is_single_structured_doc else None
 
     if rg_bin:
-        cmd = [rg_bin, "--color=never", "--max-filesize", "2M"]
+        cmd = [rg_bin, "--no-config", "--color=never", "--max-filesize", "2M"]
         cmd.append("-l") if files_only else cmd.extend(["-n", "--with-filename", "--no-heading", "-m", str(cap)])
         if case_insensitive:
             cmd.append("-i")
@@ -759,8 +759,22 @@ def search_code(
                         hit_tuples.append((cp_res, int(m_ln.group(2)), m_ln.group(3)[:220]))
                         if len(hit_tuples) >= cap:
                             break
-                if not matched_files and not hit_tuples and (any(ord(ch) > 127 for ch in eff_pattern) or _dir_has_utf16_candidate(base)):
-                    used_rg = False
+                if (
+                    not matched_files
+                    and not hit_tuples
+                    and base.is_file()
+                    and base.suffix.lower() not in BINARY_SEARCH_EXTS
+                ):
+                    try:
+                        probe_b = base.read_bytes()[:4096]
+                        if b"\x00" in probe_b:
+                            used_rg = False
+                        else:
+                            probe_b.decode("utf-8")
+                    except UnicodeDecodeError:
+                        used_rg = False
+                    except OSError:
+                        pass
         except (FileNotFoundError, PermissionError, subprocess.TimeoutExpired, OSError):
             used_rg = False
 

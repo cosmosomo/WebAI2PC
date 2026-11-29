@@ -496,11 +496,6 @@ class CrossProcessFileLock:
                     else:
                         import fcntl
 
-                        if lock_path is not None:
-                            try:
-                                lock_path.unlink()
-                            except OSError:
-                                pass
                         fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
                 except OSError:
                     pass
@@ -1258,10 +1253,170 @@ def prune_undo_snapshots(
                         if changed:
                             atomic_write_json(idx_p, cleaned)
 
+    redo_dir = actual_snap_dir.parent / ".redo"
+    if redo_dir.is_dir() and not _is_protected_trash_path(redo_dir):
+        referenced_redo_norms: set[str] = set()
+        if redo_idx is not None and redo_idx.is_file():
+            with contextlib.suppress(Exception), get_file_lock(redo_idx):
+                raw_r = json.loads(redo_idx.read_text(encoding="utf-8"))
+                if isinstance(raw_r, dict):
+                    for r_list in raw_r.values():
+                        if not isinstance(r_list, list):
+                            continue
+                        for rec in r_list:
+                            if isinstance(rec, dict) and rec.get("redo_path"):
+                                rp_s = str(rec["redo_path"]).strip()
+                                if rp_s:
+                                    referenced_redo_norms.add(os.path.normcase(rp_s))
+                                    with contextlib.suppress(Exception):
+                                        referenced_redo_norms.add(os.path.normcase(str(Path(rp_s).resolve())))
+        with contextlib.suppress(OSError):
+            with os.scandir(redo_dir) as it_r:
+                for de_r in it_r:
+                    with contextlib.suppress(OSError):
+                        if not de_r.is_file(follow_symlinks=False):
+                            continue
+                        rfp = Path(de_r.path)
+                        r_norm = os.path.normcase(str(rfp))
+                        r_res_norm = os.path.normcase(str(rfp.resolve()))
+                        if r_norm not in referenced_redo_norms and r_res_norm not in referenced_redo_norms:
+                            rsz = int(de_r.stat(follow_symlinks=False).st_size)
+                            rfp.unlink(missing_ok=True)
+                            evicted_cnt += 1
+                            evicted_bytes += rsz
+
     return {"evicted_count": evicted_cnt, "evicted_bytes": evicted_bytes}
 
 
 _prune_undo_snapshots = prune_undo_snapshots
+
+
+def _collect_referenced_redo_norms(redo_data: Dict[str, Any]) -> set[str]:
+    norms: set[str] = set()
+    for r_list in redo_data.values():
+        if not isinstance(r_list, list):
+            continue
+        for rec in r_list:
+            if isinstance(rec, dict) and rec.get("redo_path"):
+                rp_s = str(rec["redo_path"]).strip()
+                if rp_s:
+                    norms.add(os.path.normcase(rp_s))
+                    with contextlib.suppress(Exception):
+                        norms.add(os.path.normcase(str(Path(rp_s).resolve())))
+    return norms
+
+
+def _unlink_unreferenced_redo_candidates(
+    redo_dir: Path,
+    redo_data: Dict[str, Any],
+    candidates: Sequence[Any],
+) -> None:
+    if not candidates or _is_protected_trash_path(redo_dir):
+        return
+    ref_norms = _collect_referenced_redo_norms(redo_data)
+    for rec in candidates:
+        rp_s = str(rec.get("redo_path") if isinstance(rec, dict) else rec or "").strip()
+        if not rp_s:
+            continue
+        rp = Path(rp_s)
+        if is_link_or_junction(rp) or not _is_under_dir(rp, redo_dir):
+            continue
+        rp_norm = os.path.normcase(str(rp))
+        with contextlib.suppress(Exception):
+            rp_res_norm = os.path.normcase(str(rp.resolve()))
+        if rp_norm in ref_norms or rp_res_norm in ref_norms:
+            continue
+        with contextlib.suppress(OSError):
+            rp.unlink(missing_ok=True)
+
+
+def _cleanup_evicted_trash_records(evicted_records: Sequence[Any], trash_dir: Path) -> None:
+    if not evicted_records:
+        return
+    td_res = trash_dir.resolve()
+    for rec in evicted_records:
+        if not isinstance(rec, dict):
+            continue
+        tp_raw = str(rec.get("trash_path") or "").strip()
+        if not tp_raw:
+            continue
+        tp = Path(tp_raw)
+        with contextlib.suppress(OSError):
+            # Ensure parent resides inside managed `trash_dir` without following leaf symlinks
+            if tp.parent.resolve() != td_res and not _is_under_dir(tp.parent.resolve(), td_res):
+                continue
+            if is_link_or_junction(tp) or tp.is_file():
+                tp.unlink(missing_ok=True)
+            elif tp.is_dir():
+                shutil.rmtree(tp, ignore_errors=True)
+            meta_p = Path(f"{tp}.link_meta.json")
+            if meta_p.parent.resolve() == td_res and meta_p.is_file() and not is_link_or_junction(meta_p):
+                meta_p.unlink(missing_ok=True)
+
+
+def _atomic_restore_snapshot_to_target(
+    snap_p: Path,
+    target_p: Path,
+    *,
+    mode_override: Optional[int] = None,
+    state_root: Optional[Union[str, Path]] = None,
+    guard: Optional[Any] = None,
+    undo_dir: Optional[Union[str, Path]] = None,
+) -> bytes:
+    """Atomically stage and `os.replace` a history snapshot onto `target_p` after re-checking non-symlink invariants."""
+    if is_link_or_junction(target_p) or is_link_or_junction(target_p.parent):
+        raise PermissionError(f"Refusing to restore snapshot onto symlink or junction path: {target_p}")
+    target_p.parent.mkdir(parents=True, exist_ok=True)
+    if is_link_or_junction(target_p.parent):
+        raise PermissionError(f"Refusing to restore snapshot under symlink or junction parent: {target_p.parent}")
+    payload = snap_p.read_bytes()
+    eff_mode = mode_override
+    if eff_mode is None:
+        with contextlib.suppress(OSError):
+            st_cur = target_p.lstat()
+            if stat.S_ISREG(st_cur.st_mode):
+                eff_mode = stat.S_IMODE(st_cur.st_mode)
+    if eff_mode is None:
+        with contextlib.suppress(OSError):
+            eff_mode = stat.S_IMODE(snap_p.stat().st_mode)
+
+    stage_dir_opt = resolve_same_volume_staging_dir(
+        target_p,
+        state_root=state_root,
+        guard=guard,
+        undo_dir=undo_dir,
+    )
+    stage_dir = stage_dir_opt if stage_dir_opt is not None else target_p.parent
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    ext = target_p.suffix.lower()
+    stage_suffix = ext if re.fullmatch(r"\.[a-z0-9_]{1,16}", ext) else ".tmp"
+    stage_file = stage_dir / f".cosmos_restore_{os.getpid()}_{threading.get_ident()}_{time.time_ns()}{stage_suffix}"
+    try:
+        with stage_file.open("wb") as sf:
+            sf.write(payload)
+            sf.flush()
+            os.fsync(sf.fileno())
+        if eff_mode is not None and (sys.platform != "win32" or (eff_mode & stat.S_IWRITE)):
+            with contextlib.suppress(OSError):
+                os.chmod(str(stage_file), eff_mode)
+        if is_link_or_junction(target_p):
+            raise PermissionError(f"Refusing to overwrite symlink or junction target: {target_p}")
+        for rep_try in range(6):
+            try:
+                os.replace(str(stage_file), str(target_p))
+                break
+            except PermissionError:
+                if rep_try == 5 or find_office_temp_lock_file(target_p) is not None:
+                    raise
+                time.sleep(0.012 * (rep_try + 1))
+        if eff_mode is not None and sys.platform != "win32":
+            with contextlib.suppress(OSError):
+                os.chmod(str(target_p), eff_mode)
+        return payload
+    finally:
+        if stage_file.exists():
+            with contextlib.suppress(OSError):
+                stage_file.unlink()
 
 
 def _clear_redo_for_path(redo_idx: Path, target_p: Path) -> None:
@@ -1272,8 +1427,10 @@ def _clear_redo_for_path(redo_idx: Path, target_p: Path) -> None:
         if isinstance(redo_data, dict):
             k = _lookup_history_key(redo_data, target_p)
             if k in redo_data:
-                redo_data.pop(k, None)
+                evicted_entries = redo_data.pop(k, None)
                 atomic_write_json(redo_idx, redo_data)
+                if isinstance(evicted_entries, list):
+                    _unlink_unreferenced_redo_candidates(redo_idx.parent / ".redo", redo_data, evicted_entries)
 
 
 def save_undo_snapshot(
@@ -1675,7 +1832,10 @@ def safe_trash_file(
                             "reason": reason,
                         },
                     )
+                    overflow_l = records_l[500:]
                     atomic_write_json(trash_idx, records_l[:500])
+                if overflow_l:
+                    _cleanup_evicted_trash_records(overflow_l, trash_dir)
 
                 return {
                     "ok": True,
@@ -1757,7 +1917,10 @@ def safe_trash_file(
                         "reason": reason,
                     },
                 )
+                overflow_r = records[500:]
                 atomic_write_json(trash_idx, records[:500])
+            if overflow_r:
+                _cleanup_evicted_trash_records(overflow_r, trash_dir)
 
             if record_undo and not should_skip_undo_snapshot(
                 p, workspace_root=workspace_root, workspace_roots=workspace_roots
@@ -2128,8 +2291,11 @@ def _push_redo_entry(undo_base: Path, target_p: Path, entry: Dict[str, Any]) -> 
         key = _lookup_history_key(redo_data, target_p)
         hist = list(redo_data.get(key) or [])
         hist.insert(0, entry_copy)
+        overflow_hist = hist[MAX_UNDO_PER_FILE:]
         redo_data[key] = hist[:MAX_UNDO_PER_FILE]
         atomic_write_json(redo_idx, redo_data)
+        if overflow_hist:
+            _unlink_unreferenced_redo_candidates(undo_base / ".redo", redo_data, overflow_hist)
 
 
 def _pop_redo_entry(undo_base: Path, target_p: Path) -> None:
@@ -2146,12 +2312,13 @@ def _pop_redo_entry(undo_base: Path, target_p: Path) -> None:
         key = _lookup_history_key(redo_data, target_p)
         hist = redo_data.get(key)
         if isinstance(hist, list) and hist:
-            hist.pop(0)
+            popped = hist.pop(0)
             if hist:
                 redo_data[key] = hist
             else:
                 redo_data.pop(key, None)
             atomic_write_json(redo_idx, redo_data)
+            _unlink_unreferenced_redo_candidates(undo_base / ".redo", redo_data, [popped])
 
 
 def undo_last_edit(
@@ -2332,10 +2499,24 @@ def undo_last_edit(
                     if not restored_ok:
                         if redo_snap_p is None or not redo_snap_p.is_file():
                             return {"ok": False, "action": "redo", "path": key, "error": "Redo snapshot missing on disk."}
-                        p.parent.mkdir(parents=True, exist_ok=True)
-                        shutil.copy2(str(redo_snap_p), str(p))
+                        if is_link_or_junction(p) or is_link_or_junction(p.parent):
+                            return {
+                                "ok": False,
+                                "action": "redo",
+                                "blocked_by_guardrail": True,
+                                "path": key,
+                                "error": f"Refusing to restore onto symlink or junction target: {p}",
+                            }
+                        final_b = _atomic_restore_snapshot_to_target(
+                            redo_snap_p,
+                            p,
+                            state_root=state_root,
+                            guard=guard,
+                            undo_dir=chosen_base,
+                        )
+                    else:
+                        final_b = p.read_bytes() if p.is_file() else b""
 
-                    final_b = p.read_bytes() if p.is_file() else b""
                     final_sha = hashlib.sha256(final_b).hexdigest().lower()
                     undo_idx_r = chosen_base / "index.json"
                     with get_file_lock(undo_idx_r):
@@ -2361,12 +2542,13 @@ def undo_last_edit(
                         atomic_write_json(undo_idx_r, u_data)
 
                     with get_file_lock(chosen_redo_idx):
-                        redo_hist.pop(0)
+                        popped_r0 = redo_hist.pop(0)
                         if redo_hist:
                             redo_data[redo_key] = redo_hist
                         else:
                             redo_data.pop(redo_key, None)
                         atomic_write_json(chosen_redo_idx, redo_data)
+                        _unlink_unreferenced_redo_candidates(chosen_base / ".redo", redo_data, [popped_r0])
                     return {
                         "ok": True,
                         "action": "redo",
@@ -2379,10 +2561,20 @@ def undo_last_edit(
 
                 if redo_snap_p is None or not redo_snap_p.is_file():
                     return {"ok": False, "action": "redo", "path": key, "error": f"Redo snapshot missing: {redo_snap_p}"}
+                if is_link_or_junction(p) or is_link_or_junction(p.parent):
+                    return {
+                        "ok": False,
+                        "action": "redo",
+                        "blocked_by_guardrail": True,
+                        "path": key,
+                        "error": f"Refusing to restore onto symlink or junction target: {p}",
+                    }
 
                 if p.is_file():
+                    cur_p_bytes = p.read_bytes()
                     save_undo_snapshot(
                         p,
+                        pre_read_bytes=cur_p_bytes,
                         workspace_root=workspace_root,
                         workspace_roots=workspace_roots,
                         undo_dir=chosen_base,
@@ -2390,17 +2582,22 @@ def undo_last_edit(
                         guard=guard,
                         clear_redo=False,
                     )
-                p.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(redo_snap_p), str(p))
-                final_b = p.read_bytes()
+                final_b = _atomic_restore_snapshot_to_target(
+                    redo_snap_p,
+                    p,
+                    state_root=state_root,
+                    guard=guard,
+                    undo_dir=chosen_base,
+                )
                 final_sha = hashlib.sha256(final_b).hexdigest().lower()
                 with get_file_lock(chosen_redo_idx):
-                    redo_hist.pop(0)
+                    popped_r1 = redo_hist.pop(0)
                     if redo_hist:
                         redo_data[redo_key] = redo_hist
                     else:
                         redo_data.pop(redo_key, None)
                     atomic_write_json(chosen_redo_idx, redo_data)
+                    _unlink_unreferenced_redo_candidates(chosen_base / ".redo", redo_data, [popped_r1])
                 return {
                     "ok": True,
                     "action": "redo",
@@ -2594,7 +2791,13 @@ def undo_last_edit(
                     elif ov_snap and not dst_p.exists():
                         ov_snap_p = Path(ov_snap).resolve()
                         if ov_snap_p.is_file() and any(_is_under_dir(ov_snap_p, ud) for ud in allowed_undo_dirs):
-                            shutil.copy2(str(ov_snap_p), str(dst_p))
+                            _atomic_restore_snapshot_to_target(
+                                ov_snap_p,
+                                dst_p,
+                                state_root=state_root,
+                                guard=guard,
+                                undo_dir=chosen_u_base,
+                            )
                 except Exception as exc:
                     return {"ok": False, "action": "undo", "undone_op": op_type, "path": str(dst_p), "error": f"{type(exc).__name__}: {exc}"}
 
@@ -2720,6 +2923,14 @@ def undo_last_edit(
                 }
             if not snap_p.is_file():
                 return {"ok": False, "action": "undo", "path": key, "error": f"Snapshot file missing: {snap_p}"}
+            if is_link_or_junction(p) or is_link_or_junction(p.parent):
+                return {
+                    "ok": False,
+                    "action": "undo",
+                    "blocked_by_guardrail": True,
+                    "path": key,
+                    "error": f"Refusing to undo onto symlink or junction target: {p}",
+                }
 
             if p.exists():
                 pre_lk = check_office_or_os_file_lock(p, exc=None, for_write=True)
@@ -2760,12 +2971,14 @@ def undo_last_edit(
                     )
                     pushed_redo = True
 
-                p.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy2(str(snap_p), str(p))
-                if orig_imode is not None and sys.platform != "win32":
-                    with contextlib.suppress(OSError):
-                        os.chmod(str(p), orig_imode)
-                restored_b = p.read_bytes()
+                restored_b = _atomic_restore_snapshot_to_target(
+                    snap_p,
+                    p,
+                    mode_override=orig_imode,
+                    state_root=state_root,
+                    guard=guard,
+                    undo_dir=chosen_u_base,
+                )
             except OSError as io_exc:
                 if redo_file_opt is not None:
                     with contextlib.suppress(OSError):
