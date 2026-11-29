@@ -3,7 +3,7 @@
 Verifies:
 1. CLI cold-start binds current project `Path.cwd()` (fallback `~/CosmosWorkspace` on system dirs),
    `keep_awake=True` default, no-arg `start` preserves saved `cloudflare`/`cloudflare_token`/`custom` modes,
-   `Pillow>=10.0.0` & `pypdf>=4.0.0` in `CORE_RUNTIME_PIP_SPECS`, `一键启动_Cosmos_MCP.bat` creation & uninstall cleanup,
+   `Pillow>=12.2.0` & `pypdf>=6.0.0` in `CORE_RUNTIME_PIP_SPECS`, `一键启动_Cosmos_MCP.bat` creation & uninstall cleanup,
    and 100% zero `tailscale` residue across `launcher/` and `studio/`.
 2. Live temporary local instance rendered in `--headless=new` Chromium/Edge at `1440x900` (desktop) and `390x844` (mobile):
    layout integrity, zero horizontal overflow, synchronized status light + label, and zero bare internal codes.
@@ -51,10 +51,14 @@ def test_zero_tailscale_residue_across_launcher_and_studio() -> None:
 
 def test_bootstrap_specs_include_pillow_and_pypdf() -> None:
     specs_joined = " | ".join(bootstrap.CORE_RUNTIME_PIP_SPECS)
-    assert "Pillow>=10.0.0" in specs_joined
-    assert "pypdf>=4.0.0" in specs_joined
-    assert "PIL" in bootstrap.CORE_RUNTIME_IMPORTS
-    assert "pypdf" in bootstrap.CORE_RUNTIME_IMPORTS
+    assert "Pillow>=12.2.0" in specs_joined
+    assert "pypdf>=6.0.0" in specs_joined
+    assert "openpyxl>=3.1.5" in specs_joined
+    assert "pypdfium2>=5.0.0" in specs_joined
+    assert "resvg-py>=0.5.0" in specs_joined
+    assert "tinytag>=2.1.0" in specs_joined
+    for mod_name in ("PIL", "pypdf", "openpyxl", "pypdfium2", "resvg_py", "tinytag"):
+        assert mod_name in bootstrap.CORE_RUNTIME_IMPORTS
 
 
 def test_cold_start_defaults_cwd_keep_awake_and_system_dir_fallback(tmp_path: Path) -> None:

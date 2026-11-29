@@ -65,9 +65,12 @@ OPTIONAL_DOCS_IMPORTS: Tuple[str, ...] = (
     "PIL",
     "pypdf",
     "openpyxl",
+    "pypdfium2",
+    "resvg_py",
+    "tinytag",
 )
 
-# Full default bootstrap target imports (`check_runtime_deps_ready` checks `STRICT_CORE_IMPORTS` so core starts even if docs degrade)
+# Full default bootstrap target imports (`check_runtime_deps_ready` validates `CORE_RUNTIME_IMPORTS` by default so `--system-site-packages` never skips missing multimodal wheels)
 CORE_RUNTIME_IMPORTS: Tuple[str, ...] = STRICT_CORE_IMPORTS + OPTIONAL_DOCS_IMPORTS
 
 STRICT_CORE_PIP_SPECS: Tuple[str, ...] = (
@@ -83,11 +86,13 @@ STRICT_CORE_PIP_SPECS: Tuple[str, ...] = (
     "cryptography>=46.0.7",
 )
 
-# Keep literal `Pillow>=10.0.0` and `pypdf>=4.0.0` tokens compatible with `tests/test_s4_studio_launcher.py`
 OPTIONAL_DOCS_PIP_SPECS: Tuple[str, ...] = (
-    "Pillow>=10.0.0",
-    "pypdf>=4.0.0",
+    "Pillow>=12.2.0",
+    "pypdf>=6.0.0",
     "openpyxl>=3.1.5",
+    "pypdfium2>=5.0.0",
+    "resvg-py>=0.5.0",
+    "tinytag>=2.1.0",
 )
 
 CORE_RUNTIME_PIP_SPECS: Tuple[str, ...] = STRICT_CORE_PIP_SPECS + OPTIONAL_DOCS_PIP_SPECS
@@ -884,18 +889,24 @@ def check_runtime_deps_ready(
     *,
     require_cosmos_mcp: bool = False,
     inject_repo_src: bool = True,
+    include_docs: bool = True,
 ) -> bool:
-    """Fast offline import + minimum version (`mcp>=1.30.0`, `pydantic>=2.11.0`) check."""
+    """Fast offline import + minimum version (`mcp>=1.30.0`, `pydantic>=2.11.0`, `Pillow>=12.2.0`, `pypdf>=6.0.0`, etc.) check."""
     exe = str(python_exe or "").strip()
     if not exe or not Path(exe).is_file():
         return False
-    mods = list(STRICT_CORE_IMPORTS) + [m for m in extra_imports if m and m not in STRICT_CORE_IMPORTS]
+    console_cand = resolve_console_python(exe)
+    if console_cand and Path(console_cand).is_file():
+        exe = str(console_cand)
+    base_imports = CORE_RUNTIME_IMPORTS if include_docs else STRICT_CORE_IMPORTS
+    mods = list(base_imports) + [m for m in extra_imports if m and m not in base_imports]
     if require_cosmos_mcp and "cosmos_mcp" not in mods:
         mods.append("cosmos_mcp")
 
     probe_code = (
         "import importlib, importlib.metadata as md, json, re, sys\n"
         f"mods = {json.dumps(mods)}\n"
+        f"check_docs = {bool(include_docs)!r}\n"
         "for m in mods:\n"
         "    importlib.import_module(m)\n"
         "def _v(pkg):\n"
@@ -909,6 +920,17 @@ def check_runtime_deps_ready(
         "min_pyd = (2, 12, 0) if sys.version_info >= (3, 14) else (2, 11, 0)\n"
         "if _v('pydantic') < min_pyd:\n"
         "    raise SystemExit(3)\n"
+        "if check_docs:\n"
+        "    for pkg_nm, min_ver in (\n"
+        "        ('Pillow', (12, 2, 0)),\n"
+        "        ('pypdf', (6, 0, 0)),\n"
+        "        ('openpyxl', (3, 1, 5)),\n"
+        "        ('pypdfium2', (4, 30, 0)),\n"
+        "        ('resvg-py', (0, 5, 0)),\n"
+        "        ('tinytag', (2, 1, 0)),\n"
+        "    ):\n"
+        "        if _v(pkg_nm) < min_ver:\n"
+        "            raise SystemExit(4)\n"
         "print('COSMOS_DEPS_OK')\n"
     )
     env = _clean_subproc_env()

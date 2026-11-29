@@ -23,6 +23,7 @@ from cosmos_mcp.capabilities.skills.vetter import (
     decode_text_with_bom_and_cookie,
     has_sequential_stub_run,
 )
+from cosmos_mcp.core.multimodal import inspect_skill_resource_multimodal
 
 __all__ = [
     "list_skill_resources",
@@ -410,8 +411,9 @@ def load_skill_content(
     index: Optional[LocalSkillIndex] = None,
     *,
     include_disabled: bool = False,
-) -> Dict[str, Any]:
-    """Locate a local skill by name or directory name and progressively load a UTF-8/UTF-16 file inside it."""
+    return_blocks: bool = False,
+) -> Union[Dict[str, Any], List[Dict[str, Any]]]:
+    """Locate a local skill by name or directory name and progressively load a UTF-8/UTF-16 or multimodal asset file inside it."""
     clean_name = (name or "").strip().lstrip("/").strip()
     if not clean_name:
         return {"ok": False, "blocked_by_security_gate": False, "error": "Skill name must not be empty."}
@@ -502,13 +504,73 @@ def load_skill_content(
 
     try:
         raw_bytes = target_file.read_bytes()
-        raw_content = decode_text_with_bom_and_cookie(raw_bytes, target_file.suffix)
     except OSError as exc:
         return {
             "ok": False,
             "blocked_by_security_gate": False,
             "error": f"Failed to read skill file '{rel_posix}': {exc}",
         }
+
+    resources = list_skill_resources(skill_dir, max_depth=3)
+
+    mm_info = inspect_skill_resource_multimodal(target_file, raw_bytes)
+    if mm_info is not None:
+        if not mm_info.get("ok"):
+            return {
+                **mm_info,
+                "blocked_by_security_gate": False,
+                "name": record.name,
+                "file": rel_posix,
+            }
+        raw_mm_txt = sanitize_skill_text(str(mm_info.get("text_content") or ""))
+        total_mm_chars = len(raw_mm_txt)
+        safe_mm_off = max(0, min(int(offset or 0), total_mm_chars))
+        eff_mm_max = max(1, int(max_chars or 24000))
+        end_mm_off = min(safe_mm_off + eff_mm_max, total_mm_chars)
+        mm_slice = raw_mm_txt[safe_mm_off:end_mm_off]
+        mm_trunc = end_mm_off < total_mm_chars
+        mm_final = (
+            _wrap_untrusted_skill_payload(mm_slice, record.name, rel_posix, record.trust_tier)
+            if wrap_untrusted
+            else mm_slice
+        )
+        blocks_list = list(mm_info.get("content_blocks") or [])
+        if return_blocks and blocks_list:
+            return blocks_list
+        return {
+            "ok": True,
+            "enabled": bool(record.enabled),
+            "name": record.name,
+            "dir_name": record.dir_name,
+            "description": record.description,
+            "source_scope": record.source_scope,
+            "trust_tier": record.trust_tier,
+            "file": rel_posix,
+            "resolved_path": str(target_file),
+            "is_multimodal": True,
+            "is_binary": bool(mm_info.get("is_binary", False)),
+            "mime_type": str(mm_info.get("mime_type") or "application/octet-stream"),
+            "content": mm_final,
+            "content_blocks": blocks_list,
+            "offset": safe_mm_off,
+            "max_chars": eff_mm_max,
+            "total_chars": total_mm_chars,
+            "truncated": mm_trunc,
+            "next_offset": end_mm_off if mm_trunc else None,
+            "wrapped_untrusted": bool(wrap_untrusted),
+            "has_scripts": len(resources["scripts"]) > 0,
+            "resources": {
+                "references": resources["references"],
+                "scripts": resources["scripts"],
+                "assets": resources["assets"],
+            },
+            "references": resources["references"],
+            "scripts": resources["scripts"],
+            "assets": resources["assets"],
+            "resolved_scripts": resources["resolved_scripts"],
+        }
+
+    raw_content = decode_text_with_bom_and_cookie(raw_bytes, target_file.suffix)
 
     sanitized_full = sanitize_skill_text(raw_content)
     total_chars = len(sanitized_full)
@@ -525,8 +587,6 @@ def load_skill_content(
         if wrap_untrusted
         else page_slice
     )
-
-    resources = list_skill_resources(skill_dir, max_depth=3)
 
     return {
         "ok": True,
