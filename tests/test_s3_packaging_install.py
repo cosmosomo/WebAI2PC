@@ -366,10 +366,16 @@ def test_autostart_prefers_python_embed_and_packaging_gates(tmp_path: Path) -> N
     )
     assert auto_res["ok"] is True
     reg_cmd_path = fake_reg[auto_res["entry_name"]].strip().strip('"')
-    if sys.platform == "win32":
-        assert Path(reg_cmd_path).resolve() == Path(auto_res["script_path"]).resolve()
-    else:
-        assert os.path.normcase(str(auto_res["script_path"])) == os.path.normcase(reg_cmd_path)
+    script_resolved = Path(auto_res["script_path"]).resolve()
+    reg_resolved = Path(reg_cmd_path).resolve()
+    if reg_resolved != script_resolved:
+        # When tmp_path exceeds the 110-char Windows Run-key budget (e.g. macOS
+        # /private/var/folders/.../pytest-of-runner/...), autostart writes a short
+        # trampoline .cmd that delegates via `call "<script_path>"`.
+        assert reg_resolved.is_file(), f"trampoline cmd missing: {reg_cmd_path}"
+        tramp_txt = reg_resolved.read_text(encoding="utf-8", errors="replace")
+        assert os.path.normcase(str(auto_res["script_path"])) in os.path.normcase(tramp_txt)
+        assert len(fake_reg[auto_res["entry_name"]]) <= 260
     assert os.path.normcase(str(embed_pyw)) == os.path.normcase(str(auto_res["target_argv"][0]))
     assert os.path.normcase(str(embed_pyw)) in os.path.normcase(
         Path(auto_res["script_path"]).read_text(encoding="utf-8")
