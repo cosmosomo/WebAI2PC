@@ -40,10 +40,15 @@ import zlib
 
 from cosmos_mcp.core.config import (
     _clean_public_https_url,
+    _compute_next_monotonic_policy_revision_locked,
+    _project_secondary_configs_locked,
+    apply_autostart_boot_l4_reset_if_needed,
     collect_pinned_gateway_urls,
     mode_to_gateway_slot,
     normalize_gateways_config,
     normalize_readonly_workspace_roots,
+    parse_bool_flag,
+    sanitize_previous_public_bases,
 )
 from cosmos_mcp.core.contracts import (
     CANONICAL_TIER_MAP,
@@ -52,7 +57,7 @@ from cosmos_mcp.core.contracts import (
     UNAMBIGUOUS_PW_ALPHABET,
     UNAMBIGUOUS_PW_PREFIX_RE,
 )
-from cosmos_mcp.core.fs_tx import atomic_write_json
+from cosmos_mcp.core.fs_tx import atomic_write_json, get_file_lock
 from cosmos_mcp.core.guard import expand_env_and_tilde
 from cosmos_mcp.core.proc import CREATE_NO_WINDOW, resolve_console_python
 from cosmos_mcp.launcher.autostart import (
@@ -76,8 +81,10 @@ from cosmos_mcp.launcher.clients import (
     unbind_desktop_clients,
 )
 from cosmos_mcp.launcher.daemon import (
+    _is_persistent_stop_active,
     bind_stdio_to_parent_lifecycle,
     detect_running_instance,
+    get_daemon_status,
     interactive_hot_switch_menu,
     service_cfg_path,
     spawn_detached_daemon,
@@ -662,9 +669,12 @@ def create_oneclick_bat(
     bat_name = "一键启动_Cosmos_MCP.bat" if eff_p == "pc" else f"一键启动_Cosmos_MCP_{eff_p}.bat"
     bat_path = dest_dir / bat_name
 
+    embed_py_win = st_root / "python-embed" / "python.exe"
     venv_py = venv_python_path(st_root / ".venv", windowless=False)
     py_cand = str(python_exe or "").strip()
-    if py_cand and Path(py_cand).is_file():
+    if embed_py_win.is_file():
+        py_console = resolve_console_python(str(embed_py_win))
+    elif py_cand and Path(py_cand).is_file():
         py_console = resolve_console_python(py_cand)
     elif venv_py.is_file():
         py_console = resolve_console_python(str(venv_py))
@@ -688,8 +698,11 @@ def create_oneclick_bat(
         f"{pypath_line}"
         "echo 正在启动 Cosmos MCP 后台服务与本地控制面板...\r\n"
         'set "COSMOS_BAT_PY="\r\n'
-        f'if exist "{st_root}\\python-embed\\python.exe" set "COSMOS_BAT_PY={st_root}\\python-embed\\python.exe"\r\n'
-        f'if not defined COSMOS_BAT_PY if exist "{st_root}\\.venv\\Scripts\\python.exe" set "COSMOS_BAT_PY={st_root}\\.venv\\Scripts\\python.exe"\r\n'
+        f'if exist "{st_root}\\python-embed\\python.exe" (\r\n'
+        f'    "{st_root}\\python-embed\\python.exe" -B -c "import mcp, starlette, uvicorn, websockets, pydantic, multipart, cryptography" >nul 2>nul\r\n'
+        f'    if not errorlevel 1 set "COSMOS_BAT_PY={st_root}\\python-embed\\python.exe"\r\n'
+        ")\r\n"
+        f'if not defined COSMOS_BAT_PY call :probe_py_cand "{st_root}\\.venv\\Scripts\\python.exe"\r\n'
         f'if not defined COSMOS_BAT_PY call :probe_py_cand "{py_console}"\r\n'
         "if not defined COSMOS_BAT_PY (\r\n"
         "    for /f \"delims=\" %%P in ('where python 2^>nul') do (\r\n"
@@ -767,6 +780,7 @@ def ensure_standalone_state(
     readonly_workspace_roots: Optional[Sequence[str]] = None,
     scan_host_global_skills: Optional[bool] = None,
     tray_enabled: Optional[bool] = None,
+    reset_l4_on_reboot: Optional[bool] = None,
     enabled_packs: Optional[Sequence[str]] = None,
     keep_awake: Optional[bool] = None,
     approval_popups: Optional[bool] = None,
@@ -872,6 +886,11 @@ def ensure_standalone_state(
         bool(tray_enabled)
         if tray_enabled is not None
         else bool(cfg_doc.get("tray_enabled", True))
+    )
+    eff_reset_l4_on_reboot = (
+        bool(reset_l4_on_reboot)
+        if reset_l4_on_reboot is not None
+        else parse_bool_flag(cfg_doc.get("reset_l4_on_reboot"), default=True)
     )
 
     eff_packs = list(enabled_packs) if enabled_packs is not None else list(cfg_doc.get("enabled_packs") or [])
@@ -1058,6 +1077,7 @@ def ensure_standalone_state(
             "readonly_workspace_roots": eff_ro_roots,
             "scan_host_global_skills": eff_scan_host_skills,
             "tray_enabled": eff_tray_enabled,
+            "reset_l4_on_reboot": eff_reset_l4_on_reboot,
             "enabled_packs": eff_packs,
             "keep_awake": eff_awake,
             "approval_popups": eff_popups,
@@ -1078,9 +1098,12 @@ def ensure_standalone_state(
             "policy_updated_at": round(time.time(), 6),
         }
     )
-    atomic_write_json(cfg_path, cfg_doc)
-    if state_svc_path.is_file():
-        atomic_write_json(state_svc_path, cfg_doc)
+    if "previous_public_bases" in cfg_doc:
+        cfg_doc["previous_public_bases"] = sanitize_previous_public_bases(cfg_doc.get("previous_public_bases"))
+    with get_file_lock(cfg_path):
+        cfg_doc["policy_revision"] = _compute_next_monotonic_policy_revision_locked(st_root, eff_p, cfg_doc, in_mem_rev=0)
+        atomic_write_json(cfg_path, cfg_doc)
+        _project_secondary_configs_locked(st_root, eff_p, cfg_path, cfg_doc)
 
     auth_path = secrets_dir / "auth.json"
     password_plain = _extract_saved_password(st_root, eff_p)
@@ -1193,6 +1216,7 @@ def ensure_standalone_state(
         "readonly_workspace_roots": eff_ro_roots,
         "scan_host_global_skills": eff_scan_host_skills,
         "tray_enabled": eff_tray_enabled,
+        "reset_l4_on_reboot": eff_reset_l4_on_reboot,
         "enabled_packs": _format_cli_packs(eff_packs),
         "keep_awake": eff_awake,
         "approval_popups": eff_popups,
@@ -1369,11 +1393,17 @@ def _cmd_status(args: argparse.Namespace) -> int:
     is_default_st = os.path.normcase(str(st_root)) in primary_norms
 
     pub_u = str(live.get("public_url") or "").rstrip("/")
+    d_status_doc = get_daemon_status(st_root, eff_p, heal_disk=True)
     payload: Dict[str, Any] = {
         "ok": True,
         "state_root": str(st_root),
         "prefix": eff_p,
         **live,
+        "status": "running" if live.get("online") else str(d_status_doc.get("status") or "stopped"),
+        "stale_after_crash_or_reboot": (
+            False if live.get("online") else bool(d_status_doc.get("stale_after_crash_or_reboot", False))
+        ),
+        "reset_l4_on_reboot": parse_bool_flag(cfg_doc.get("reset_l4_on_reboot"), default=True),
         "enabled_packs": _format_cli_packs(live.get("enabled_packs") or []),
         "python_path": str(cfg_doc.get("python_path") or ""),
         "skill_url": str(live.get("skill_url") or (f"{pub_u}/skill" if pub_u else "")),
@@ -1444,6 +1474,7 @@ def _apply_permissions_update(
     keep_awake: Optional[bool] = None,
     approval_popups: Optional[bool] = None,
     tray_enabled: Optional[bool] = None,
+    reset_l4_on_reboot: Optional[bool] = None,
     tunnel_mode: str = "",
     tunnel_token: Optional[str] = None,
     public_url: str = "",
@@ -1515,6 +1546,7 @@ def _apply_permissions_update(
         scan_host_global_skills=scan_host_global_skills,
         python_path=python_path,
         tray_enabled=tray_enabled,
+        reset_l4_on_reboot=reset_l4_on_reboot,
         enabled_packs=packs_list,
         keep_awake=keep_awake,
         approval_popups=approval_popups,
@@ -1563,6 +1595,7 @@ def _apply_permissions_update(
         "scan_host_global_skills": state_res["scan_host_global_skills"],
         "python_path": state_res["python_path"],
         "tray_enabled": state_res["tray_enabled"],
+        "reset_l4_on_reboot": state_res["reset_l4_on_reboot"],
         "enabled_packs": state_res["enabled_packs"],
         "keep_awake": state_res["keep_awake"],
         "approval_popups": state_res["approval_popups"],
@@ -1604,6 +1637,7 @@ def _cmd_permissions(args: argparse.Namespace) -> int:
             keep_awake=args.keep_awake,
             approval_popups=args.approval_popups,
             tray_enabled=getattr(args, "tray_enabled", None),
+            reset_l4_on_reboot=getattr(args, "reset_l4_on_reboot", None),
             tunnel_mode=getattr(args, "mode", "") or "",
             tunnel_token=getattr(args, "tunnel_token", None),
             public_url=getattr(args, "public_url", "") or "",
@@ -1649,6 +1683,26 @@ def _cmd_setup_or_start(args: argparse.Namespace, *, is_setup: bool) -> int:
         return 2
 
     no_tray_flag = bool(getattr(args, "no_tray", False))
+    is_autostart_boot = bool(getattr(args, "autostart_boot", False))
+    autostart_flag = bool(getattr(args, "autostart", False))
+    l4_boot_fallback_res: Optional[Dict[str, Any]] = None
+    if is_autostart_boot:
+        if _is_persistent_stop_active(st_root, eff_p):
+            locked_payload = {
+                "ok": True,
+                "skipped_by_persistent_stop": True,
+                "status": "stopped",
+                "prefix": eff_p,
+                "state_root": str(st_root),
+            }
+            if args.json:
+                print(json.dumps(locked_payload, ensure_ascii=False, indent=2))
+            return 0
+        l4_boot_fallback_res = apply_autostart_boot_l4_reset_if_needed(st_root, eff_p)
+
+    eff_tray_for_start: Optional[bool] = (
+        False if no_tray_flag else (True if (autostart_flag and sys.platform == "win32") else None)
+    )
     ro_arg = getattr(args, "readonly_workspace", None)
     scan_skills_arg = getattr(args, "scan_host_global_skills", None)
     py_path_arg = getattr(args, "python_path", None)
@@ -1905,7 +1959,7 @@ def _cmd_setup_or_start(args: argparse.Namespace, *, is_setup: bool) -> int:
             workspace_roots=ws_list if ws_list else None,
             readonly_workspace_roots=ro_parsed,
             scan_host_global_skills=scan_skills_arg,
-            tray_enabled=(False if no_tray_flag else None),
+            tray_enabled=eff_tray_for_start,
             enabled_packs=packs_parsed,
             keep_awake=getattr(args, "keep_awake", None),
             approval_popups=getattr(args, "approval_popups", None),
@@ -1955,6 +2009,7 @@ def _cmd_setup_or_start(args: argparse.Namespace, *, is_setup: bool) -> int:
                 prefix=eff_p,
                 mode=eff_mode,
                 port=init_info["port"],
+                no_tray=no_tray_flag,
             )
         shortcut_p = (
             create_desktop_shortcut(st_root, port=init_info["port"], python_exe=py_exe, prefix=eff_p)
@@ -2062,6 +2117,7 @@ def _cmd_setup_or_start(args: argparse.Namespace, *, is_setup: bool) -> int:
             prefix=eff_p,
             mode=eff_mode,
             port=init_info["port"],
+            no_tray=no_tray_flag,
         )
 
     shortcut_p = (
@@ -2082,6 +2138,7 @@ def _cmd_setup_or_start(args: argparse.Namespace, *, is_setup: bool) -> int:
             prefix=eff_p,
             tool_prefix=str(init_info.get("tool_prefix") or eff_p),
             no_tray=no_tray_flag,
+            autostart_boot=is_autostart_boot,
             public_url=clean_pub_for_daemon,
             tunnel_token=tok_arg or "",
             vps_ssh=str(init_info.get("vps_ssh") or ""),
@@ -2139,6 +2196,8 @@ def _cmd_setup_or_start(args: argparse.Namespace, *, is_setup: bool) -> int:
         "autostart": autostart_res,
         "shortcut": str(shortcut_p) if shortcut_p else None,
     }
+    if l4_boot_fallback_res is not None:
+        final_payload["l4_reboot_fallback"] = l4_boot_fallback_res
     if init_info.get("gateway_warning"):
         final_payload["gateway_warning"] = init_info["gateway_warning"]
     if eff_mode == "cloudflare":
@@ -2768,11 +2827,23 @@ def _cmd_vps_caddy(args: argparse.Namespace) -> int:
 
 def _cmd_stop(args: argparse.Namespace) -> int:
     st_root = resolve_cli_state_root(args.state_dir)
-    res = stop_daemon(st_root, prefix=args.prefix)
+    persistent_flag = bool(getattr(args, "persistent", False))
+    disable_auto_flag = bool(getattr(args, "disable_autostart", False))
+    res = stop_daemon(
+        st_root,
+        prefix=args.prefix,
+        persistent=persistent_flag,
+        disable_autostart_flag=disable_auto_flag,
+    )
     if args.json:
         print(json.dumps(res, ensure_ascii=False, indent=2))
     else:
-        print("Cosmos MCP 后台服务与隧道已停止。")
+        if disable_auto_flag:
+            print("Cosmos MCP 后台服务与隧道已停止，且已关闭开机自启。")
+        elif persistent_flag:
+            print("Cosmos MCP 后台服务与隧道已持久停止（重启后不会自动拉起，直到手动运行 start）。")
+        else:
+            print("Cosmos MCP 后台服务与隧道已停止。")
     return 0
 
 
@@ -2939,6 +3010,7 @@ def build_cli_parser() -> argparse.ArgumentParser:
         sp.add_argument("--vps-identity-file", default="", help="VPS SSH 私钥文件路径")
         sp.add_argument("--bind-desktop", default="", help="绑定桌面客户端（逗号分隔，如 cursor,vscode,codex 或 installed）")
         sp.add_argument("--autostart", action="store_true", help="注册当前系统用户登录后自动启动")
+        sp.add_argument("--autostart-boot", action="store_true", help="由系统开机自启拉起（遵循持久停止锁并执行临时 L4 安全回落）")
         sp.add_argument("--shortcut", action="store_true", help="在桌面生成 一键启动_Cosmos_MCP.bat 快捷入口")
         sp.add_argument("--daemon", action="store_true", default=True, help="脱离终端后台常驻运行（默认）")
         sp.add_argument("--foreground", action="store_true", help="前台阻塞运行（供调试使用）")
@@ -2988,6 +3060,8 @@ def build_cli_parser() -> argparse.ArgumentParser:
     sp_perm.add_argument("--no-approval-popups", dest="approval_popups", action="store_false", help="关闭确认弹窗")
     sp_perm.add_argument("--tray", dest="tray_enabled", action="store_true", default=None, help="开启系统托盘图标")
     sp_perm.add_argument("--disable-tray", dest="tray_enabled", action="store_false", help="关闭系统托盘图标")
+    sp_perm.add_argument("--reset-l4-on-reboot", dest="reset_l4_on_reboot", action="store_true", default=None, help="开启重启后 L4 自动回落 L3（默认开启）")
+    sp_perm.add_argument("--no-reset-l4-on-reboot", dest="reset_l4_on_reboot", action="store_false", help="关闭重启后 L4 自动回落 L3")
     sp_perm.add_argument("--revoke-all", action="store_true", help="一键吊销全部已授权网页端令牌并终止在途命令")
     sp_perm.add_argument("--revoke-client", default="", help="吊销指定 client_id 的令牌")
     sp_perm.add_argument("--reset-password", action="store_true", help="重新生成本机连接口令")
@@ -3041,7 +3115,9 @@ def build_cli_parser() -> argparse.ArgumentParser:
     sp_caddy.add_argument("--domain", default="mcp.example.com", help="公网域名")
     sp_caddy.add_argument("--remote-port", type=int, default=18096, help="SSH -R 远端监听端口")
 
-    sub.add_parser("stop", help="停止后台常驻服务与隧道", parents=[sub_common])
+    sp_stop = sub.add_parser("stop", help="停止后台常驻服务与隧道", parents=[sub_common])
+    sp_stop.add_argument("--persistent", action="store_true", help="持久停止服务（开机自启时保持停止，直到手动重新 start）")
+    sp_stop.add_argument("--disable-autostart", action="store_true", help="停止服务并同时关闭系统开机自启")
 
     sp_un = sub.add_parser("uninstall", help="幂等卸载清理（清理快捷入口，默认保留 .undo_history 与回收站；加 --purge 彻底粉碎全部凭据与 .venv）", parents=[sub_common])
     sp_un.add_argument("--purge", action="store_true", help="彻底粉碎状态目录内全部凭据、令牌、回收站与 .venv")
@@ -3096,6 +3172,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 ("vps_identity_file", ""),
                 ("bind_desktop", ""),
                 ("autostart", False),
+                ("autostart_boot", False),
                 ("shortcut", False),
                 ("foreground", False),
                 ("restart", False),

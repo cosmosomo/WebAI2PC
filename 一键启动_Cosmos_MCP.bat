@@ -34,26 +34,32 @@ if exist "%~dp0python-embed\python.exe" (
     goto :after_run
 )
 
-REM 2) 其次检查已初始化好的独立环境 .venv\Scripts\python.exe
-if exist "%COSMOS_STATE_ROOT%\.venv\Scripts\python.exe" (
-    set "COSMOS_REPO_SRC=%~dp0src"
-    set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
-    if defined _COSMOS_PASSTHROUGH (
-        "%COSMOS_STATE_ROOT%\.venv\Scripts\python.exe" -B -c "import os,sys; p=os.environ.get('COSMOS_REPO_SRC',''); p and p not in sys.path and sys.path.insert(0,p); from cosmos_mcp.launcher.cli import main; raise SystemExit(main(sys.argv[1:]))" %*
-    ) else (
-        "%COSMOS_STATE_ROOT%\.venv\Scripts\python.exe" -B -c "import os,sys; p=os.environ.get('COSMOS_REPO_SRC',''); p and p not in sys.path and sys.path.insert(0,p); from cosmos_mcp.launcher.cli import main; raise SystemExit(main(sys.argv[1:]))" start --open-browser %*
+REM 2) 优先检查状态目录下自包含的 python-embed\python.exe（避免瘦 .venv 硬编码外部 .pyenv 失效）
+if exist "%COSMOS_STATE_ROOT%\python-embed\python.exe" (
+    "%COSMOS_STATE_ROOT%\python-embed\python.exe" -B -c "import mcp, starlette, uvicorn, websockets, pydantic, multipart, cryptography" >nul 2>nul
+    if not errorlevel 1 (
+        if defined _COSMOS_PASSTHROUGH (
+            "%COSMOS_STATE_ROOT%\python-embed\python.exe" -B -c "import os,sys; p=os.environ.get('COSMOS_REPO_SRC',''); p and p not in sys.path and sys.path.insert(0,p); from cosmos_mcp.launcher.cli import main; raise SystemExit(main(sys.argv[1:]))" %*
+        ) else (
+            "%COSMOS_STATE_ROOT%\python-embed\python.exe" -B -c "import os,sys; p=os.environ.get('COSMOS_REPO_SRC',''); p and p not in sys.path and sys.path.insert(0,p); from cosmos_mcp.launcher.cli import main; raise SystemExit(main(sys.argv[1:]))" start --open-browser %*
+        )
+        goto :after_run
     )
-    goto :after_run
 )
 
-REM 2b) 检查状态目录下已同步的 python-embed\python.exe
-if exist "%COSMOS_STATE_ROOT%\python-embed\python.exe" (
-    if defined _COSMOS_PASSTHROUGH (
-        "%COSMOS_STATE_ROOT%\python-embed\python.exe" -B -c "import os,sys; p=os.environ.get('COSMOS_REPO_SRC',''); p and p not in sys.path and sys.path.insert(0,p); from cosmos_mcp.launcher.cli import main; raise SystemExit(main(sys.argv[1:]))" %*
-    ) else (
-        "%COSMOS_STATE_ROOT%\python-embed\python.exe" -B -c "import os,sys; p=os.environ.get('COSMOS_REPO_SRC',''); p and p not in sys.path and sys.path.insert(0,p); from cosmos_mcp.launcher.cli import main; raise SystemExit(main(sys.argv[1:]))" start --open-browser %*
+REM 2b) 其次检查已初始化好的独立环境 .venv\Scripts\python.exe
+if exist "%COSMOS_STATE_ROOT%\.venv\Scripts\python.exe" (
+    "%COSMOS_STATE_ROOT%\.venv\Scripts\python.exe" -B -c "import sys; raise SystemExit(0 if (3,10)<=sys.version_info[:2]<=(3,14) else 1)" >nul 2>nul
+    if not errorlevel 1 (
+        set "COSMOS_REPO_SRC=%~dp0src"
+        set "PYTHONPATH=%~dp0src;%PYTHONPATH%"
+        if defined _COSMOS_PASSTHROUGH (
+            "%COSMOS_STATE_ROOT%\.venv\Scripts\python.exe" -B -c "import os,sys; p=os.environ.get('COSMOS_REPO_SRC',''); p and p not in sys.path and sys.path.insert(0,p); from cosmos_mcp.launcher.cli import main; raise SystemExit(main(sys.argv[1:]))" %*
+        ) else (
+            "%COSMOS_STATE_ROOT%\.venv\Scripts\python.exe" -B -c "import os,sys; p=os.environ.get('COSMOS_REPO_SRC',''); p and p not in sys.path and sys.path.insert(0,p); from cosmos_mcp.launcher.cli import main; raise SystemExit(main(sys.argv[1:]))" start --open-browser %*
+        )
+        goto :after_run
     )
-    goto :after_run
 )
 
 set "COSMOS_PY_LAUNCHER="

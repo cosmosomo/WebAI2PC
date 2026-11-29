@@ -31,6 +31,11 @@ import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 import webbrowser
 
+from cosmos_mcp.core.config import (
+    _compute_next_monotonic_policy_revision_locked,
+    _project_secondary_configs_locked,
+    sanitize_previous_public_bases,
+)
 from cosmos_mcp.core.fs_tx import atomic_write_json, atomic_write_text, get_file_lock
 from cosmos_mcp.core.proc import CREATE_NO_WINDOW
 
@@ -690,29 +695,16 @@ def apply_tray_permission_toggle(state_root: Path, prefix: str = "pc", current_t
             target_tier = "tier1_readonly"
 
         now_ts = round(time.time(), 6)
-        next_rev = int(doc.get("policy_revision") or 0) + 1
+        next_rev = _compute_next_monotonic_policy_revision_locked(st_root, eff_p, doc, in_mem_rev=0)
         doc["permission_tier"] = target_tier
         doc["previous_non_readonly_tier"] = eff_prev_non_ro
         doc["policy_updated_at"] = now_ts
         doc["policy_revision"] = next_rev
+        if "previous_public_bases" in doc:
+            doc["previous_public_bases"] = sanitize_previous_public_bases(doc.get("previous_public_bases"))
 
         atomic_write_json(cfg_path, doc)
-        if state_svc_path.is_file():
-            atomic_write_json(state_svc_path, doc)
-        root_cfg_path = st_root / "config.json"
-        if eff_p == "pc" and root_cfg_path.is_file():
-            root_doc: Dict[str, Any] = {}
-            try:
-                loaded_root = json.loads(root_cfg_path.read_text(encoding="utf-8-sig"))
-                if isinstance(loaded_root, dict):
-                    root_doc = dict(loaded_root)
-            except Exception:
-                root_doc = {}
-            root_doc["permission_tier"] = target_tier
-            root_doc["previous_non_readonly_tier"] = eff_prev_non_ro
-            root_doc["policy_updated_at"] = now_ts
-            root_doc["policy_revision"] = next_rev
-            atomic_write_json(root_cfg_path, root_doc)
+        _project_secondary_configs_locked(st_root, eff_p, cfg_path, doc)
 
     atomic_write_json(
         state_dir / "kill_signal.json",

@@ -9,6 +9,8 @@ Enforces:
 """
 from __future__ import annotations
 
+import ctypes
+import hashlib
 import os
 from pathlib import Path
 import plistlib
@@ -18,12 +20,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Any, Dict, List, Optional, Sequence
+from typing import Any, Dict, List, Mapping, Optional, Sequence
 
+from cosmos_mcp.core.config import load_config, resolve_service_cfg_path, save_config
 from cosmos_mcp.core.fs_tx import safe_trash_file
 from cosmos_mcp.core.proc import CREATE_NO_WINDOW, resolve_console_python
 from cosmos_mcp.launcher.bootstrap import (
     atomic_write_text,
+    check_runtime_deps_ready,
     find_embedded_python_exe,
     find_repo_src_dir,
     resolve_persisted_src_dir,
@@ -33,7 +37,10 @@ from cosmos_mcp.launcher.bootstrap import (
 )
 
 WIN_RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
+WIN_STARTUP_APPROVED_RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run"
 WIN_UNINSTALL_KEY_ROOT = r"Software\Microsoft\Windows\CurrentVersion\Uninstall"
+WIN_RUN_TARGET_SHORT_LEN = 110
+WIN_RUN_MAX_VALUE_LEN = 260
 
 
 def _popen_flags() -> int:
@@ -102,13 +109,15 @@ def build_autostart_argv(
 ) -> List[str]:
     plat = platform_name or sys.platform
     exe = resolve_windowless_python(python_exe) if plat == "win32" else str(python_exe)
+    run_mode_flag = "--daemon" if plat == "win32" else "--foreground"
     argv = [
         exe,
         "-B",
         "-m",
         "cosmos_mcp.launcher.cli",
         "start",
-        "--daemon",
+        run_mode_flag,
+        "--autostart-boot",
         "--no-browser",
         "--state-dir",
         str(Path(state_root).expanduser().resolve()),
@@ -121,6 +130,79 @@ def build_autostart_argv(
     if port and int(port) > 0:
         argv.extend(["--port", str(int(port))])
     return argv
+
+
+def _windows_autostart_script_path(state_root: Path, prefix: str = "pc") -> Path:
+    st_root = Path(state_root).expanduser().resolve()
+    eff = _norm_prefix(prefix)
+    return st_root / "bin" / f"autostart_{eff}.cmd"
+
+
+def _build_windows_autostart_cmd_script(
+    argv: Sequence[str],
+    state_root: Path,
+    *,
+    persisted_src: Optional[Path] = None,
+) -> str:
+    st_root = Path(state_root).expanduser().resolve()
+    eff_src = persisted_src if persisted_src is not None else find_repo_src_dir()
+    pyw_exe = str(argv[0])
+    tail_args = subprocess.list2cmdline([str(a) for a in argv[1:]])
+    lines: List[str] = [
+        "@echo off",
+        "setlocal EnableExtensions",
+        'set "PYTHONDONTWRITEBYTECODE=1"',
+        'set "PYTHONUTF8=1"',
+        f'set "COSMOS_MCP_STATE_DIR={st_root}"',
+        f'set "LOCALPC_MCP_STATE_DIR={st_root}"',
+    ]
+    if eff_src is not None:
+        lines.append(f'set "COSMOS_REPO_SRC={eff_src}"')
+        lines.append(f'set "PYTHONPATH={eff_src};%PYTHONPATH%"')
+    lines.append(f'start "" "{pyw_exe}" {tail_args}')
+    lines.append("exit /b 0")
+    lines.append("")
+    return "\r\n".join(lines)
+
+
+def _try_windows_short_path(path_obj: Path) -> Optional[str]:
+    if sys.platform != "win32":
+        return None
+    try:
+        buf = ctypes.create_unicode_buffer(512)
+        res_len = ctypes.windll.kernel32.GetShortPathNameW(str(path_obj), buf, 512)
+        if 0 < res_len < 512 and buf.value:
+            return str(buf.value)
+    except Exception:
+        return None
+    return None
+
+
+def _build_windows_run_entry_command(script_path: Path, state_root: Path, prefix: str) -> str:
+    quoted = f'"{script_path}"'
+    if len(quoted) < WIN_RUN_TARGET_SHORT_LEN:
+        return quoted
+    short_p = _try_windows_short_path(script_path)
+    if short_p and len(f'"{short_p}"') < WIN_RUN_TARGET_SHORT_LEN:
+        return f'"{short_p}"'
+    # Fallback ultra-short trampoline under %LOCALAPPDATA% or %TEMP% (<110 chars, never >260 chars)
+    eff = _norm_prefix(prefix)
+    digest = hashlib.sha256(os.path.normcase(str(state_root)).encode("utf-8")).hexdigest()[:8]
+    base_short_dir = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir())
+    tramp_path = base_short_dir / f"cmcp_as_{eff}_{digest}.cmd"
+    if len(f'"{tramp_path}"') >= WIN_RUN_TARGET_SHORT_LEN:
+        short_base = _try_windows_short_path(base_short_dir)
+        if short_base:
+            tramp_path = Path(short_base) / f"cmcp_as_{eff}_{digest}.cmd"
+    tramp_lines = [
+        "@echo off",
+        f'set "COSMOS_MCP_STATE_DIR={state_root}"',
+        f'call "{script_path}"',
+        "exit /b %ERRORLEVEL%",
+        "",
+    ]
+    atomic_write_text(tramp_path, "\r\n".join(tramp_lines))
+    return f'"{tramp_path}"'
 
 
 def format_windows_run_command(argv: Sequence[str]) -> str:
@@ -179,25 +261,45 @@ def _cleanup_legacy_vbs_if_any(state_root: Path, home_dir: Path) -> List[str]:
     return removed
 
 
+def _can_exec_core_runtime(cand: Path, *, plat: str) -> bool:
+    if plat != sys.platform or not cand.is_file():
+        return False
+    probe_target = Path(resolve_console_python(str(cand))) if plat == "win32" else cand
+    if not probe_target.is_file():
+        probe_target = cand
+    return check_runtime_deps_ready(probe_target, require_cosmos_mcp=False, inject_repo_src=True)
+
+
 def _resolve_autostart_python(
     python_exe: str | Path,
     state_root: Path,
     *,
     platform_name: Optional[str] = None,
 ) -> str | Path:
-    """Prefer `<state_root>/python-embed/pythonw.exe` -> `<state_root>/.venv` -> app `python-embed` -> `python_exe`."""
+    """Prefer healthy `<state_root>/python-embed` BEFORE thin `<state_root>/.venv` -> app `python-embed` -> `python_exe`."""
     plat = platform_name or sys.platform
     st_root = Path(state_root).expanduser().resolve()
 
     if plat == "win32":
+        emb_found: Optional[Path] = None
         for emb_cand in (
             st_root / "python-embed" / "pythonw.exe",
             st_root / "python-embed" / "python.exe",
         ):
             if emb_cand.is_file():
-                return resolve_windowless_python(emb_cand)
+                emb_found = emb_cand
+                break
         venv_win_w = st_root / ".venv" / "Scripts" / "pythonw.exe"
         venv_win_c = st_root / ".venv" / "Scripts" / "python.exe"
+        venv_found = venv_win_w if venv_win_w.is_file() else (venv_win_c if venv_win_c.is_file() else None)
+
+        if emb_found is not None:
+            if plat != sys.platform or _can_exec_core_runtime(emb_found, plat=plat):
+                return resolve_windowless_python(emb_found)
+            if venv_found is not None and _can_exec_core_runtime(venv_found, plat=plat):
+                return venv_win_w if venv_win_w.is_file() else resolve_windowless_python(venv_found)
+            return resolve_windowless_python(emb_found)
+
         if venv_win_w.is_file():
             return venv_win_w
         if venv_win_c.is_file():
@@ -208,19 +310,32 @@ def _resolve_autostart_python(
                 return resolve_windowless_python(app_embed)
         return resolve_windowless_python(python_exe)
 
+    emb_px_found: Optional[Path] = None
     for posix_emb in (
         st_root / "python-embed" / "bin" / "python3",
         st_root / "python-embed" / "bin" / "python",
     ):
         if posix_emb.is_file():
-            return posix_emb
+            emb_px_found = posix_emb
+            break
+    venv_px_found: Optional[Path] = None
     for posix_venv in (
         st_root / ".venv" / "bin" / "python3",
         st_root / ".venv" / "bin" / "python",
         venv_python_path(st_root / ".venv", windowless=False),
     ):
         if posix_venv.is_file():
-            return posix_venv
+            venv_px_found = posix_venv
+            break
+
+    if emb_px_found is not None:
+        if plat != sys.platform or _can_exec_core_runtime(emb_px_found, plat=plat):
+            return emb_px_found
+        if venv_px_found is not None and _can_exec_core_runtime(venv_px_found, plat=plat):
+            return venv_px_found
+        return emb_px_found
+    if venv_px_found is not None:
+        return venv_px_found
     if platform_name is None:
         app_embed_px = find_embedded_python_exe(state_root=st_root)
         if app_embed_px is not None and app_embed_px.is_file():
@@ -235,6 +350,7 @@ def enable_autostart(
     prefix: str = "pc",
     mode: str = "",
     port: int = 0,
+    no_tray: bool = False,
     platform_name: Optional[str] = None,
     home_dir: Optional[Path] = None,
     winreg_store: Optional[Dict[str, str]] = None,
@@ -244,22 +360,27 @@ def enable_autostart(
     plat = platform_name or sys.platform
     eff_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
     st_root = Path(state_root).expanduser().resolve()
+    eff_p = _norm_prefix(prefix)
     persisted_src = resolve_persisted_src_dir(st_root)
     eff_py = _resolve_autostart_python(python_exe, st_root, platform_name=plat)
     _ = resolve_windows_system_exe("cmd.exe") if plat == "win32" else ""
     argv = build_autostart_argv(
         eff_py,
         st_root,
-        prefix=prefix,
+        prefix=eff_p,
         mode=mode,
         port=port,
         platform_name=plat,
     )
-    entry_name = autostart_entry_id(prefix)
-    legacy_name = _legacy_autostart_entry_id(prefix)
+    entry_name = autostart_entry_id(eff_p)
+    legacy_name = _legacy_autostart_entry_id(eff_p)
 
     if plat == "win32":
-        cmd_str = format_windows_run_command(argv)
+        script_path = _windows_autostart_script_path(st_root, eff_p)
+        script_path.parent.mkdir(parents=True, exist_ok=True)
+        script_body = _build_windows_autostart_cmd_script(argv, st_root, persisted_src=persisted_src)
+        atomic_write_text(script_path, script_body)
+        cmd_str = _build_windows_run_entry_command(script_path, st_root, eff_p)
         legacy_removed = _cleanup_legacy_vbs_if_any(st_root, eff_home)
         if winreg_store is not None:
             winreg_store.pop(legacy_name, None)
@@ -273,19 +394,33 @@ def enable_autostart(
                 except FileNotFoundError:
                     pass
                 winreg.SetValueEx(key, entry_name, 0, winreg.REG_SZ, cmd_str)
+
+        tray_linked = False
+        if not no_tray:
+            try:
+                cur_cfg = load_config(st_root, eff_p)
+                if cur_cfg.get("tray_enabled") is not True or not resolve_service_cfg_path(st_root, eff_p).is_file():
+                    save_config(st_root, {"tray_enabled": True}, prefix=eff_p)
+                tray_linked = True
+            except Exception:
+                tray_linked = False
+
         return {
             "ok": True,
             "platform": "win32",
             "mechanism": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             "entry_name": entry_name,
             "command": cmd_str,
+            "script_path": str(script_path),
+            "target_argv": argv,
+            "tray_enabled": True if tray_linked else bool(not no_tray),
             "uses_pythonw": argv[0].lower().endswith("pythonw.exe"),
             "legacy_vbs_removed": legacy_removed,
             "boundary_notice": session_boundary_notice("win32"),
         }
 
     if plat == "darwin":
-        label = macos_plist_label(prefix)
+        label = macos_plist_label(eff_p)
         agents_dir = eff_home / "Library" / "LaunchAgents"
         agents_dir.mkdir(parents=True, exist_ok=True)
         plist_path = agents_dir / f"{label}.plist"
@@ -303,11 +438,11 @@ def enable_autostart(
             "Label": label,
             "ProgramArguments": argv,
             "RunAtLoad": True,
-            "KeepAlive": False,
+            "KeepAlive": {"SuccessfulExit": False},
             "WorkingDirectory": str(st_root),
             "EnvironmentVariables": env_vars,
-            "StandardOutPath": str(logs_dir / f"launchd_{_norm_prefix(prefix)}.out.log"),
-            "StandardErrorPath": str(logs_dir / f"launchd_{_norm_prefix(prefix)}.err.log"),
+            "StandardOutPath": str(logs_dir / f"launchd_{eff_p}.out.log"),
+            "StandardErrorPath": str(logs_dir / f"launchd_{eff_p}.err.log"),
         }
         plist_path.write_bytes(plistlib.dumps(plist_doc))
         if run_ctl and shutil.which("launchctl"):
@@ -334,26 +469,40 @@ def enable_autostart(
             "boundary_notice": session_boundary_notice("darwin"),
         }
 
-    unit = linux_unit_name(prefix)
+    unit = linux_unit_name(eff_p)
     unit_dir = eff_home / ".config" / "systemd" / "user"
     unit_dir.mkdir(parents=True, exist_ok=True)
     unit_path = unit_dir / unit
     exec_line = " ".join(shlex.quote(a) for a in argv)
+    stop_argv: List[str] = [
+        str(eff_py),
+        "-B",
+        "-m",
+        "cosmos_mcp.launcher.cli",
+        "stop",
+        "--state-dir",
+        str(st_root),
+    ]
+    if eff_p != "pc":
+        stop_argv.extend(["--prefix", eff_p])
+    exec_stop_line = " ".join(shlex.quote(a) for a in stop_argv)
     pp_line = f'Environment="PYTHONPATH={persisted_src}"\n' if persisted_src is not None else ""
     unit_text = (
         "[Unit]\n"
-        f"Description=Cosmos MCP Service ({_norm_prefix(prefix)})\n"
+        f"Description=Cosmos MCP Service ({eff_p})\n"
         "After=network-online.target\n\n"
         "[Service]\n"
-        "Type=oneshot\n"
-        "RemainAfterExit=yes\n"
+        "Type=simple\n"
+        "Restart=on-failure\n"
+        "RestartSec=3\n"
         f"WorkingDirectory={st_root}\n"
         'Environment="PYTHONDONTWRITEBYTECODE=1"\n'
         'Environment="PYTHONUTF8=1"\n'
         f'Environment="COSMOS_MCP_STATE_DIR={st_root}"\n'
         f'Environment="LOCALPC_MCP_STATE_DIR={st_root}"\n'
         f"{pp_line}"
-        f"ExecStart={exec_line}\n\n"
+        f"ExecStart={exec_line}\n"
+        f"ExecStop={exec_stop_line}\n\n"
         "[Install]\n"
         "WantedBy=default.target\n"
     )
@@ -393,6 +542,29 @@ def _extract_state_dir_from_cmd(cmd_text: str) -> Optional[Path]:
         return None
 
 
+def _extract_cmd_script_candidate(cmd_text: str) -> Optional[Path]:
+    s = (cmd_text or "").strip()
+    if not s:
+        return None
+    if s.startswith('"') and s.endswith('"') and s.count('"') == 2:
+        raw = s[1:-1].strip()
+    else:
+        m = re.match(r'^"([^"]+\.(?:cmd|bat))"', s, re.IGNORECASE)
+        if m:
+            raw = m.group(1).strip()
+        elif s.lower().endswith((".cmd", ".bat")) and " " not in s:
+            raw = s
+        else:
+            return None
+    if not raw:
+        return None
+    try:
+        p = Path(raw)
+        return p.resolve() if p.exists() else p
+    except OSError:
+        return None
+
+
 def _autostart_cmd_belongs_to_state_root(
     cmd_text: str,
     state_root: Optional[Path],
@@ -403,16 +575,33 @@ def _autostart_cmd_belongs_to_state_root(
     if state_root is None:
         return True
     st_resolved = Path(state_root).expanduser().resolve()
-    st_norm = os.path.normcase(str(st_resolved)).replace("/", "\\")
+    st_norm = os.path.normcase(str(st_resolved)).replace("/", "\\").rstrip("\\")
     txt_norm = os.path.normcase(cmd_text or "").replace("/", "\\")
-    if st_norm and st_norm in txt_norm:
+    if st_norm and re.search(re.escape(st_norm) + r'(?:\\|"|\'|\s|$)', txt_norm):
         return True
     parsed_sd = _extract_state_dir_from_cmd(cmd_text or "")
     if parsed_sd is not None:
-        return os.path.normcase(str(parsed_sd)).replace("/", "\\") == st_norm
+        return os.path.normcase(str(parsed_sd)).replace("/", "\\").rstrip("\\") == st_norm
+    cmd_script = _extract_cmd_script_candidate(cmd_text or "")
+    if cmd_script is not None:
+        try:
+            script_norm = os.path.normcase(str(cmd_script)).replace("/", "\\").rstrip("\\")
+            if script_norm.startswith(st_norm + "\\"):
+                return True
+            if cmd_script.is_file():
+                body = cmd_script.read_text(encoding="utf-8", errors="ignore")
+                body_norm = os.path.normcase(body).replace("/", "\\")
+                if st_norm and re.search(re.escape(st_norm) + r'(?:\\|"|\'|\s|$)', body_norm):
+                    return True
+                body_sd = _extract_state_dir_from_cmd(body)
+                if body_sd is not None:
+                    return os.path.normcase(str(body_sd)).replace("/", "\\").rstrip("\\") == st_norm
+                return False
+        except OSError:
+            pass
     low = txt_norm.lower()
     if is_default_state_root:
-        if "--state-dir" in low or "cosmos_mcp_state_dir=" in low:
+        if "--state-dir" in low or "cosmos_mcp_state_dir=" in low or low.endswith((".cmd\"", ".cmd", ".bat\"", ".bat")):
             return False
         return True
     has_other_target = (
@@ -426,6 +615,41 @@ def _autostart_cmd_belongs_to_state_root(
     if has_other_target or primary_state_exists:
         return False
     return True
+
+
+def _is_disabled_in_windows_startup_approved(
+    value_names: Sequence[str],
+    *,
+    startup_approved_store: Optional[Mapping[str, bytes]] = None,
+    use_live_registry: bool = True,
+) -> bool:
+    """Inspect `HKCU\\...\\Explorer\\StartupApproved\\Run`: odd byte 0 (e.g. `0x03`) means disabled in Task Manager."""
+    if startup_approved_store is not None:
+        for nm in value_names:
+            raw = startup_approved_store.get(nm)
+            if isinstance(raw, (bytes, bytearray, memoryview)) and len(raw) >= 1:
+                return (int(raw[0]) % 2) == 1
+        return False
+    if not use_live_registry:
+        return False
+    try:
+        import winreg  # type: ignore[import-not-found]
+    except ImportError:
+        return False
+    for nm in value_names:
+        try:
+            with winreg.OpenKey(
+                winreg.HKEY_CURRENT_USER,
+                WIN_STARTUP_APPROVED_RUN_KEY_PATH,
+                0,
+                winreg.KEY_QUERY_VALUE,
+            ) as skey:
+                raw_val, _ = winreg.QueryValueEx(skey, nm)
+                if isinstance(raw_val, (bytes, bytearray, memoryview)) and len(raw_val) >= 1:
+                    return (int(raw_val[0]) % 2) == 1
+        except (FileNotFoundError, OSError):
+            continue
+    return False
 
 
 def disable_autostart(
@@ -442,11 +666,13 @@ def disable_autostart(
     """Idempotently remove user-session autostart registration without error if already absent."""
     plat = platform_name or sys.platform
     eff_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
-    entry_name = autostart_entry_id(prefix)
-    legacy_name = _legacy_autostart_entry_id(prefix)
+    eff_p = _norm_prefix(prefix)
+    entry_name = autostart_entry_id(eff_p)
+    legacy_name = _legacy_autostart_entry_id(eff_p)
 
     if plat == "win32":
         existed = False
+        matched_cmds: List[str] = []
         if winreg_store is not None:
             for nm in (entry_name, legacy_name):
                 if nm in winreg_store:
@@ -459,6 +685,7 @@ def disable_autostart(
                     ):
                         continue
                     existed = True
+                    matched_cmds.append(val_s)
                     winreg_store.pop(nm, None)
         else:
             import winreg  # type: ignore[import-not-found]
@@ -468,19 +695,33 @@ def disable_autostart(
                     for nm in (entry_name, legacy_name):
                         try:
                             val_raw, _ = winreg.QueryValueEx(key, nm)
+                            val_s = str(val_raw or "")
                             if not _autostart_cmd_belongs_to_state_root(
-                                str(val_raw or ""),
+                                val_s,
                                 state_root,
                                 is_default_state_root=is_default_state_root,
                                 primary_state_exists=primary_state_exists,
                             ):
                                 continue
                             winreg.DeleteValue(key, nm)
+                            matched_cmds.append(val_s)
                             existed = True
                         except FileNotFoundError:
                             continue
             except FileNotFoundError:
                 existed = False
+
+        script_removed = False
+        if state_root is not None:
+            script_cand = _windows_autostart_script_path(state_root, eff_p)
+            if _trash_file_quiet(script_cand, state_root, "disable_autostart_cmd"):
+                script_removed = True
+            for mc in matched_cmds:
+                ext_cmd = _extract_cmd_script_candidate(mc)
+                if ext_cmd is not None and ext_cmd.is_file():
+                    if _trash_file_quiet(ext_cmd, state_root, "disable_autostart_trampoline"):
+                        script_removed = True
+
         legacy_removed = (
             _cleanup_legacy_vbs_if_any(state_root or eff_home, eff_home)
             if (state_root and (is_default_state_root or not primary_state_exists))
@@ -491,6 +732,7 @@ def disable_autostart(
             "platform": "win32",
             "entry_name": entry_name,
             "removed": existed,
+            "script_removed": script_removed,
             "legacy_vbs_removed": legacy_removed,
         }
 
@@ -568,16 +810,24 @@ def get_autostart_status(
     platform_name: Optional[str] = None,
     home_dir: Optional[Path] = None,
     winreg_store: Optional[Dict[str, str]] = None,
+    startup_approved_store: Optional[Mapping[str, bytes]] = None,
 ) -> Dict[str, Any]:
     plat = platform_name or sys.platform
     eff_home = Path(home_dir).expanduser() if home_dir is not None else Path.home()
-    entry_name = autostart_entry_id(prefix)
-    legacy_name = _legacy_autostart_entry_id(prefix)
+    eff_p = _norm_prefix(prefix)
+    entry_name = autostart_entry_id(eff_p)
+    legacy_name = _legacy_autostart_entry_id(eff_p)
 
     if plat == "win32":
         val: Optional[str] = None
+        matched_name: str = entry_name
         if winreg_store is not None:
-            val = winreg_store.get(entry_name) or winreg_store.get(legacy_name)
+            if entry_name in winreg_store:
+                val = winreg_store.get(entry_name)
+                matched_name = entry_name
+            elif legacy_name in winreg_store:
+                val = winreg_store.get(legacy_name)
+                matched_name = legacy_name
         else:
             import winreg  # type: ignore[import-not-found]
 
@@ -586,6 +836,7 @@ def get_autostart_status(
                     with winreg.OpenKey(winreg.HKEY_CURRENT_USER, WIN_RUN_KEY_PATH, 0, winreg.KEY_QUERY_VALUE) as key:
                         raw_val, _ = winreg.QueryValueEx(key, nm)
                         val = str(raw_val)
+                        matched_name = nm
                         break
                 except (FileNotFoundError, OSError):
                     continue
@@ -595,8 +846,24 @@ def get_autostart_status(
             is_default_state_root=is_default_state_root,
             primary_state_exists=primary_state_exists,
         )
+        # Verify script target actually exists when Run value points to a `.cmd` wrapper
+        if belongs and val:
+            cmd_script = _extract_cmd_script_candidate(val)
+            if cmd_script is not None and not cmd_script.is_file():
+                belongs = False
+
+        disabled_in_tm = False
+        if belongs:
+            disabled_in_tm = _is_disabled_in_windows_startup_approved(
+                (matched_name, entry_name, legacy_name),
+                startup_approved_store=startup_approved_store,
+                use_live_registry=(winreg_store is None),
+            )
+
         return {
-            "enabled": belongs,
+            "enabled": bool(belongs and not disabled_in_tm),
+            "registered": belongs,
+            "disabled_in_task_manager": disabled_in_tm,
             "platform": "win32",
             "mechanism": r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
             "entry_name": entry_name,
@@ -984,12 +1251,17 @@ def unregister_windows_uninstall_entry(
                 continue
             uninstall_reg_store.pop(cid, None)
             removed = True
+        if state_root is not None:
+            _trash_file_quiet(_windows_autostart_script_path(state_root, eff), state_root, "uninstall_cleanup_autostart_cmd")
         return {
             "ok": True,
             "platform": "win32",
             "entry_id": entry_id,
             "removed": removed,
         }
+
+    if state_root is not None:
+        _trash_file_quiet(_windows_autostart_script_path(state_root, eff), state_root, "uninstall_cleanup_autostart_cmd")
 
     if os.environ.get("PYTEST_CURRENT_TEST"):
         return {

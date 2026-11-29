@@ -19,7 +19,13 @@ import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, MutableMapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
 
-from cosmos_mcp.core.fs_tx import apply_current_user_only_acl, atomic_write_json, atomic_write_text, get_file_lock
+from cosmos_mcp.core.fs_tx import (
+    apply_current_user_only_acl,
+    atomic_write_json,
+    atomic_write_text,
+    get_file_lock,
+    safe_trash_file,
+)
 from cosmos_mcp.core.guard import (
     DEFAULT_GUARD,
     READONLY_PACKAGE_MARKERS,
@@ -29,6 +35,9 @@ from cosmos_mcp.core.guard import (
     to_short_tier_code,
 )
 from cosmos_mcp.core.net_power import SleepInhibitor
+from cosmos_mcp.core.proc import get_process_create_token, verify_pid_alive
+
+capture_process_create_token = get_process_create_token
 
 PRODUCT_VERSION = "1.2.1"
 UNAMBIGUOUS_PW_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
@@ -1787,6 +1796,14 @@ def derive_public_gateway_node_id(master_seed: bytes, instance_id: str = "pc") -
 
 
 _DEPRECATED_PLACEHOLDER_GATEWAY_HOSTS = frozenset({"gw.cosmos-mcp.org", "gw.cosmos-mcp.workers.dev"})
+_CLOUDFLARE_CONTROL_HOSTS = frozenset(
+    {
+        "api.trycloudflare.com",
+        "api.cloudflare.com",
+        "dash.cloudflare.com",
+        "update.argotunnel.com",
+    }
+)
 
 
 def _sanitize_public_gateway_base(raw: Any) -> str:
@@ -1794,7 +1811,7 @@ def _sanitize_public_gateway_base(raw: Any) -> str:
     if not val:
         return ""
     host = (urlsplit(val if "://" in val else f"https://{val}").hostname or "").strip().lower()
-    if host in _DEPRECATED_PLACEHOLDER_GATEWAY_HOSTS:
+    if host in _DEPRECATED_PLACEHOLDER_GATEWAY_HOSTS or host in _CLOUDFLARE_CONTROL_HOSTS:
         return ""
     return val
 
@@ -1813,9 +1830,31 @@ def _clean_public_https_url(raw: Any) -> str:
     if not val.startswith(("https://", "http://")):
         return ""
     host = (urlsplit(val).hostname or "").strip().lower()
-    if not host or host in ("127.0.0.1", "localhost", "::1") or host in _DEPRECATED_PLACEHOLDER_GATEWAY_HOSTS:
+    if (
+        not host
+        or host in ("127.0.0.1", "localhost", "::1")
+        or host in _DEPRECATED_PLACEHOLDER_GATEWAY_HOSTS
+        or host in _CLOUDFLARE_CONTROL_HOSTS
+    ):
         return ""
     return val
+
+
+def sanitize_previous_public_bases(raw_bases: Any) -> List[str]:
+    """Strip Cloudflare control API domains (e.g. `https://api.trycloudflare.com`), loopback, and duplicates."""
+    if not isinstance(raw_bases, (list, tuple)):
+        return []
+    out: List[str] = []
+    seen: set[str] = set()
+    for item in raw_bases:
+        cleaned = _clean_public_https_url(item)
+        if not cleaned:
+            continue
+        k = cleaned.lower()
+        if k not in seen:
+            seen.add(k)
+            out.append(cleaned)
+    return out
 
 
 def is_pinned_gateway_url(raw_url: Any) -> bool:
@@ -2124,6 +2163,8 @@ def normalize_gateways_config(cfg_doc: Mapping[str, Any]) -> Tuple[Dict[str, Dic
         cfg_doc["tunnel_mode"] = mirrored_mode_out
         cfg_doc["_gateways_mirrored_mode"] = mirrored_mode_out
         cfg_doc["pinned_gateway_urls"] = pinned_urls
+        if "previous_public_bases" in cfg_doc:
+            cfg_doc["previous_public_bases"] = sanitize_previous_public_bases(cfg_doc.get("previous_public_bases"))
         if not enabled_ids:
             cfg_doc["public_base"] = ""
             if "public_base_url" in cfg_doc:
@@ -2134,6 +2175,154 @@ def normalize_gateways_config(cfg_doc: Mapping[str, Any]) -> Tuple[Dict[str, Dic
                 cfg_doc["public_base_url"] = mirrored_pub_out
 
     return ({gid: dict(slots[gid]) for gid in GATEWAY_IDS}, selected)
+
+
+def _read_doc_policy_revision(path: Path) -> int:
+    if not path.is_file():
+        return 0
+    try:
+        loaded = json.loads(path.read_text(encoding="utf-8-sig"))
+        if isinstance(loaded, Mapping):
+            return max(0, int(loaded.get("policy_revision") or 0))
+    except Exception:
+        return 0
+    return 0
+
+
+def _compute_next_monotonic_policy_revision_locked(
+    state_root: Path,
+    eff_prefix: str,
+    authoritative_doc: Mapping[str, Any],
+    in_mem_rev: int = 0,
+) -> int:
+    """Compute strictly monotonic `policy_revision = max(authoritative_rev, root_config_rev, mirrors_rev) + 1`."""
+    norm_p = normalize_prefix(eff_prefix)
+    try:
+        auth_rev = max(0, int(authoritative_doc.get("policy_revision") or 0))
+    except (TypeError, ValueError):
+        auth_rev = 0
+    max_rev = max(auth_rev, max(0, int(in_mem_rev or 0)))
+    svc_name = f"service_{norm_p}.json" if norm_p != "pc" else "service.json"
+    legacy_svc_cfg_name = f"service_config_{norm_p}.json" if norm_p != "pc" else "service_config.json"
+    mirror_paths: List[Path] = [
+        Path(state_root) / "config" / svc_name,
+        Path(state_root) / "state" / svc_name,
+        Path(state_root) / "config" / legacy_svc_cfg_name,
+    ]
+    if norm_p == "pc":
+        mirror_paths.append(Path(state_root) / "config.json")
+        mirror_paths.append(Path(state_root) / "config" / "config.json")
+    for mp in mirror_paths:
+        max_rev = max(max_rev, _read_doc_policy_revision(mp))
+    return max_rev + 1
+
+
+def _project_secondary_configs_locked(
+    state_root: Path,
+    eff_prefix: str,
+    cfg_path: Path,
+    authoritative_doc: Mapping[str, Any],
+) -> None:
+    """Atomically project `authoritative_doc` onto secondary compatibility mirrors inside `get_file_lock(cfg_path)`."""
+    st_root = Path(state_root)
+    norm_p = normalize_prefix(eff_prefix)
+    auth_norm = os.path.normcase(str(cfg_path.resolve()))
+    proj_doc: Dict[str, Any] = dict(authoritative_doc)
+    if "previous_public_bases" in proj_doc:
+        proj_doc["previous_public_bases"] = sanitize_previous_public_bases(proj_doc.get("previous_public_bases"))
+    if proj_doc.get("public_base") == "":
+        proj_doc["public_url"] = ""
+        proj_doc["public_base_url"] = ""
+    if "workers_dev_custom_domain" in proj_doc:
+        proj_doc["workers_custom_domain"] = proj_doc["workers_dev_custom_domain"]
+
+    svc_name = f"service_{norm_p}.json" if norm_p != "pc" else "service.json"
+    legacy_svc_cfg_name = f"service_config_{norm_p}.json" if norm_p != "pc" else "service_config.json"
+    secondary_full_files: List[Path] = [
+        st_root / "state" / svc_name,
+        st_root / "config" / legacy_svc_cfg_name,
+    ]
+    if norm_p == "pc":
+        secondary_full_files.append(st_root / "config" / "config.json")
+    for sec_p in secondary_full_files:
+        if sec_p.is_file() and os.path.normcase(str(sec_p.resolve())) != auth_norm:
+            atomic_write_json(sec_p, dict(proj_doc))
+
+    root_cfg = st_root / "config.json"
+    if norm_p == "pc" and root_cfg.is_file() and os.path.normcase(str(root_cfg.resolve())) != auth_norm:
+        root_doc: Dict[str, Any] = {}
+        try:
+            loaded_r = json.loads(root_cfg.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded_r, dict):
+                root_doc = dict(loaded_r)
+        except Exception:
+            root_doc = {}
+        root_doc.update(proj_doc)
+        if "previous_public_bases" in root_doc:
+            root_doc["previous_public_bases"] = sanitize_previous_public_bases(root_doc.get("previous_public_bases"))
+        root_doc["policy_revision"] = proj_doc.get("policy_revision", 0)
+        atomic_write_json(root_cfg, root_doc)
+
+
+def load_config(state_root: Union[str, Path], prefix: str = "pc") -> Dict[str, Any]:
+    """Load and sanitize authoritative `config/service[_<prefix>].json` (with `config.json` legacy fallback)."""
+    st_root = Path(state_root).expanduser().resolve()
+    eff_p = normalize_prefix(prefix)
+    cfg_path = resolve_service_cfg_path(st_root, eff_p)
+    doc: Dict[str, Any] = {}
+    if cfg_path.is_file():
+        try:
+            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            if isinstance(loaded, dict):
+                doc = dict(loaded)
+        except Exception:
+            doc = {}
+    elif eff_p == "pc" and (st_root / "config.json").is_file():
+        try:
+            loaded_legacy = json.loads((st_root / "config.json").read_text(encoding="utf-8-sig"))
+            if isinstance(loaded_legacy, dict):
+                doc = dict(loaded_legacy)
+        except Exception:
+            doc = {}
+    if "previous_public_bases" in doc:
+        doc["previous_public_bases"] = sanitize_previous_public_bases(doc.get("previous_public_bases"))
+    return doc
+
+
+def save_config(
+    state_root: Union[str, Path],
+    cfg_doc: Mapping[str, Any],
+    *,
+    prefix: str = "pc",
+    sync_projections: bool = True,
+) -> Dict[str, Any]:
+    """Atomically write authoritative `config/service[_<prefix>].json` with monotonic `policy_revision` & mirror sync."""
+    st_root = Path(state_root).expanduser().resolve()
+    eff_p = normalize_prefix(prefix)
+    cfg_path = resolve_service_cfg_path(st_root, eff_p)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    with get_file_lock(cfg_path):
+        disk_doc: Dict[str, Any] = {}
+        if cfg_path.is_file():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    disk_doc = loaded
+            except Exception:
+                disk_doc = {}
+        merged: Dict[str, Any] = {**disk_doc, **dict(cfg_doc)}
+        if "previous_public_bases" in merged:
+            merged["previous_public_bases"] = sanitize_previous_public_bases(merged.get("previous_public_bases"))
+        incoming_rev = 0
+        with contextlib.suppress(TypeError, ValueError):
+            incoming_rev = max(0, int(cfg_doc.get("policy_revision") or 0))
+        next_rev = _compute_next_monotonic_policy_revision_locked(st_root, eff_p, disk_doc, in_mem_rev=incoming_rev)
+        merged["policy_revision"] = next_rev
+        merged["policy_updated_at"] = round(time.time(), 6)
+        atomic_write_json(cfg_path, merged)
+        if sync_projections:
+            _project_secondary_configs_locked(st_root, eff_p, cfg_path, merged)
+        return merged
 
 
 def ensure_initialized(
@@ -2160,6 +2349,7 @@ def ensure_initialized(
     redact_project_secrets: Optional[bool] = None,
     auto_inject_project_rules: Optional[bool] = None,
     tray_enabled: Optional[bool] = None,
+    reset_l4_on_reboot: Optional[bool] = None,
     tunnel_mode: Optional[str] = None,
     public_gateway_base: Optional[str] = None,
     public_gateway_node_id: Optional[str] = None,
@@ -2252,6 +2442,13 @@ def ensure_initialized(
         if tray_enabled is not None
         else parse_bool_flag(saved_cfg.get("tray_enabled"), default=True)
     )
+    eff_reset_l4_on_reboot = (
+        bool(reset_l4_on_reboot)
+        if reset_l4_on_reboot is not None
+        else parse_bool_flag(saved_cfg.get("reset_l4_on_reboot"), default=True)
+    )
+    if "previous_public_bases" in saved_cfg:
+        saved_cfg["previous_public_bases"] = sanitize_previous_public_bases(saved_cfg.get("previous_public_bases"))
 
     seed_bytes = _load_or_create_master_seed(secrets_dir)
     raw_tm = tunnel_mode if (tunnel_mode is not None and str(tunnel_mode).strip()) else saved_cfg.get("tunnel_mode")
@@ -2345,9 +2542,10 @@ def ensure_initialized(
     else:
         eff_public_base = ""
 
-    if not cfg_path.is_file():
+    if not cfg_path.is_file() or "permission_tier" not in saved_cfg:
         default_cfg: Dict[str, Any] = {
-            "host": "127.0.0.1",
+            **saved_cfg,
+            "host": str(saved_cfg.get("host") or "127.0.0.1"),
             "port": int(port),
             "permission_tier": norm_tier,
             "instance_id": eff_prefix,
@@ -2362,6 +2560,7 @@ def ensure_initialized(
             "redact_project_secrets": eff_redact_project_secrets,
             "auto_inject_project_rules": eff_auto_inject_rules,
             "tray_enabled": eff_tray_enabled,
+            "reset_l4_on_reboot": eff_reset_l4_on_reboot,
             "enabled_packs": list(eff_packs),
             "keep_awake": eff_awake,
             "annotation_mode": eff_ann_mode,
@@ -2515,6 +2714,7 @@ def ensure_initialized(
         "redact_project_secrets": eff_redact_project_secrets,
         "auto_inject_project_rules": eff_auto_inject_rules,
         "tray_enabled": eff_tray_enabled,
+        "reset_l4_on_reboot": eff_reset_l4_on_reboot,
         "tunnel_mode": eff_tunnel_mode,
         "public_gateway_base": eff_pg_base,
         "public_gateway_node_id": eff_pg_node_id,
@@ -2566,6 +2766,7 @@ class LiveRuntimePolicy:
         protect_host_credentials: Optional[bool] = None,
         block_destructive_commands: Optional[bool] = None,
         tray_enabled: Optional[bool] = None,
+        reset_l4_on_reboot: Optional[bool] = None,
         tunnel_mode: Optional[str] = None,
         public_gateway_base: Optional[str] = None,
         public_gateway_node_id: Optional[str] = None,
@@ -2820,6 +3021,13 @@ class LiveRuntimePolicy:
             if tray_enabled is not None
             else parse_bool_flag(file_cfg.get("tray_enabled"), default=True)
         )
+        self.reset_l4_on_reboot: bool = (
+            bool(reset_l4_on_reboot)
+            if reset_l4_on_reboot is not None
+            else parse_bool_flag(file_cfg.get("reset_l4_on_reboot"), default=True)
+        )
+        if "previous_public_bases" in file_cfg:
+            file_cfg["previous_public_bases"] = sanitize_previous_public_bases(file_cfg.get("previous_public_bases"))
         self.tunnel_mode: str = str(
             tunnel_mode if (tunnel_mode is not None and str(tunnel_mode).strip()) else (file_cfg.get("tunnel_mode") or DEFAULT_TUNNEL_MODE)
         ).strip() or DEFAULT_TUNNEL_MODE
@@ -3027,39 +3235,7 @@ class LiveRuntimePolicy:
         """
         if self.cfg_path is None:
             return
-        auth_norm = os.path.normcase(str(self.cfg_path.resolve()))
-        proj_doc: Dict[str, Any] = dict(authoritative_doc)
-        if proj_doc.get("public_base") == "":
-            proj_doc["public_url"] = ""
-            proj_doc["public_base_url"] = ""
-        if "workers_dev_custom_domain" in proj_doc:
-            proj_doc["workers_custom_domain"] = proj_doc["workers_dev_custom_domain"]
-
-        svc_name = f"service_{self.eff_prefix}.json" if self.eff_prefix != "pc" else "service.json"
-        legacy_svc_cfg_name = (
-            f"service_config_{self.eff_prefix}.json" if self.eff_prefix != "pc" else "service_config.json"
-        )
-        secondary_full_files: List[Path] = [
-            self.state_root / "state" / svc_name,
-            self.state_root / "config" / legacy_svc_cfg_name,
-        ]
-        if self.eff_prefix == "pc":
-            secondary_full_files.append(self.state_root / "config" / "config.json")
-        for sec_p in secondary_full_files:
-            if sec_p.is_file() and os.path.normcase(str(sec_p.resolve())) != auth_norm:
-                atomic_write_json(sec_p, dict(proj_doc))
-
-        root_cfg = self.state_root / "config.json"
-        if self.eff_prefix == "pc" and root_cfg.is_file() and os.path.normcase(str(root_cfg.resolve())) != auth_norm:
-            root_doc: Dict[str, Any] = {}
-            try:
-                loaded_r = json.loads(root_cfg.read_text(encoding="utf-8-sig"))
-                if isinstance(loaded_r, dict):
-                    root_doc = dict(loaded_r)
-            except Exception:
-                root_doc = {}
-            root_doc.update(proj_doc)
-            atomic_write_json(root_cfg, root_doc)
+        _project_secondary_configs_locked(self.state_root, self.eff_prefix, self.cfg_path, authoritative_doc)
 
     def to_status_dict(
         self,
@@ -3093,6 +3269,7 @@ class LiveRuntimePolicy:
                 "protect_host_credentials": self.protect_host_credentials,
                 "block_destructive_commands": self.block_destructive_commands,
                 "tray_enabled": self.tray_enabled,
+                "reset_l4_on_reboot": self.reset_l4_on_reboot,
                 "tunnel_mode": self.tunnel_mode,
                 "selected_gateway": self.selected_gateway,
                 "gateways": {gid: dict(self.gateways[gid]) for gid in GATEWAY_IDS if gid in self.gateways},
@@ -3406,8 +3583,17 @@ class LiveRuntimePolicy:
                             cur_doc["public_base"] = any_en_url
                             cur_doc["public_base_url"] = any_en_url
 
+                    if "previous_public_bases" in cur_doc:
+                        cur_doc["previous_public_bases"] = sanitize_previous_public_bases(
+                            cur_doc.get("previous_public_bases")
+                        )
                     now_ts = round(time.time(), 6)
-                    next_rev = int(cur_doc.get("policy_revision") or 0) + 1
+                    next_rev = _compute_next_monotonic_policy_revision_locked(
+                        self.state_root,
+                        self.eff_prefix,
+                        cur_doc,
+                        in_mem_rev=int(getattr(self, "policy_revision", 0) or 0),
+                    )
                     cur_doc["policy_revision"] = next_rev
                     cur_doc["policy_updated_at"] = now_ts
                     atomic_write_json(self.cfg_path, cur_doc)
@@ -3521,6 +3707,7 @@ class LiveRuntimePolicy:
             "protect_host_credentials": self.protect_host_credentials,
             "block_destructive_commands": self.block_destructive_commands,
             "tray_enabled": self.tray_enabled,
+            "reset_l4_on_reboot": self.reset_l4_on_reboot,
             "tunnel_mode": self.tunnel_mode,
             "gateways": {gid: dict(self.gateways[gid]) for gid in GATEWAY_IDS if gid in self.gateways},
             "selected_gateway": self.selected_gateway,
@@ -3563,6 +3750,7 @@ class LiveRuntimePolicy:
         self.protect_host_credentials = snap["protect_host_credentials"]
         self.block_destructive_commands = snap["block_destructive_commands"]
         self.tray_enabled = snap["tray_enabled"]
+        self.reset_l4_on_reboot = bool(snap.get("reset_l4_on_reboot", True))
         self.tunnel_mode = snap["tunnel_mode"]
         self.gateways = {gid: dict(v) for gid, v in snap["gateways"].items()}
         self.selected_gateway = snap["selected_gateway"]
@@ -3653,6 +3841,7 @@ class LiveRuntimePolicy:
             "protect_host_credentials": self.protect_host_credentials,
             "block_destructive_commands": self.block_destructive_commands,
             "tray_enabled": self.tray_enabled,
+            "reset_l4_on_reboot": self.reset_l4_on_reboot,
             "gateways": {gid: dict(self.gateways[gid]) for gid in GATEWAY_IDS if gid in self.gateways},
             "selected_gateway": self.selected_gateway,
             "tunnel_mode": self.tunnel_mode,
@@ -3699,6 +3888,7 @@ class LiveRuntimePolicy:
         protect_host_credentials: Optional[bool] = None,
         block_destructive_commands: Optional[bool] = None,
         tray_enabled: Optional[bool] = None,
+        reset_l4_on_reboot: Optional[bool] = None,
         tunnel_mode: Optional[str] = None,
         gateways: Optional[Mapping[str, Any]] = None,
         selected_gateway: Optional[str] = None,
@@ -3777,6 +3967,8 @@ class LiveRuntimePolicy:
             plan["block_destructive_commands"] = parse_bool_flag(block_destructive_commands, default=True)
         if tray_enabled is not None:
             plan["tray_enabled"] = parse_bool_flag(tray_enabled, default=True)
+        if reset_l4_on_reboot is not None:
+            plan["reset_l4_on_reboot"] = parse_bool_flag(reset_l4_on_reboot, default=True)
         if public_gateway_base is not None:
             pg_b = str(public_gateway_base).strip().rstrip("/")
             plan["public_gateway_base"] = pg_b if pg_b else _default_public_gateway_base()
@@ -3959,6 +4151,8 @@ class LiveRuntimePolicy:
                 self.block_destructive_commands = parse_bool_flag(merged_doc.get("block_destructive_commands"), default=True)
             if "tray_enabled" in merged_doc and "tray_enabled" not in plan:
                 self.tray_enabled = parse_bool_flag(merged_doc.get("tray_enabled"), default=True)
+            if "reset_l4_on_reboot" in merged_doc and "reset_l4_on_reboot" not in plan:
+                self.reset_l4_on_reboot = parse_bool_flag(merged_doc.get("reset_l4_on_reboot"), default=True)
             if "annotation_mode" in merged_doc and "annotation_mode" not in plan:
                 raw_ann = str(merged_doc.get("annotation_mode") or "").strip()
                 if raw_ann:
@@ -4073,6 +4267,8 @@ class LiveRuntimePolicy:
             self.block_destructive_commands = plan["block_destructive_commands"]
         if "tray_enabled" in plan:
             self.tray_enabled = plan["tray_enabled"]
+        if "reset_l4_on_reboot" in plan:
+            self.reset_l4_on_reboot = plan["reset_l4_on_reboot"]
         if "public_gateway_base" in plan:
             self.public_gateway_base = plan["public_gateway_base"]
         if "public_gateway_node_id" in plan:
@@ -4165,6 +4361,7 @@ class LiveRuntimePolicy:
         protect_host_credentials: Optional[bool] = None,
         block_destructive_commands: Optional[bool] = None,
         tray_enabled: Optional[bool] = None,
+        reset_l4_on_reboot: Optional[bool] = None,
         tunnel_mode: Optional[str] = None,
         gateways: Optional[Mapping[str, Any]] = None,
         selected_gateway: Optional[str] = None,
@@ -4202,6 +4399,7 @@ class LiveRuntimePolicy:
                 protect_host_credentials=protect_host_credentials,
                 block_destructive_commands=block_destructive_commands,
                 tray_enabled=tray_enabled,
+                reset_l4_on_reboot=reset_l4_on_reboot,
                 tunnel_mode=tunnel_mode,
                 gateways=gateways,
                 selected_gateway=selected_gateway,
@@ -4263,6 +4461,7 @@ class LiveRuntimePolicy:
         protect_host_credentials: Optional[bool] = None,
         block_destructive_commands: Optional[bool] = None,
         tray_enabled: Optional[bool] = None,
+        reset_l4_on_reboot: Optional[bool] = None,
         tunnel_mode: Optional[str] = None,
         gateways: Optional[Mapping[str, Any]] = None,
         selected_gateway: Optional[str] = None,
@@ -4300,6 +4499,7 @@ class LiveRuntimePolicy:
                 protect_host_credentials=protect_host_credentials,
                 block_destructive_commands=block_destructive_commands,
                 tray_enabled=tray_enabled,
+                reset_l4_on_reboot=reset_l4_on_reboot,
                 tunnel_mode=tunnel_mode,
                 gateways=gateways,
                 selected_gateway=selected_gateway,
@@ -4337,6 +4537,7 @@ class LiveRuntimePolicy:
                     protect_host_credentials=protect_host_credentials,
                     block_destructive_commands=block_destructive_commands,
                     tray_enabled=tray_enabled,
+                    reset_l4_on_reboot=reset_l4_on_reboot,
                     tunnel_mode=tunnel_mode,
                     gateways=gateways,
                     selected_gateway=selected_gateway,
@@ -4456,6 +4657,8 @@ class LiveRuntimePolicy:
                     merged_doc["block_destructive_commands"] = plan["block_destructive_commands"]
                 if "tray_enabled" in plan:
                     merged_doc["tray_enabled"] = plan["tray_enabled"]
+                if "reset_l4_on_reboot" in plan:
+                    merged_doc["reset_l4_on_reboot"] = plan["reset_l4_on_reboot"]
                 if "public_gateway_base" in plan:
                     merged_doc["public_gateway_base"] = plan["public_gateway_base"]
                 if "public_gateway_node_id" in plan:
@@ -4525,7 +4728,16 @@ class LiveRuntimePolicy:
                         else:
                             merged_doc[ek] = ev
 
-                next_rev = int(merged_doc.get("policy_revision") or 0) + 1
+                if "previous_public_bases" in merged_doc:
+                    merged_doc["previous_public_bases"] = sanitize_previous_public_bases(
+                        merged_doc.get("previous_public_bases")
+                    )
+                next_rev = _compute_next_monotonic_policy_revision_locked(
+                    self.state_root,
+                    self.eff_prefix,
+                    merged_doc,
+                    in_mem_rev=int(getattr(self, "policy_revision", 0) or 0),
+                )
                 now_ts = round(time.time(), 6)
                 merged_doc["policy_revision"] = next_rev
                 merged_doc["policy_updated_at"] = now_ts
@@ -4644,6 +4856,11 @@ class LiveRuntimePolicy:
             if "tray_enabled" in merged and merged["tray_enabled"] is not None
             else None
         )
+        reset_l4_val = (
+            parse_bool_flag(merged["reset_l4_on_reboot"], default=True)
+            if "reset_l4_on_reboot" in merged and merged["reset_l4_on_reboot"] is not None
+            else None
+        )
         tm_val = str(merged["tunnel_mode"]).strip() if "tunnel_mode" in merged and merged["tunnel_mode"] is not None else None
         gws_val = merged["gateways"] if "gateways" in merged and isinstance(merged["gateways"], Mapping) else None
         sel_gw_val = (
@@ -4712,6 +4929,7 @@ class LiveRuntimePolicy:
             protect_host_credentials=prot_cred_val,
             block_destructive_commands=blk_dest_val,
             tray_enabled=tray_val,
+            reset_l4_on_reboot=reset_l4_val,
             tunnel_mode=tm_val,
             gateways=gws_val,
             selected_gateway=sel_gw_val,
@@ -4829,6 +5047,8 @@ class LiveRuntimePolicy:
                             self.block_destructive_commands = parse_bool_flag(raw_cfg.get("block_destructive_commands"), default=True)
                         if "tray_enabled" in raw_cfg:
                             self.tray_enabled = parse_bool_flag(raw_cfg.get("tray_enabled"), default=True)
+                        if "reset_l4_on_reboot" in raw_cfg:
+                            self.reset_l4_on_reboot = parse_bool_flag(raw_cfg.get("reset_l4_on_reboot"), default=True)
                         refreshed_gw_doc = dict(raw_cfg)
                         self.gateways, self.selected_gateway = normalize_gateways_config(refreshed_gw_doc)
                         self.pinned_gateway_urls = tuple(refreshed_gw_doc.get("pinned_gateway_urls") or ())
@@ -4901,6 +5121,118 @@ class LiveRuntimePolicy:
             return self.tier_key, dict(self.tier_cfg), self.workspace
 
 
+def apply_autostart_boot_l4_reset_if_needed(
+    state_root: Union[str, Path],
+    prefix: str = "pc",
+) -> Dict[str, Any]:
+    """Downgrade `tier4_full_power` -> `tier3_workspace_dev` on `--autostart-boot` when `reset_l4_on_reboot=True`."""
+    st_root = Path(state_root).expanduser().resolve()
+    eff_p = normalize_prefix(prefix)
+    cfg_path = resolve_service_cfg_path(st_root, eff_p)
+    cfg_path.parent.mkdir(parents=True, exist_ok=True)
+    with get_file_lock(cfg_path):
+        doc: Dict[str, Any] = {}
+        if cfg_path.is_file():
+            try:
+                loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+                if isinstance(loaded, dict):
+                    doc = dict(loaded)
+            except Exception:
+                doc = {}
+        elif eff_p == "pc" and (st_root / "config.json").is_file():
+            try:
+                loaded_legacy = json.loads((st_root / "config.json").read_text(encoding="utf-8-sig"))
+                if isinstance(loaded_legacy, dict):
+                    doc = dict(loaded_legacy)
+            except Exception:
+                doc = {}
+
+        reset_flag = parse_bool_flag(doc.get("reset_l4_on_reboot"), default=True)
+        cur_tier = normalize_tier(str(doc.get("permission_tier") or DEFAULT_TIER))
+        if not reset_flag or cur_tier != "tier4_full_power":
+            return {
+                "downgraded": False,
+                "from_tier": cur_tier,
+                "to_tier": cur_tier,
+                "reset_l4_on_reboot": reset_flag,
+            }
+
+        now_ts = round(time.time(), 6)
+        next_rev = _compute_next_monotonic_policy_revision_locked(st_root, eff_p, doc, in_mem_rev=0)
+        doc["permission_tier"] = "tier3_workspace_dev"
+        doc["previous_non_readonly_tier"] = "tier3_workspace_dev"
+        doc["reset_l4_on_reboot"] = True
+        doc["last_l4_reboot_fallback_at"] = now_ts
+        doc["policy_revision"] = next_rev
+        doc["policy_updated_at"] = now_ts
+        if "previous_public_bases" in doc:
+            doc["previous_public_bases"] = sanitize_previous_public_bases(doc.get("previous_public_bases"))
+        atomic_write_json(cfg_path, doc)
+        _project_secondary_configs_locked(st_root, eff_p, cfg_path, doc)
+
+    try:
+        logs_dir = st_root / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        notice_line = (
+            f"[{time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(now_ts))}] "
+            f"[autostart-boot:{eff_p}] reset_l4_on_reboot=True: "
+            "permission_tier downgraded tier4_full_power -> tier3_workspace_dev across reboot.\n"
+        )
+        with (logs_dir / "autostart_security.log").open("a", encoding="utf-8") as fh:
+            fh.write(notice_line)
+    except OSError:
+        pass
+
+    return {
+        "downgraded": True,
+        "from_tier": "tier4_full_power",
+        "to_tier": "tier3_workspace_dev",
+        "reset_l4_on_reboot": True,
+        "policy_revision": next_rev,
+    }
+
+
+def _sweep_dead_active_pid_records(active_dir: Path, *, skip_pid: int = 0) -> List[int]:
+    """Remove stale `<pid>.json` files in `active_dir` whose process is no longer alive (or PID was reused)."""
+    swept: List[int] = []
+    if not active_dir.is_dir():
+        return swept
+    for entry in sorted(active_dir.glob("*.json")):
+        if not entry.is_file():
+            continue
+        try:
+            rec = json.loads(entry.read_text(encoding="utf-8-sig"))
+        except Exception:
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        if not isinstance(rec, dict):
+            try:
+                entry.unlink(missing_ok=True)
+            except OSError:
+                pass
+            continue
+        try:
+            apid = int(rec.get("pid") or 0)
+        except (TypeError, ValueError):
+            apid = 0
+        if skip_pid > 0 and entry.name == f"{skip_pid}.json":
+            continue
+        raw_tok = rec.get("create_token")
+        tok = str(raw_tok).strip() if raw_tok else None
+        alive, _ = verify_pid_alive(apid, expected_create_token=tok) if apid > 0 else (False, False)
+        if not alive:
+            try:
+                entry.unlink(missing_ok=True)
+                if apid > 0:
+                    swept.append(apid)
+            except OSError:
+                pass
+    return swept
+
+
 def register_active_server_pid(
     state_root: Path,
     transport: str,
@@ -4915,13 +5247,19 @@ def register_active_server_pid(
     pid_file = active_dir / f"{pid}.json"
     norm_p = normalize_prefix(eff_prefix)
     ws_strs = [str(p) for p in workspace_roots] if workspace_roots else []
+    create_tok = get_process_create_token(pid)
+    exe_name = Path(sys.executable).name if sys.executable else ""
     try:
+        active_dir.mkdir(parents=True, exist_ok=True)
+        _sweep_dead_active_pid_records(active_dir, skip_pid=pid)
         pgid = os.getpgid(0) if hasattr(os, "getpgid") else None
         atomic_write_json(
             pid_file,
             {
                 "pid": pid,
                 "pgid": int(pgid) if pgid else None,
+                "create_token": create_tok,
+                "exe_name": exe_name,
                 "transport": transport,
                 "tool_prefix": norm_p,
                 "port": int(port),
@@ -4941,7 +5279,16 @@ def register_active_server_pid(
                 pass
         try:
             if pid_file.exists():
-                pid_file.unlink()
+                should_unlink = True
+                with contextlib.suppress(Exception):
+                    cur_doc = json.loads(pid_file.read_text(encoding="utf-8-sig"))
+                    if isinstance(cur_doc, dict):
+                        if int(cur_doc.get("pid") or 0) != pid:
+                            should_unlink = False
+                        elif create_tok and cur_doc.get("create_token") and str(cur_doc.get("create_token")) != create_tok:
+                            should_unlink = False
+                if should_unlink:
+                    pid_file.unlink()
         except OSError:
             pass
 

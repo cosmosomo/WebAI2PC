@@ -83,10 +83,10 @@ STRICT_CORE_PIP_SPECS: Tuple[str, ...] = (
     "cryptography>=46.0.7",
 )
 
-# Keep literal `Pillow>=10.0.0` and `pypdf>=4.0.0` tokens compatible with `tests/test_s4_studio_launcher.py`
+# Aligned with `pyproject.toml` floor (`Pillow>=12.2.0`, `pypdf>=6.0.0`, `openpyxl>=3.1.5`) so `updater.py` never conflicts
 OPTIONAL_DOCS_PIP_SPECS: Tuple[str, ...] = (
-    "Pillow>=10.0.0",
-    "pypdf>=4.0.0",
+    "Pillow>=12.2.0",
+    "pypdf>=6.0.0",
     "openpyxl>=3.1.5",
 )
 
@@ -245,18 +245,22 @@ def find_embedded_python_exe(
     repo_root: Optional[Path] = None,
     state_root: Optional[Path] = None,
 ) -> Optional[Path]:
-    """Locate bundled `python-embed/python.exe` (or `python-embed/bin/python3`) if present."""
+    """Locate bundled `python-embed/python.exe` (or `python-embed/bin/python3`) if present.
+
+    When `repo_root` is omitted and `state_root` is provided, `<state_root>/python-embed` is checked first so
+    self-contained state runtimes take precedence over external repo paths.
+    """
     search_bases: List[Path] = []
     if repo_root is not None:
         search_bases.append(Path(repo_root))
+    if state_root is not None:
+        search_bases.append(Path(state_root))
     detected_repo = find_repo_root()
     if detected_repo is not None:
         search_bases.append(detected_repo)
     src_dir = find_repo_src_dir()
     if src_dir is not None:
         search_bases.append(src_dir.parent)
-    if state_root is not None:
-        search_bases.append(Path(state_root))
 
     rel_candidates = (
         (("python-embed", "python.exe"), ("python-embed", "bin", "python3"), ("python-embed", "bin", "python"))
@@ -1423,36 +1427,8 @@ def ensure_runtime_environment(
     venv_dir = state_root / ".venv"
     venv_py = venv_python_path(venv_dir, windowless=False)
 
-    if venv_py.is_file() and not extra_pip_specs:
-        probed_venv = probe_python_version([str(venv_py)])
-        if probed_venv is not None:
-            _, v_ver = probed_venv
-            if SUPPORTED_RUNTIME_MIN <= (v_ver[0], v_ver[1]) <= SUPPORTED_RUNTIME_MAX:
-                if app_src is not None:
-                    existing_pth = (_locate_venv_site_packages(venv_py) or Path("")) / "cosmos_mcp_src.pth"
-                    existing_extra: List[Path] = []
-                    if existing_pth.is_file():
-                        for ln in existing_pth.read_text(encoding="utf-8", errors="replace").splitlines():
-                            p_ln = Path(ln.strip())
-                            if p_ln.is_dir() and os.path.normcase(str(p_ln)) != os.path.normcase(str(app_src)):
-                                if not (p_ln / "cosmos_mcp" / "__init__.py").is_file():
-                                    existing_extra.append(p_ln)
-                    _write_venv_src_pth(venv_py, app_src, extra_paths=existing_extra)
-                if check_runtime_deps_ready(
-                    venv_py,
-                    extra_imports=extra_imports,
-                    require_cosmos_mcp=True,
-                    inject_repo_src=False,
-                ):
-                    return {
-                        "ok": True,
-                        "mode": "venv_cached_offline",
-                        "python_exe": str(venv_py),
-                        "pythonw_exe": resolve_windowless_python(venv_py),
-                        "python_version": ".".join(str(x) for x in v_ver),
-                        "app_src": str(app_src) if app_src else "",
-                    }
-
+    # Prefer self-contained `<state_root>/python-embed` (or bundled embed) BEFORE thin `<state_root>/.venv`
+    # which may hardcode an external host `.pyenv` path in `pyvenv.cfg`.
     state_embed_exe = find_embedded_python_exe(state_root=state_root)
     if state_embed_exe is not None and not extra_pip_specs:
         is_inside_state_root = os.path.normcase(str(state_embed_exe)).startswith(
@@ -1480,6 +1456,36 @@ def ensure_runtime_environment(
                         "python_exe": str(state_embed_exe),
                         "pythonw_exe": resolve_windowless_python(state_embed_exe),
                         "python_version": ".".join(str(x) for x in e_ver),
+                        "app_src": str(app_src) if app_src else "",
+                    }
+
+    if venv_py.is_file() and not extra_pip_specs:
+        probed_venv = probe_python_version([str(venv_py)])
+        if probed_venv is not None:
+            _, v_ver = probed_venv
+            if SUPPORTED_RUNTIME_MIN <= (v_ver[0], v_ver[1]) <= SUPPORTED_RUNTIME_MAX:
+                if app_src is not None:
+                    existing_pth = (_locate_venv_site_packages(venv_py) or Path("")) / "cosmos_mcp_src.pth"
+                    existing_extra: List[Path] = []
+                    if existing_pth.is_file():
+                        for ln in existing_pth.read_text(encoding="utf-8", errors="replace").splitlines():
+                            p_ln = Path(ln.strip())
+                            if p_ln.is_dir() and os.path.normcase(str(p_ln)) != os.path.normcase(str(app_src)):
+                                if not (p_ln / "cosmos_mcp" / "__init__.py").is_file():
+                                    existing_extra.append(p_ln)
+                    _write_venv_src_pth(venv_py, app_src, extra_paths=existing_extra)
+                if check_runtime_deps_ready(
+                    venv_py,
+                    extra_imports=extra_imports,
+                    require_cosmos_mcp=True,
+                    inject_repo_src=False,
+                ):
+                    return {
+                        "ok": True,
+                        "mode": "venv_cached_offline",
+                        "python_exe": str(venv_py),
+                        "pythonw_exe": resolve_windowless_python(venv_py),
+                        "python_version": ".".join(str(x) for x in v_ver),
                         "app_src": str(app_src) if app_src else "",
                     }
 

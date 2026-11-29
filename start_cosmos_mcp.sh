@@ -20,13 +20,27 @@ probe_py() {
     "${cand}" -B -c "import sys; raise SystemExit(0 if (3, 10) <= sys.version_info[:2] <= (3, 14) else 1)" >/dev/null 2>&1
 }
 
+probe_core_deps() {
+    local cand="$1"
+    probe_py "${cand}" || return 1
+    "${cand}" -B -c "import mcp, starlette, uvicorn, websockets, pydantic, multipart, cryptography" >/dev/null 2>&1
+}
+
 PY_BIN=""
 if [[ -n "${PYTHON:-}" ]]; then
     PY_BIN="${PYTHON}"
-elif [[ -x "${SCRIPT_DIR}/python-embed/bin/python3" ]]; then
+elif [[ -x "${SCRIPT_DIR}/python-embed/bin/python3" ]] && probe_core_deps "${SCRIPT_DIR}/python-embed/bin/python3"; then
     PY_BIN="${SCRIPT_DIR}/python-embed/bin/python3"
-elif [[ -x "${STATE_ROOT}/.venv/bin/python" ]]; then
+elif [[ -x "${STATE_ROOT}/python-embed/bin/python3" ]] && probe_core_deps "${STATE_ROOT}/python-embed/bin/python3"; then
+    PY_BIN="${STATE_ROOT}/python-embed/bin/python3"
+elif [[ -x "${STATE_ROOT}/python-embed/bin/python" ]] && probe_core_deps "${STATE_ROOT}/python-embed/bin/python"; then
+    PY_BIN="${STATE_ROOT}/python-embed/bin/python"
+elif [[ -x "${STATE_ROOT}/.venv/bin/python" ]] && probe_py "${STATE_ROOT}/.venv/bin/python"; then
     PY_BIN="${STATE_ROOT}/.venv/bin/python"
+elif [[ -x "${SCRIPT_DIR}/python-embed/bin/python3" ]] && probe_py "${SCRIPT_DIR}/python-embed/bin/python3"; then
+    PY_BIN="${SCRIPT_DIR}/python-embed/bin/python3"
+elif [[ -x "${STATE_ROOT}/python-embed/bin/python3" ]] && probe_py "${STATE_ROOT}/python-embed/bin/python3"; then
+    PY_BIN="${STATE_ROOT}/python-embed/bin/python3"
 else
     for cand in \
         "$(command -v python3 2>/dev/null || true)" \

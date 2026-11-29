@@ -553,7 +553,7 @@ def _mount_vps_hub_node_routes(
 
 
 def _clean_public_gateway_url(raw_val: Any) -> str:
-    """Validate and normalize a public gateway base URL (rejecting loopback and deprecated dead placeholders)."""
+    """Validate and normalize a public gateway base URL (rejecting loopback, control hosts, and dead placeholders)."""
     s = str(raw_val or "").strip().rstrip("/")
     if not s or not s.startswith(("http://", "https://")):
         return ""
@@ -561,9 +561,120 @@ def _clean_public_gateway_url(raw_val: Any) -> str:
     host = (u.hostname or "").strip().lower()
     if not host or host in ("127.0.0.1", "localhost", "::1"):
         return ""
+    cf_ctrl = getattr(_core_cfg_mod, "_CLOUDFLARE_CONTROL_HOSTS", ("api.trycloudflare.com", "api.cloudflare.com"))
+    if host in cf_ctrl:
+        return ""
     if host.startswith("gw.cosmos-mcp.") and host.endswith((".org", ".workers.dev")):
         return ""
     return s
+
+
+class _WorkerDrainController:
+    """Coordinate zero-drop graceful HTTP/MCP drain on worker hot-reload (`worker_drain_<pid>.flag`)."""
+
+    def __init__(self, state_root: Path, *, pid: Optional[int] = None) -> None:
+        self.state_root = Path(state_root).expanduser().resolve()
+        self.pid = int(pid if pid is not None else os.getpid())
+        self.flag_path = self.state_root / "state" / f"worker_drain_{self.pid}.flag"
+        self.draining: bool = False
+        self.inflight: int = 0
+        self.uvicorn_server: Optional[Any] = None
+        self._shutdown_signaled: bool = False
+
+    def check_flag_sync(self) -> bool:
+        if not self.draining and self.flag_path.is_file():
+            self.draining = True
+        return self.draining
+
+    def trigger_drain_and_maybe_exit(self) -> None:
+        self.draining = True
+        if self.inflight <= 0:
+            self._signal_uvicorn_exit()
+
+    def _signal_uvicorn_exit(self) -> None:
+        if self._shutdown_signaled:
+            return
+        self._shutdown_signaled = True
+        if self.uvicorn_server is not None:
+            with contextlib.suppress(Exception):
+                self.uvicorn_server.should_exit = True
+        with contextlib.suppress(OSError):
+            self.flag_path.unlink(missing_ok=True)
+
+
+class _WorkerDrainAsgiMiddleware:
+    """Reject new HTTP requests with 503 once draining and trigger clean Uvicorn exit when `inflight == 0`."""
+
+    def __init__(self, app: Any, *, drain_ctrl: _WorkerDrainController) -> None:
+        self.app = app
+        self.drain_ctrl = drain_ctrl
+
+    async def _watch_drain_flag_loop(self) -> None:
+        while not self.drain_ctrl._shutdown_signaled:
+            if self.drain_ctrl.check_flag_sync() and self.drain_ctrl.inflight <= 0:
+                self.drain_ctrl._signal_uvicorn_exit()
+                return
+            await asyncio.sleep(0.06)
+
+    async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+        scope_type = scope.get("type")
+        if scope_type == "lifespan":
+            watch_task = asyncio.create_task(self._watch_drain_flag_loop())
+            try:
+                await self.app(scope, receive, send)
+            finally:
+                watch_task.cancel()
+                with contextlib.suppress(BaseException):
+                    await watch_task
+            return
+
+        if scope_type != "http":
+            await self.app(scope, receive, send)
+            return
+
+        path = str(scope.get("path") or "")
+        if path == "/_cosmos_internal/drain":
+            client_t = scope.get("client")
+            peer = str(client_t[0] if client_t else "").strip().lower()
+            hdrs = {
+                bytes(k).decode("latin-1").lower(): bytes(v).decode("latin-1")
+                for k, v in (scope.get("headers") or ())
+            }
+            if peer not in ("127.0.0.1", "::1", "localhost", "testclient", "") or hdrs.get("x-cosmos-via-tunnel"):
+                resp_forb = JSONResponse({"ok": False, "error": "forbidden"}, status_code=403)
+                await resp_forb(scope, receive, send)
+                return
+            self.drain_ctrl.trigger_drain_and_maybe_exit()
+            resp_ok = JSONResponse(
+                {
+                    "ok": True,
+                    "draining": True,
+                    "inflight": self.drain_ctrl.inflight,
+                    "pid": self.drain_ctrl.pid,
+                },
+                status_code=200,
+            )
+            await resp_ok(scope, receive, send)
+            return
+
+        if self.drain_ctrl.check_flag_sync():
+            if self.drain_ctrl.inflight <= 0:
+                self.drain_ctrl._signal_uvicorn_exit()
+            resp_503 = JSONResponse(
+                {"ok": False, "error": "worker_draining", "retry_after_ms": 200},
+                status_code=503,
+                headers={"Retry-After": "1", "Connection": "close"},
+            )
+            await resp_503(scope, receive, send)
+            return
+
+        self.drain_ctrl.inflight += 1
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            self.drain_ctrl.inflight = max(0, self.drain_ctrl.inflight - 1)
+            if self.drain_ctrl.check_flag_sync() and self.drain_ctrl.inflight <= 0:
+                self.drain_ctrl._signal_uvicorn_exit()
 
 
 def _daemon_status_json_path(state_root: Path, slot_prefix: str) -> Path:
@@ -1044,6 +1155,7 @@ def _mount_l1_capabilities(
             "scan_host_global_skills": bool(getattr(policy, "scan_host_global_skills", False)),
             "auto_inject_project_rules": eff_auto_inject,
             "tray_enabled": bool(getattr(policy, "tray_enabled", True)),
+            "reset_l4_on_reboot": bool(getattr(policy, "reset_l4_on_reboot", True)),
             "state_root": str(policy.state_root),
             "device_label": policy.device_label,
             "toolset_profile": policy.toolset_profile,
@@ -1753,6 +1865,9 @@ def create_standalone_app(
         app.state.gateway_sync_hook_box[0] = lambda force=False: _sync_public_url_from_cfg(None, force=bool(force))
 
     policy.add_policy_listener(_sync_public_url_from_cfg)
+    drain_ctrl = _WorkerDrainController(state_root, pid=os.getpid())
+    app.add_middleware(_WorkerDrainAsgiMiddleware, drain_ctrl=drain_ctrl)
+    app.state.drain_controller = drain_ctrl
     app.state.watchdog = watchdog
     app.state.sleep_inhibitor = sleep_inhibitor
     app.state.close_srv_log = close_srv_log
@@ -2157,7 +2272,12 @@ def main(argv: Optional[List[str]] = None) -> None:
         prefix=args.prefix, tool_prefix=args.tool_prefix, device_label=args.device_label,
         toolset_profile=args.toolset, enabled_packs=args.enable_pack, tunnel_mode=args.tunnel_mode,
     )
-    uvicorn.run(asgi_app, host=args.host, port=args.port, access_log=False, log_level="warning")
+    uv_cfg = uvicorn.Config(asgi_app, host=args.host, port=args.port, access_log=False, log_level="warning")
+    uv_srv = uvicorn.Server(uv_cfg)
+    drain_ctrl = getattr(asgi_app.state, "drain_controller", None)
+    if drain_ctrl is not None:
+        drain_ctrl.uvicorn_server = uv_srv
+    uv_srv.run()
 
 
 if __name__ == "__main__":

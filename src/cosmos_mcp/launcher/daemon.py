@@ -32,7 +32,11 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 from urllib.parse import urlsplit
 import urllib.request
 
-from cosmos_mcp.core.config import GATEWAY_IDS, normalize_gateways_config
+from cosmos_mcp.core.config import (
+    GATEWAY_IDS,
+    apply_autostart_boot_l4_reset_if_needed,
+    normalize_gateways_config,
+)
 from cosmos_mcp.core.fs_tx import atomic_write_json, safe_trash_file
 from cosmos_mcp.core.net_power import SleepInhibitor
 from cosmos_mcp.core.proc import (
@@ -674,6 +678,10 @@ def worker_reload_flag_path(state_root: Path, prefix: str = "pc") -> Path:
     return Path(state_root) / "state" / f"worker_reload_{eff}.flag"
 
 
+def worker_drain_flag_path(state_root: Path, pid: int) -> Path:
+    return Path(state_root) / "state" / f"worker_drain_{int(pid)}.flag"
+
+
 def request_worker_hot_reload(state_root: Path, prefix: str = "pc") -> Path:
     """Signal `StandaloneSupervisorLoop` to gracefully hot-reload `app.py` while keeping all public tunnels alive."""
     st_root = Path(state_root).expanduser().resolve()
@@ -738,14 +746,23 @@ def _retire_runtime_file(target: Path, state_root: Path, reason: str) -> None:
         safe_trash_file(target, reason=reason, undo_dir=Path(state_root) / ".undo_history")
 
 
-def _is_stop_active(state_root: Path, prefix: str = "pc") -> bool:
+def _read_stop_flag_raw(state_root: Path, prefix: str = "pc") -> str:
     flag = daemon_stop_flag_path(state_root, prefix)
     if not flag.is_file():
-        return False
+        return ""
     try:
-        return flag.read_text(encoding="utf-8", errors="replace").strip().startswith("STOP:")
+        return flag.read_text(encoding="utf-8", errors="replace").strip()
     except OSError:
-        return False
+        return ""
+
+
+def _is_persistent_stop_active(state_root: Path, prefix: str = "pc") -> bool:
+    return _read_stop_flag_raw(state_root, prefix).startswith("STOP_PERSISTENT:")
+
+
+def _is_stop_active(state_root: Path, prefix: str = "pc") -> bool:
+    raw = _read_stop_flag_raw(state_root, prefix)
+    return raw.startswith("STOP:") or raw.startswith("STOP_PERSISTENT:")
 
 
 def compute_crash_backoff_sec(consecutive_failures: int) -> float:
@@ -885,6 +902,63 @@ class SupervisorSingletonLock:
             with _INPROC_SUPERVISOR_LOCK_GUARD:
                 _INPROC_SUPERVISOR_LOCKS.discard(self.mutex_name)
 
+    @classmethod
+    def is_held_by_other_process(cls, state_root: Path, prefix: str = "pc") -> bool:
+        """Probe whether any live supervisor currently holds `SupervisorSingletonLock` without stealing ownership."""
+        st_root = Path(state_root).expanduser().resolve()
+        eff_p = _norm_prefix(prefix)
+        fp = _state_fp(st_root)
+        mutex_name = f"Local\\CosmosMcpSupervisor_{fp}_{eff_p}"
+        with _INPROC_SUPERVISOR_LOCK_GUARD:
+            if mutex_name in _INPROC_SUPERVISOR_LOCKS:
+                return True
+
+        if sys.platform == "win32":
+            try:
+                from ctypes import wintypes
+
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.OpenMutexW.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR]
+                kernel32.OpenMutexW.restype = wintypes.HANDLE
+                kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+                kernel32.WaitForSingleObject.restype = wintypes.DWORD
+                kernel32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+                kernel32.ReleaseMutex.restype = wintypes.BOOL
+                kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+                kernel32.CloseHandle.restype = wintypes.BOOL
+
+                h_mtx = kernel32.OpenMutexW(0x00100000, False, mutex_name)
+                if not h_mtx:
+                    return False
+                try:
+                    wait_rc = int(kernel32.WaitForSingleObject(h_mtx, 0))
+                    if wait_rc == 0x00000102:
+                        return True
+                    if wait_rc in (0x00000000, 0x00000080):
+                        kernel32.ReleaseMutex(h_mtx)
+                    return False
+                finally:
+                    kernel32.CloseHandle(h_mtx)
+            except Exception:
+                return False
+
+        lock_path = st_root / "state" / f"supervisor_{eff_p}.lock"
+        if not lock_path.is_file():
+            return False
+        try:
+            import fcntl
+
+            with lock_path.open("a+", encoding="utf-8") as fh:
+                try:
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return True
+                with contextlib.suppress(OSError):
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                return False
+        except Exception:
+            return False
+
 
 def _is_local_tcp_port_occupied(port: int) -> bool:
     if port <= 0:
@@ -951,6 +1025,182 @@ def _is_python_executable_pid(pid: int) -> bool:
         return False
 
 
+def _read_process_cmdline(pid: int) -> str:
+    """Read command line of `pid` using pure stdlib (`NtQueryInformationProcess(60)` / `/proc/<pid>/cmdline`)."""
+    if pid <= 0:
+        return ""
+    if sys.platform == "win32":
+        try:
+            from ctypes import wintypes
+
+            class _UNICODE_STRING(ctypes.Structure):
+                _fields_ = [
+                    ("Length", wintypes.USHORT),
+                    ("MaximumLength", wintypes.USHORT),
+                    ("Buffer", wintypes.LPWSTR),
+                ]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            ntdll = ctypes.WinDLL("ntdll")
+            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            kernel32.OpenProcess.restype = wintypes.HANDLE
+            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+            kernel32.CloseHandle.restype = wintypes.BOOL
+            ntdll.NtQueryInformationProcess.argtypes = [
+                wintypes.HANDLE,
+                wintypes.ULONG,
+                ctypes.c_void_p,
+                wintypes.ULONG,
+                ctypes.POINTER(wintypes.ULONG),
+            ]
+            ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, ProcessCommandLineInformation = 60
+            h_proc = kernel32.OpenProcess(0x1000, False, int(pid))
+            if h_proc:
+                try:
+                    ret_len = wintypes.ULONG(0)
+                    ntdll.NtQueryInformationProcess(h_proc, 60, None, 0, ctypes.byref(ret_len))
+                    alloc_sz = max(int(ret_len.value) + 64, 4096)
+                    buf = ctypes.create_string_buffer(alloc_sz)
+                    status = int(ntdll.NtQueryInformationProcess(h_proc, 60, buf, alloc_sz, ctypes.byref(ret_len)))
+                    if status == 0:
+                        ustr = _UNICODE_STRING.from_buffer_copy(buf)
+                        if ustr.Buffer and ustr.Length > 0:
+                            char_cnt = int(ustr.Length) // ctypes.sizeof(ctypes.c_wchar)
+                            addr = ctypes.cast(ustr.Buffer, ctypes.c_void_p).value
+                            if addr:
+                                return ctypes.wstring_at(addr, char_cnt)
+                finally:
+                    kernel32.CloseHandle(h_proc)
+        except Exception:
+            pass
+        pwsh = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
+        if pwsh:
+            with contextlib.suppress(Exception):
+                r_ps = subprocess.run(
+                    [
+                        pwsh,
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-Command",
+                        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
+                    ],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=3.0,
+                    creationflags=CREATE_NO_WINDOW,
+                )
+                if r_ps.returncode == 0 and r_ps.stdout:
+                    return r_ps.stdout.strip()
+        return ""
+
+    cmdline_p = Path(f"/proc/{int(pid)}/cmdline")
+    if cmdline_p.is_file():
+        with contextlib.suppress(OSError):
+            raw_b = cmdline_p.read_bytes()
+            if raw_b:
+                return raw_b.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
+    with contextlib.suppress(Exception):
+        r_px = subprocess.run(
+            ["ps", "-p", str(int(pid)), "-o", "args="],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+        )
+        if r_px.returncode == 0:
+            return (r_px.stdout or "").strip()
+    return ""
+
+
+def _pid_cmdline_contains_cosmos_mcp(pid: int) -> bool:
+    cmdline = _read_process_cmdline(pid).lower()
+    return ("cosmos_mcp" in cmdline) or ("cosmos-mcp" in cmdline)
+
+
+def _parse_ss_listening_pids(ss_stdout: str, port: int) -> List[int]:
+    """Parse `ss -H -lptn` output and extract owning PIDs bound to `port`."""
+    import re
+
+    out: List[int] = []
+    target_port = str(int(port))
+    for raw_ln in (ss_stdout or "").splitlines():
+        ln = raw_ln.strip()
+        if not ln or ln.lower().startswith("state "):
+            continue
+        parts = ln.split()
+        # `ss -H -lptn`: State Recv-Q Send-Q Local_Address:Port Peer_Address:Port [Process]
+        if len(parts) < 5:
+            continue
+        local_ep = parts[3]
+        ep_port = local_ep.rsplit(":", 1)[-1].strip()
+        if ep_port != target_port:
+            continue
+        proc_tail = " ".join(parts[5:]) if len(parts) > 5 else ln
+        for m in re.finditer(r"pid=(\d+)", proc_tail):
+            pid_val = int(m.group(1))
+            if pid_val > 0 and pid_val not in out:
+                out.append(pid_val)
+    return out
+
+
+def _parse_proc_net_tcp_listening_inodes(proc_tcp_texts: List[str], port: int) -> set[str]:
+    """Parse `/proc/net/tcp` & `/proc/net/tcp6` tables and return socket inodes in `0A` (`TCP_LISTEN`) on `port`."""
+    inodes: set[str] = set()
+    want_port = int(port)
+    for txt in proc_tcp_texts:
+        for raw_ln in (txt or "").splitlines():
+            ln = raw_ln.strip()
+            if not ln or ln.lower().startswith("sl"):
+                continue
+            cols = ln.split()
+            if len(cols) < 10:
+                continue
+            local_addr = cols[1]
+            st_hex = cols[3].upper()
+            inode = cols[9]
+            if st_hex != "0A" or not inode.isdigit() or inode == "0":
+                continue
+            if ":" not in local_addr:
+                continue
+            try:
+                lport = int(local_addr.rsplit(":", 1)[-1], 16)
+            except ValueError:
+                continue
+            if lport == want_port:
+                inodes.add(inode)
+    return inodes
+
+
+def _find_pids_by_socket_inodes(inodes: set[str], proc_root: Path = Path("/proc")) -> List[int]:
+    """Match listening socket inodes against `/proc/<pid>/fd/*` symlinks using pure stdlib."""
+    if not inodes or not proc_root.is_dir():
+        return []
+    targets = {f"socket:[{ino}]" for ino in inodes} | {f"[0000]:{ino}" for ino in inodes}
+    matched: List[int] = []
+    with contextlib.suppress(OSError):
+        for entry in os.scandir(proc_root):
+            if not entry.name.isdigit():
+                continue
+            pid_val = int(entry.name)
+            if pid_val <= 0:
+                continue
+            fd_dir = Path(entry.path) / "fd"
+            with contextlib.suppress(OSError):
+                for fd_entry in os.scandir(fd_dir):
+                    with contextlib.suppress(OSError):
+                        link_dst = os.readlink(fd_entry.path)
+                        if link_dst in targets:
+                            if pid_val not in matched:
+                                matched.append(pid_val)
+                            break
+    return matched
+
+
 def _find_listening_pids_on_local_port(port: int) -> List[int]:
     if port <= 0:
         return []
@@ -988,11 +1238,95 @@ def _find_listening_pids_on_local_port(port: int) -> List[int]:
         for cmd in (["lsof", "-ti", f"TCP:{int(port)}", "-sTCP:LISTEN"],):
             if shutil.which(cmd[0]):
                 with contextlib.suppress(Exception):
-                    r = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0)
+                    r = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2.0)
                     for tok in r.stdout.split():
                         if tok.isdigit() and int(tok) > 0 and int(tok) not in pids:
                             pids.append(int(tok))
+        if not pids and shutil.which("ss"):
+            for ss_cmd in (
+                ["ss", "-H", "-lptn", f"sport = :{int(port)}"],
+                ["ss", "-H", "-lptn"],
+            ):
+                with contextlib.suppress(Exception):
+                    r_ss = subprocess.run(ss_cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=2.0)
+                    if r_ss.returncode == 0 and r_ss.stdout:
+                        for pid_ss in _parse_ss_listening_pids(r_ss.stdout, int(port)):
+                            if pid_ss not in pids:
+                                pids.append(pid_ss)
+                        if pids:
+                            break
+        if not pids:
+            tcp_texts: List[str] = []
+            for tcp_p in (Path("/proc/net/tcp"), Path("/proc/net/tcp6")):
+                if tcp_p.is_file():
+                    with contextlib.suppress(OSError):
+                        tcp_texts.append(tcp_p.read_text(encoding="utf-8", errors="replace"))
+            if tcp_texts:
+                inodes = _parse_proc_net_tcp_listening_inodes(tcp_texts, int(port))
+                for pid_proc in _find_pids_by_socket_inodes(inodes):
+                    if pid_proc not in pids:
+                        pids.append(pid_proc)
     return pids
+
+
+def get_daemon_status(
+    state_root: Path,
+    prefix: str = "pc",
+    *,
+    heal_disk: bool = True,
+) -> Dict[str, Any]:
+    """Read `state/daemon_status[_<prefix>].json` and verify real-time kernel liveness when `status == 'running'`.
+
+    If `status` claims `running` (or active) on disk after a power loss / crash / OS reboot and neither
+    `verify_pid_alive(supervisor_pid, supervisor_create_token)` nor `SupervisorSingletonLock` is alive,
+    immediately returns `{"status": "stopped", "stale_after_crash_or_reboot": True, ...}` and heals disk state.
+    """
+    st_root = Path(state_root).expanduser().resolve()
+    eff_p = _norm_prefix(prefix)
+    d_path = daemon_status_path(st_root, eff_p)
+    if not d_path.is_file():
+        return {"status": "stopped", "stale_after_crash_or_reboot": False}
+    try:
+        loaded = json.loads(d_path.read_text(encoding="utf-8-sig"))
+    except Exception:
+        return {"status": "stopped", "stale_after_crash_or_reboot": False}
+    if not isinstance(loaded, dict):
+        return {"status": "stopped", "stale_after_crash_or_reboot": False}
+
+    d_doc: Dict[str, Any] = dict(loaded)
+    raw_status = str(d_doc.get("status") or "").strip().lower()
+    if raw_status == "stopped" or not raw_status:
+        d_doc.setdefault("status", "stopped")
+        d_doc["stale_after_crash_or_reboot"] = bool(d_doc.get("stale_after_crash_or_reboot", False))
+        return d_doc
+
+    sup_pid = 0
+    with contextlib.suppress(TypeError, ValueError):
+        sup_pid = int(d_doc.get("supervisor_pid") or 0)
+    raw_sup_tok = d_doc.get("supervisor_create_token")
+    sup_tok = str(raw_sup_tok).strip() if raw_sup_tok else None
+
+    sup_alive = verify_pid_alive(sup_pid, expected_create_token=sup_tok)[0] if sup_pid > 0 else False
+    mutex_held = SupervisorSingletonLock.is_held_by_other_process(st_root, eff_p)
+
+    if not sup_alive and not mutex_held:
+        healed_doc: Dict[str, Any] = {
+            **d_doc,
+            "status": "stopped",
+            "stale_after_crash_or_reboot": True,
+            "healed_at": round(time.time(), 3),
+            "supervisor_alive": False,
+            "server_alive": False,
+            "tunnel_ready": False,
+            "any_gateway_ready": False,
+        }
+        if heal_disk:
+            with contextlib.suppress(OSError):
+                atomic_write_json(d_path, healed_doc)
+        return healed_doc
+
+    d_doc["stale_after_crash_or_reboot"] = False
+    return d_doc
 
 
 def detect_running_instance(state_root: Path, prefix: str = "pc") -> Dict[str, Any]:
@@ -1011,18 +1345,16 @@ def detect_running_instance(state_root: Path, prefix: str = "pc") -> Dict[str, A
         except Exception:
             cfg_doc = {}
 
-    d_doc: Dict[str, Any] = {}
-    if d_path.is_file():
-        try:
-            loaded_d = json.loads(d_path.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded_d, dict):
-                d_doc = loaded_d
-                if str(d_doc.get("status") or "") == "stopped":
-                    d_doc = {}
-        except Exception:
-            d_doc = {}
+    raw_d_status = get_daemon_status(st_root, eff_p, heal_disk=True) if d_path.is_file() else {
+        "status": "stopped",
+        "stale_after_crash_or_reboot": False,
+    }
+    stale_after_crash = bool(raw_d_status.get("stale_after_crash_or_reboot", False))
+    d_doc: Dict[str, Any] = (
+        dict(raw_d_status) if str(raw_d_status.get("status") or "") != "stopped" else {}
+    )
 
-    port = int(d_doc.get("port") or cfg_doc.get("port") or 8096)
+    port = int(d_doc.get("port") or raw_d_status.get("port") or cfg_doc.get("port") or 8096)
     sup_pid = int(d_doc.get("supervisor_pid") or 0)
     sup_tok = d_doc.get("supervisor_create_token")
     srv_pid = int(d_doc.get("server_pid") or 0)
@@ -1068,6 +1400,8 @@ def detect_running_instance(state_root: Path, prefix: str = "pc") -> Dict[str, A
 
     out_info: Dict[str, Any] = {
         "online": online,
+        "status": "running" if online else str(raw_d_status.get("status") or "stopped"),
+        "stale_after_crash_or_reboot": False if online else stale_after_crash,
         "healthz_ok": hz is not None,
         "supervisor_alive": sup_alive,
         "server_alive": srv_alive,
@@ -1308,22 +1642,38 @@ def spawn_detached_daemon(
     }
 
 
-def stop_daemon(state_root: Path, prefix: str = "pc", timeout_sec: float = 8.0) -> Dict[str, Any]:
+def stop_daemon(
+    state_root: Path,
+    prefix: str = "pc",
+    timeout_sec: float = 8.0,
+    *,
+    persistent: bool = False,
+    disable_autostart_flag: bool = False,
+) -> Dict[str, Any]:
     """Gracefully stop background supervisor, all coexisting tunnel subprocesses, and MCP server processes."""
     st_root = Path(state_root).expanduser().resolve()
     eff_p = _norm_prefix(prefix)
     state_dir = st_root / "state"
     state_dir.mkdir(parents=True, exist_ok=True)
 
+    is_persistent = bool(persistent or disable_autostart_flag)
     stop_flag = daemon_stop_flag_path(st_root, eff_p)
-    atomic_write_text(stop_flag, f"STOP:{time.time()}\n")
+    flag_prefix = "STOP_PERSISTENT" if is_persistent else "STOP"
+    atomic_write_text(stop_flag, f"{flag_prefix}:{time.time()}\n")
+
+    autostart_disabled_res: Optional[Dict[str, Any]] = None
+    if disable_autostart_flag:
+        with contextlib.suppress(Exception):
+            from cosmos_mcp.launcher.autostart import disable_autostart
+
+            autostart_disabled_res = disable_autostart(state_root=st_root, prefix=eff_p)
 
     atomic_write_json(
         state_dir / "kill_signal.json",
         {
             "ts": time.time(),
             "ts_ns": time.time_ns(),
-            "reason": "daemon_stop",
+            "reason": "daemon_stop_persistent" if is_persistent else "daemon_stop",
             "prefix_filter": eff_p,
             "emitter_pid": os.getpid(),
         },
@@ -1374,6 +1724,7 @@ def stop_daemon(state_root: Path, prefix: str = "pc", timeout_sec: float = 8.0) 
         time.sleep(0.2)
 
     terminated: List[int] = []
+    skipped_reused_pids: List[int] = []
     for pid, tok in ((sup_pid, sup_tok), (srv_pid, srv_tok)):
         if pid > 0 and pid != os.getpid() and verify_pid_alive(pid, tok)[0]:
             terminate_verified_pid_tree(pid, expected_create_token=tok)
@@ -1388,20 +1739,58 @@ def stop_daemon(state_root: Path, prefix: str = "pc", timeout_sec: float = 8.0) 
         for pf in list(active_dir.glob("*.json")):
             try:
                 p_doc = json.loads(pf.read_text(encoding="utf-8-sig"))
+                if not isinstance(p_doc, dict):
+                    _retire_runtime_file(pf, st_root, "daemon_stop_pid_corrupt")
+                    continue
                 if str(p_doc.get("tool_prefix") or "pc") != eff_p:
                     continue
                 apid = int(p_doc.get("pid") or 0)
-                if apid > 0 and apid != os.getpid() and is_raw_pid_alive(apid):
-                    terminate_verified_pid_tree(apid, expected_create_token=None)
-                    if apid not in terminated:
-                        terminated.append(apid)
+                raw_ctok = p_doc.get("create_token")
+                rec_ctok = str(raw_ctok).strip() if raw_ctok else None
+                if apid > 0 and apid != os.getpid():
+                    if rec_ctok is not None:
+                        same_alive, was_reused = verify_pid_alive(apid, expected_create_token=rec_ctok)
+                        if same_alive:
+                            killed_ok, _ = terminate_verified_pid_tree(apid, expected_create_token=rec_ctok)
+                            if killed_ok and apid not in terminated:
+                                terminated.append(apid)
+                        elif was_reused:
+                            skipped_reused_pids.append(apid)
+                    else:
+                        if (
+                            is_raw_pid_alive(apid)
+                            and _is_python_executable_pid(apid)
+                            and _pid_cmdline_contains_cosmos_mcp(apid)
+                        ):
+                            terminate_verified_pid_tree(apid, expected_create_token=None)
+                            if apid not in terminated:
+                                terminated.append(apid)
+                        elif is_raw_pid_alive(apid):
+                            skipped_reused_pids.append(apid)
                 _retire_runtime_file(pf, st_root, "daemon_stop_pid")
             except Exception:
                 continue
 
     if d_path.is_file():
-        atomic_write_json(d_path, {"status": "stopped", "stopped_at": round(time.time(), 3), "port": d_doc.get("port") or 8096})
-    return {"ok": True, "terminated_pids": terminated}
+        atomic_write_json(
+            d_path,
+            {
+                "status": "stopped",
+                "stopped_at": round(time.time(), 3),
+                "port": d_doc.get("port") or 8096,
+                "persistent_stop": is_persistent,
+            },
+        )
+    res_out: Dict[str, Any] = {
+        "ok": True,
+        "terminated_pids": terminated,
+        "skipped_reused_pids": skipped_reused_pids,
+        "persistent": is_persistent,
+    }
+    if autostart_disabled_res is not None:
+        res_out["autostart_disabled"] = bool(autostart_disabled_res.get("ok"))
+        res_out["autostart_result"] = autostart_disabled_res
+    return res_out
 
 
 class StandaloneSupervisorLoop:
@@ -1417,6 +1806,7 @@ class StandaloneSupervisorLoop:
         prefix: str = "pc",
         tool_prefix: str = "",
         no_tray: bool = False,
+        autostart_boot: bool = False,
         public_url: str = "",
         tunnel_token: str = "",
         vps_ssh: str = "",
@@ -1430,6 +1820,8 @@ class StandaloneSupervisorLoop:
         self.runtime_python = str(runtime_python)
         self.port = int(port)
         self.prefix = _norm_prefix(prefix)
+        self.autostart_boot = bool(autostart_boot)
+        self._server_create_token: Optional[str] = None
         self.no_tray = bool(no_tray or str(os.environ.get("COSMOS_NO_TRAY") or "").strip().lower() in ("1", "true", "yes", "on"))
 
         cfg_doc = self._read_cfg_doc()
@@ -4189,44 +4581,144 @@ class StandaloneSupervisorLoop:
     def _reclaim_stale_python_port_holder(self) -> List[int]:
         if not _is_local_tcp_port_occupied(self.port):
             return []
-        cand_pids = _find_listening_pids_on_local_port(self.port)
+        listener_pids = _find_listening_pids_on_local_port(self.port)
+        reclaimed: List[int] = []
+        disqualified_pids: set[int] = set()
         active_dir = self.state_root / "state" / "active_pids"
         if active_dir.is_dir():
             for pf in list(active_dir.glob("*.json")):
-                with contextlib.suppress(Exception):
+                try:
                     doc = json.loads(pf.read_text(encoding="utf-8-sig"))
-                    if int(doc.get("port") or 0) == int(self.port):
-                        apid = int(doc.get("pid") or 0)
-                        if apid > 0 and apid not in cand_pids:
-                            cand_pids.append(apid)
-        reclaimed: List[int] = []
-        for pid in cand_pids:
-            if pid <= 0 or pid == os.getpid():
+                except Exception:
+                    _retire_runtime_file(pf, self.state_root, "reclaim_corrupt_pid_json")
+                    continue
+                if not isinstance(doc, dict):
+                    _retire_runtime_file(pf, self.state_root, "reclaim_corrupt_pid_json")
+                    continue
+                try:
+                    apid = int(doc.get("pid") or 0)
+                    rec_port = int(doc.get("port") or 0)
+                except (TypeError, ValueError):
+                    _retire_runtime_file(pf, self.state_root, "reclaim_invalid_pid_json")
+                    continue
+                raw_ctok = doc.get("create_token")
+                rec_ctok = str(raw_ctok).strip() if raw_ctok else None
+                if apid <= 0 or not is_raw_pid_alive(apid):
+                    _retire_runtime_file(pf, self.state_root, "reclaim_dead_pid_json")
+                    continue
+                if rec_port != int(self.port) or apid == os.getpid():
+                    continue
+                if rec_ctok is not None:
+                    same_alive, _ = verify_pid_alive(apid, expected_create_token=rec_ctok)
+                    if same_alive:
+                        self._log(
+                            "reclaiming occupied port %s from verified active_pid=%s",
+                            self.port,
+                            apid,
+                            error=True,
+                        )
+                        killed_ok, _ = terminate_verified_pid_tree(apid, expected_create_token=rec_ctok)
+                        if killed_ok and apid not in reclaimed:
+                            reclaimed.append(apid)
+                    else:
+                        disqualified_pids.add(apid)
+                    _retire_runtime_file(pf, self.state_root, "reclaim_active_pid_json")
+                else:
+                    if _is_python_executable_pid(apid) and _pid_cmdline_contains_cosmos_mcp(apid):
+                        self._log(
+                            "reclaiming occupied port %s from legacy cosmos_mcp python pid=%s",
+                            self.port,
+                            apid,
+                            error=True,
+                        )
+                        terminate_verified_pid_tree(apid, expected_create_token=None)
+                        if apid not in reclaimed:
+                            reclaimed.append(apid)
+                    else:
+                        disqualified_pids.add(apid)
+                    _retire_runtime_file(pf, self.state_root, "reclaim_legacy_pid_json")
+
+        for pid in listener_pids:
+            if pid <= 0 or pid == os.getpid() or pid in reclaimed or pid in disqualified_pids:
                 continue
             if not is_raw_pid_alive(pid) or not _is_python_executable_pid(pid):
                 continue
-            self._log("reclaiming occupied port %s from stale python pid=%s", self.port, pid, error=True)
+            self._log("reclaiming occupied port %s from stale python listener pid=%s", self.port, pid, error=True)
             terminate_verified_pid_tree(pid, expected_create_token=None)
             reclaimed.append(pid)
+
         if reclaimed:
             deadline = time.monotonic() + 1.5
             while time.monotonic() < deadline and _is_local_tcp_port_occupied(self.port):
                 time.sleep(0.1)
         return reclaimed
 
-    def _terminate_current_server_child(self) -> None:
+    def _poke_local_worker_drain(self, child_pid: int, timeout_sec: float = 0.35) -> bool:
+        if self.port <= 0:
+            return False
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{int(self.port)}/_cosmos_internal/drain",
+            data=b"{}",
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Host": f"127.0.0.1:{int(self.port)}",
+                "X-Cosmos-Drain-Pid": str(int(child_pid)),
+            },
+        )
+        try:
+            with opener.open(req, timeout=timeout_sec) as resp:
+                return int(getattr(resp, "status", 200)) == 200
+        except Exception:
+            return False
+
+    def _terminate_current_server_child(self, *, graceful_drain_sec: float = 2.5) -> bool:
+        """Gracefully drain in-flight requests up to `graceful_drain_sec` before falling back to `TerminateProcess`.
+
+        Returns `True` if the child exited cleanly during graceful drain without hard termination.
+        """
+        drained_cleanly = False
         if self._server_proc is not None and self._server_proc.poll() is None:
+            child_pid = int(self._server_proc.pid)
+            child_tok = self._server_create_token
+            drain_flag = worker_drain_flag_path(self.state_root, child_pid)
             try:
-                self._server_proc.terminate()
-                self._server_proc.wait(timeout=3.0)
-            except Exception:
-                with contextlib.suppress(Exception):
-                    self._server_proc.kill()
-                    self._server_proc.wait(timeout=1.0)
-                terminate_verified_pid_tree(self._server_proc.pid, expected_create_token=None)
+                if graceful_drain_sec > 0 and child_pid > 0:
+                    with contextlib.suppress(OSError):
+                        drain_flag.parent.mkdir(parents=True, exist_ok=True)
+                        atomic_write_text(drain_flag, f"DRAIN:{child_pid}:{time.time():.6f}\n")
+                    self._poke_local_worker_drain(child_pid)
+                    drain_deadline = time.monotonic() + float(graceful_drain_sec)
+                    while time.monotonic() < drain_deadline:
+                        if self._server_proc.poll() is not None:
+                            drained_cleanly = True
+                            break
+                        time.sleep(0.05)
+
+                if drained_cleanly:
+                    self._log(
+                        "server child pid=%s drained in-flight requests and exited cleanly (rc=%s)",
+                        child_pid,
+                        self._server_proc.returncode,
+                    )
+                elif self._server_proc.poll() is None:
+                    try:
+                        self._server_proc.terminate()
+                        self._server_proc.wait(timeout=1.5)
+                    except Exception:
+                        with contextlib.suppress(Exception):
+                            self._server_proc.kill()
+                            self._server_proc.wait(timeout=1.0)
+                        terminate_verified_pid_tree(child_pid, expected_create_token=child_tok)
+            finally:
+                with contextlib.suppress(OSError):
+                    drain_flag.unlink(missing_ok=True)
         if self._server_job is not None:
             self._server_job.close()
             self._server_job = None
+        self._server_create_token = None
+        return drained_cleanly
 
     def _spawn_server_child(self) -> subprocess.Popen[Any]:
         if self._server_job is not None:
@@ -4287,6 +4779,7 @@ class StandaloneSupervisorLoop:
                 env=env,
                 creationflags=_popen_flags(),
             )
+        self._server_create_token = get_process_create_token(int(proc.pid))
         self._server_job = OwnedJobHandle(
             assign_win32_job_kill_on_close(int(proc.pid), max_mem_mb=0, allow_breakaway=True)
         )
@@ -4300,6 +4793,28 @@ class StandaloneSupervisorLoop:
         return proc
 
     def run_forever(self) -> int:
+        if self.autostart_boot:
+            if _is_persistent_stop_active(self.state_root, self.prefix):
+                self._log(
+                    "autostart-boot skipped because persistent user STOP_PERSISTENT lock is active (prefix=%s)",
+                    self.prefix,
+                )
+                with contextlib.suppress(Exception):
+                    self._sup_logger.removeHandler(self._sup_log_handler)
+                    self._sup_log_handler.close()
+                return 0
+            if _is_stop_active(self.state_root, self.prefix):
+                with contextlib.suppress(OSError):
+                    atomic_write_text(
+                        daemon_stop_flag_path(self.state_root, self.prefix),
+                        f"CLEAR:{time.time()}\n",
+                    )
+            l4_fb = apply_autostart_boot_l4_reset_if_needed(self.state_root, self.prefix)
+            if l4_fb.get("downgraded"):
+                self._log(
+                    "autostart-boot safety lease downgraded permission_tier tier4_full_power -> tier3_workspace_dev (prefix=%s)",
+                    self.prefix,
+                )
         if self._should_stop():
             self._log(
                 "supervisor start skipped because persistent user STOP lock is active (prefix=%s)",
@@ -4434,7 +4949,7 @@ class StandaloneSupervisorLoop:
                                         deadlock_pid,
                                         error=True,
                                     )
-                                    self._terminate_current_server_child()
+                                    self._terminate_current_server_child(graceful_drain_sec=0.3)
                                     deadlock_restarted = True
                                     break
                         loop_cfg = self._read_cfg_doc()
@@ -4633,6 +5148,7 @@ def _cli_entry() -> int:
     parser.add_argument("--prefix", default="pc")
     parser.add_argument("--tool-prefix", default="")
     parser.add_argument("--no-tray", action="store_true")
+    parser.add_argument("--autostart-boot", action="store_true")
     parser.add_argument("--public-url", default="")
     parser.add_argument("--tunnel-token", default="")
     parser.add_argument("--vps-ssh", default="")
@@ -4669,6 +5185,7 @@ def _cli_entry() -> int:
         prefix=args.prefix,
         tool_prefix=args.tool_prefix,
         no_tray=bool(args.no_tray),
+        autostart_boot=bool(args.autostart_boot),
         public_url=args.public_url,
         tunnel_token=args.tunnel_token,
         vps_ssh=args.vps_ssh,
