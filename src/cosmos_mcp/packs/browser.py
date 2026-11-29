@@ -23,6 +23,7 @@ import atexit
 import base64
 import contextlib
 import contextvars
+import ctypes
 import ipaddress
 import json
 import logging
@@ -1609,6 +1610,7 @@ class _HeadlessCdpPage:
         self.target_id = target_id
         self._event_buffer.clear()
         self._last_blocked_patterns = ()
+        self._fetch_enabled = False
         self._cdp_call("Page.enable")
         self._cdp_call("Runtime.enable")
         with contextlib.suppress(Exception):
@@ -1620,19 +1622,7 @@ class _HeadlessCdpPage:
                 "Emulation.setDeviceMetricsOverride",
                 {"width": 1280, "height": 800, "deviceScaleFactor": 1, "mobile": False},
             )
-        with contextlib.suppress(Exception):
-            self._cdp_call(
-                "Fetch.enable",
-                {
-                    "patterns": [
-                        {"urlPattern": "http://*", "requestStage": "Request"},
-                        {"urlPattern": "https://*", "requestStage": "Request"},
-                        {"urlPattern": "file://*", "requestStage": "Request"},
-                    ]
-                },
-                timeout=3.0,
-                record_events=False,
-            )
+        self._sync_fetch_interception()
         if self._last_blocked_args is not None:
             mp, mpub, blp, is_r, allow_lb = self._last_blocked_args[:5]
             sr_saved = self._last_blocked_args[5] if len(self._last_blocked_args) > 5 else ""
@@ -1728,8 +1718,34 @@ class _HeadlessCdpPage:
                 if params.get("filePath"):
                     rec2["saved_path"] = str(params["filePath"])
 
+    def _sync_fetch_interception(self) -> None:
+        if self._ws is None:
+            return
+        want_fetch = self._url_validator is not None
+        cur_fetch = bool(getattr(self, "_fetch_enabled", False))
+        if want_fetch and not cur_fetch:
+            with contextlib.suppress(Exception):
+                self._cdp_call(
+                    "Fetch.enable",
+                    {
+                        "patterns": [
+                            {"urlPattern": "http://*", "requestStage": "Request"},
+                            {"urlPattern": "https://*", "requestStage": "Request"},
+                            {"urlPattern": "file://*", "requestStage": "Request"},
+                        ]
+                    },
+                    timeout=3.0,
+                    record_events=False,
+                )
+                self._fetch_enabled = True
+        elif not want_fetch and cur_fetch:
+            with contextlib.suppress(Exception):
+                self._cdp_call("Fetch.disable", timeout=2.0, record_events=False)
+            self._fetch_enabled = False
+
     def set_url_validator(self, validator: Optional[Callable[[str], Tuple[Optional[str], Optional[str]]]]) -> None:
         self._url_validator = validator
+        self._sync_fetch_interception()
 
     def _handle_fetch_paused_inline(self, params: Dict[str, Any]) -> None:
         """Synchronously gate every `Document` AND non-document subresource request BEFORE socket connect."""
@@ -2213,6 +2229,9 @@ class _HeadlessCdpPage:
             exc_d = res["exceptionDetails"]
             desc = ((exc_d.get("exception") or {}).get("description")) or exc_d.get("text") or "JS evaluation error"
             raise RuntimeError(str(desc))
+        if self._url_validator is not None:
+            with contextlib.suppress(Exception):
+                self._pump_cdp_events(wait_sec=0.025)
         robj = res.get("result") or {}
         return robj.get("value")
 
@@ -2673,6 +2692,7 @@ def _surface_login_window_noactivate_win32(browser_pid: int, timeout_sec: float 
     if sys.platform != "win32" or browser_pid <= 0:
         return
     try:
+        import ctypes
         from ctypes import wintypes
 
         u32 = ctypes.WinDLL("user32", use_last_error=True)
