@@ -527,6 +527,24 @@ def test_fix3_workers_supervisor_tightened_timeouts_and_no_bare_fallback_on_work
     assert attempted_proxies == ["http://127.0.0.1:7897", ""]
 
 
+def test_workers_compat_ws_client_recv_exact_accepts_clean_idle_timeout_flag() -> None:
+    """The override must stay signature-compatible with the stdlib frame reader.
+
+    ``StdlibWebSocketClient.read_frame()`` calls ``_recv_exact(2,
+    _allow_clean_idle_timeout=True)``. Dropping that keyword makes the
+    Cloudflare WSS tunnel crash immediately after handshake, so even the
+    zero-byte fast path must accept it.
+    """
+    ws_client = cf_workers_gateway._create_threadsafe_ws_client(
+        "ws://127.0.0.1:18901/_cosmos_tunnel",
+        timeout=5.0,
+        idle_timeout_sec=22.0,
+        write_timeout_sec=5.0,
+        extra_headers={},
+    )
+    assert ws_client._recv_exact(0, _allow_clean_idle_timeout=True) == b""
+
+
 # ---------------------------------------------------------------------------
 # Fix 4: `daemon.py` `_poll_tunnel_readiness` async `/healthz == 200` check
 # for `workers_dev` (catches 1027 quota / 502 / 530 instead of fake green)

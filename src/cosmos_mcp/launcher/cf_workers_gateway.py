@@ -2650,7 +2650,7 @@ def _create_threadsafe_ws_client(
                         self.sock.settimeout(self.write_timeout_sec)
                 super().send_frame(payload, opcode=opcode, fin=fin)
 
-        def _recv_exact(self, n: int) -> bytes:
+        def _recv_exact(self, n: int, *, _allow_clean_idle_timeout: bool = False) -> bytes:
             if n == 0:
                 return b""
             if n > self.max_frame_bytes:
@@ -2689,8 +2689,13 @@ def _create_threadsafe_ws_client(
                         raise ConnectionError("WebSocket EOF from remote peer")
                     self.last_rx_mono = time.monotonic()
                     self._rx_buf.extend(chunk)
-            except BaseException:
-                self.force_abort()
+            except BaseException as exc:
+                if not (
+                    _allow_clean_idle_timeout
+                    and not self._rx_buf
+                    and isinstance(exc, (socket.timeout, TimeoutError))
+                ):
+                    self.force_abort()
                 raise
 
             out = bytes(self._rx_buf[:n])
