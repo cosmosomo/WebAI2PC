@@ -50,6 +50,11 @@ from cosmos_mcp.core.config import (
     mode_to_gateway_slot,
     normalize_gateways_config,
 )
+from cosmos_mcp.core.crypto_box import (
+    TypedSecretSlot,
+    VPS_NODE_SECRET_SLOT,
+    shred_file_securely,
+)
 from cosmos_mcp.core.fs_tx import atomic_write_json, safe_trash_file
 from cosmos_mcp.core.net_power import (
     build_proxy_opener,
@@ -178,12 +183,6 @@ def _conn_info_paths(state_root: Path, prefix: str = "pc") -> Tuple[Path, Path]:
     return (state_root / root_name, state_root / "secrets" / sec_name)
 
 
-def tunnel_token_secret_path(state_root: Path, prefix: str = "pc") -> Path:
-    eff = _norm_prefix(prefix)
-    fn = f"tunnel_token_{eff}.txt" if eff != "pc" else "tunnel_token.txt"
-    return Path(state_root).expanduser().resolve() / "secrets" / fn
-
-
 def normalize_tunnel_token(raw: str) -> str:
     """Normalize raw `--tunnel-token` input, including full `cloudflared service install <TOKEN>` paste."""
     s = (raw or "").strip().strip("\"'")
@@ -202,26 +201,24 @@ def normalize_tunnel_token(raw: str) -> str:
     return parts[-1] if parts else ""
 
 
+TUNNEL_TOKEN_SLOT = TypedSecretSlot("tunnel_token", seal_at_rest=True, normalizer=normalize_tunnel_token)
+
+
+def tunnel_token_secret_path(state_root: Path, prefix: str = "pc") -> Path:
+    return TUNNEL_TOKEN_SLOT.path(state_root, _norm_prefix(prefix))
+
+
 def save_tunnel_token(state_root: Path, raw_token: str, *, prefix: str = "pc") -> str:
-    """Persist normalized Cloudflare Named Tunnel token into `secrets/tunnel_token*.txt` (mode 0600)."""
     clean = normalize_tunnel_token(raw_token)
-    p = tunnel_token_secret_path(state_root, prefix=prefix)
     if not clean:
-        if p.exists():
-            safe_trash_file(p, reason="clear_tunnel_token", undo_dir=Path(state_root) / ".undo_history")
+        TUNNEL_TOKEN_SLOT.shred(state_root, _norm_prefix(prefix))
         return ""
-    atomic_write_text(p, clean + "\n", mode_override=0o600)
-    return clean
+    return TUNNEL_TOKEN_SLOT.save(state_root, clean, _norm_prefix(prefix))
 
 
 def load_tunnel_token(state_root: Path, *, prefix: str = "pc") -> str:
-    """Load saved Cloudflare Named Tunnel token from `secrets/tunnel_token*.txt`."""
-    p = tunnel_token_secret_path(state_root, prefix=prefix)
-    if p.is_file():
-        try:
-            return normalize_tunnel_token(p.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            return ""
+    with contextlib.suppress(OSError, ValueError):
+        return TUNNEL_TOKEN_SLOT.load(state_root, _norm_prefix(prefix))
     return ""
 
 
@@ -2716,44 +2713,15 @@ def vps_ssh_key_paths(state_root: Path, prefix: str = "pc") -> Tuple[Path, Path]
 
 
 def vps_node_secret_path(state_root: Path, prefix: str = "pc") -> Path:
-    eff = _norm_prefix(prefix)
-    fn = f"vps_node_secret_{eff}.txt" if eff != "pc" else "vps_node_secret.txt"
-    return Path(state_root).expanduser().resolve() / "secrets" / fn
+    return VPS_NODE_SECRET_SLOT.plaintext_path(state_root, _norm_prefix(prefix))
 
 
 def load_or_create_vps_node_secret(state_root: Path, prefix: str = "pc") -> str:
-    p = vps_node_secret_path(state_root, prefix=prefix)
-    if p.is_file():
-        with contextlib.suppress(OSError):
-            val = p.read_text(encoding="utf-8", errors="replace").strip()
-            if len(val) >= 32:
-                return val
-    sec = secrets.token_hex(32)
-    atomic_write_text(p, sec + "\n", mode_override=0o600)
-    return sec
+    return VPS_NODE_SECRET_SLOT.get_or_create(state_root, _norm_prefix(prefix), min_length=32)
 
 
 def _shred_temp_file(file_path: Path) -> None:
-    if not file_path.exists() and not file_path.is_symlink():
-        return
-    try:
-        if file_path.is_file() and not file_path.is_symlink():
-            sz = max(int(file_path.stat().st_size), 128)
-            with file_path.open("r+b") as fh:
-                fh.seek(0)
-                fh.write(b"\x00" * sz)
-                fh.flush()
-                with contextlib.suppress(OSError):
-                    os.fsync(fh.fileno())
-                fh.seek(0)
-                fh.truncate(0)
-                fh.flush()
-                with contextlib.suppress(OSError):
-                    os.fsync(fh.fileno())
-    except OSError:
-        pass
-    with contextlib.suppress(OSError):
-        file_path.unlink(missing_ok=True)
+    shred_file_securely(file_path, missing_ok=True)
 
 
 def ensure_vps_ssh_keypair(state_root: Path, prefix: str = "pc") -> Tuple[Path, str]:
@@ -4264,11 +4232,7 @@ def provision_vps_hub_oneclick(
                     cfg_doc["public_base_url"] = primary_url
                 cfg_doc["gateways"] = gws_v
                 cfg_doc["selected_gateway"] = sel_v
-                atomic_write_text(
-                    vps_node_secret_path(st_root, prefix=eff_prefix),
-                    f"{node_secret}\n",
-                    mode_override=0o600,
-                )
+                VPS_NODE_SECRET_SLOT.save(st_root, node_secret, prefix=eff_prefix)
                 cfg_doc["vps_ssh"] = f"{clean_user}@{clean_host}"
                 cfg_doc["vps_ssh_port"] = int(ssh_port)
                 cfg_doc["vps_identity_file"] = str(priv_key_path)

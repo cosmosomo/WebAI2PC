@@ -35,7 +35,13 @@ from urllib.parse import urlsplit
 import urllib.request
 import zipfile
 
-from cosmos_mcp.core.config import PRODUCT_VERSION, apply_endpoint_secret_to_url
+from cosmos_mcp.core.config import (
+    PRODUCT_VERSION,
+    apply_endpoint_secret_to_url,
+    endpoint_secret_path,
+    load_endpoint_secret,
+)
+from cosmos_mcp.core.crypto_box import shred_file_securely, unseal_secret_value
 from cosmos_mcp.core.fs_tx import safe_trash_file
 from cosmos_mcp.core.net_power import detect_configured_proxy
 from cosmos_mcp.core.proc import CREATE_NO_WINDOW, read_log_tail_bounded
@@ -261,7 +267,7 @@ def _collect_known_secrets(state_root: Path) -> tuple[str, ...]:
             for tf in sec_dir.glob(sec_pat):
                 if not tf.is_file():
                     continue
-                try:
+                with contextlib.suppress(Exception):
                     if tf.suffix.lower() == ".bin":
                         raw_b = tf.read_bytes()
                         if raw_b:
@@ -270,8 +276,18 @@ def _collect_known_secrets(state_root: Path) -> tuple[str, ...]:
                         tok = tf.read_text(encoding="utf-8", errors="replace").strip()
                         if tok:
                             found.append(tok)
-                except Exception:
-                    pass
+        known_prefixes = {"pc"}
+        cfg_d = state_root / "config"
+        if cfg_d.is_dir():
+            for cf_p in cfg_d.glob("service_*.json"):
+                known_prefixes.add(cf_p.stem[len("service_") :])
+        for vf in sec_dir.glob("*.vault.json"):
+            for pfx in known_prefixes:
+                with contextlib.suppress(Exception):
+                    unsealed = unseal_secret_value(state_root, vf.name, prefix=pfx).strip()
+                    if unsealed:
+                        found.append(unsealed)
+                        break
     dotenv_p = state_root / ".env"
     if dotenv_p.is_file():
         try:
@@ -317,15 +333,13 @@ def _collect_known_secrets(state_root: Path) -> tuple[str, ...]:
 
 
 def _has_secret_file(state_root: Path, base_stem: str, prefix: str) -> bool:
-    sec_dir = state_root / "secrets"
-    cands = [sec_dir / f"{base_stem}_{prefix}.txt", sec_dir / f"{base_stem}.txt"] if prefix != "pc" else [sec_dir / f"{base_stem}.txt"]
-    for cp in cands:
-        if cp.is_file():
-            try:
-                if cp.read_text(encoding="utf-8", errors="replace").strip():
-                    return True
-            except OSError:
-                continue
+    with contextlib.suppress(Exception):
+        if unseal_secret_value(state_root, base_stem, prefix=prefix).strip():
+            return True
+    if prefix != "pc":
+        with contextlib.suppress(Exception):
+            if unseal_secret_value(state_root, base_stem, prefix="pc").strip():
+                return True
     return False
 
 
@@ -459,20 +473,17 @@ def _load_optional_endpoint_secret(state_root: Path, prefix: str, cfg_doc: Dict[
     raw_pfx = str(cfg_doc.get("gateway_path_prefix") or "").strip().strip("/")
     if raw_pfx.lower().startswith("u/") and len(raw_pfx) > 2:
         return raw_pfx[2:].strip("/")
-    sec_dir = state_root / "secrets"
-    cands = (
-        [sec_dir / f"endpoint_secret_{prefix}.txt", sec_dir / "endpoint_secret.txt"]
-        if prefix != "pc"
-        else [sec_dir / "endpoint_secret.txt"]
+    sec = load_endpoint_secret(state_root, prefix=prefix) or (
+        load_endpoint_secret(state_root, prefix="pc") if prefix != "pc" else ""
     )
-    for sp in cands:
+    if sec:
+        return sec
+    for sp in (endpoint_secret_path(state_root, prefix), endpoint_secret_path(state_root, "pc")):
         if sp.is_file():
-            try:
+            with contextlib.suppress(OSError):
                 val = sp.read_text(encoding="utf-8", errors="replace").strip()
                 if val:
                     return val
-            except OSError:
-                continue
     return ""
 
 
@@ -1735,44 +1746,8 @@ def run_doctor(
 
 
 def _shred_file_in_place(file_path: Path) -> None:
-    """Overwrite a sensitive file with zero bytes and truncate to 0 before unlinking during `--purge`."""
-    try:
-        if file_path.is_symlink():
-            file_path.unlink(missing_ok=True)
-            return
-        if not file_path.is_file():
-            return
-        try:
-            os.chmod(file_path, 0o600)
-        except OSError:
-            pass
-        size = max(int(file_path.stat().st_size), 64)
-        zero_buf = b"\x00" * min(size, 65536)
-        with file_path.open("r+b") as fh:
-            fh.seek(0)
-            rem = size
-            while rem > 0:
-                step = min(rem, len(zero_buf))
-                fh.write(zero_buf[:step])
-                rem -= step
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-            fh.seek(0)
-            fh.truncate(0)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        file_path.unlink(missing_ok=True)
-    except OSError:
-        try:
-            file_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    """Overwrite a sensitive file with random + zero bytes, truncate(0), and unlink during `--purge`."""
+    shred_file_securely(file_path, missing_ok=True)
 
 
 def _shred_sensitive_state_files(st_root: Path, *, prefix_filter: str = "") -> List[str]:
@@ -1825,26 +1800,6 @@ def _shred_sensitive_state_files(st_root: Path, *, prefix_filter: str = "") -> L
         return shredded
 
     if sec_dir.is_dir():
-        for explicit_pat in (
-            "auth.json",
-            "master_seed*.bin",
-            "master_seed*",
-            "cloudflare_api_token*.txt",
-            "workers_tunnel_secret*.txt",
-            "public_gateway_secret*.txt",
-            "vps_node_secret*.txt",
-            "endpoint_secret*.txt",
-            "local_vault*.key",
-            "srvus_ed25519*",
-            "vps_id_ed25519*",
-            "tunnel_token*.txt",
-            "connection*.txt",
-            "connection*.dpapi",
-            "connection*.enc",
-        ):
-            for item in list(sec_dir.glob(explicit_pat)):
-                if item.is_file() or item.is_symlink():
-                    _wipe_one(item)
         for item in list(sec_dir.rglob("*")):
             if item.is_file() or item.is_symlink():
                 _wipe_one(item)
@@ -1865,6 +1820,7 @@ def _shred_sensitive_state_files(st_root: Path, *, prefix_filter: str = "") -> L
             "*token*",
             "*.dpapi",
             "*.key",
+            "*.vault.json",
         ):
             for item in list(st_dir.glob(pat)):
                 if item.is_file() or item.is_symlink():
@@ -1881,6 +1837,7 @@ def _shred_sensitive_state_files(st_root: Path, *, prefix_filter: str = "") -> L
             "connection*.enc",
             "endpoint_secret*.txt",
             "local_vault*.key",
+            "*.vault.json",
         ):
             for conn_f in list(st_root.glob(root_sec_pat)):
                 if conn_f.is_file() or conn_f.is_symlink():
@@ -1909,7 +1866,7 @@ def _shred_sensitive_state_files(st_root: Path, *, prefix_filter: str = "") -> L
                         or "vps_id_ed25519" in low_n
                         or "_secret" in low_n
                         or "_token" in low_n
-                        or low_n.endswith((".dpapi", ".enc", ".key"))
+                        or low_n.endswith((".dpapi", ".enc", ".key", ".vault.json"))
                     ):
                         _wipe_one(item)
     return shredded
