@@ -12,6 +12,7 @@ are lazily imported inside helper functions via `try...except ImportError`.
 import array
 import base64
 import contextlib
+from dataclasses import dataclass, field
 import hashlib
 import io
 import json
@@ -26,8 +27,6 @@ import sys
 import tempfile
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 import wave
-import xml.etree.ElementTree as ET
-import zipfile
 
 from cosmos_mcp.core.fs_io import (
     CREATE_NO_WINDOW,
@@ -38,6 +37,13 @@ from cosmos_mcp.core.fs_io import (
     encode_rgb_png_stdlib,
     parse_image_dimensions_stdlib,
     read_local_image_payload,
+)
+from cosmos_mcp.core.ooxml_kit import (
+    OfficeZipBombError,
+    SafeOoxmlArchive,
+    col_1based_to_letters,
+    col_letters_to_1based,
+    local_xml_tag,
 )
 
 _SUBPROCESS_FLAGS: int = CREATE_NO_WINDOW if sys.platform == "win32" else 0
@@ -177,6 +183,49 @@ def make_media_resource_block(safe_name: str, mime_type: str, raw_bytes: bytes) 
     }
 
 
+@dataclass
+class ParsedMediaResult:
+    """Structured internal multimodal parse result prior to wire-level JSON text block serialization."""
+
+    meta: Dict[str, Any]
+    attachment_blocks: List[Dict[str, Any]] = field(default_factory=list)
+    primary_bytes: Optional[bytes] = None
+    primary_mime: str = ""
+
+    def to_wire(self) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+        if not self.meta.get("ok") or not self.attachment_blocks:
+            return self.meta
+        return [make_text_block(self.meta), *self.attachment_blocks]
+
+
+def _parsed_err(**fields: Any) -> ParsedMediaResult:
+    return ParsedMediaResult({"ok": False, **fields})
+
+
+def _slice_doc_lines(
+    all_lines: Sequence[str],
+    start_line: int,
+    end_line: int,
+    max_lines: int,
+    include_line_numbers: bool,
+    redact_fn: Optional[Any] = None,
+) -> Tuple[int, int, str, bool]:
+    total_lines = len(all_lines)
+    eff_max = max(1, min(4000, int(max_lines or 800)))
+    if int(start_line) < 0:
+        tail_n = min(eff_max, abs(int(start_line)))
+        s_ln, e_ln = max(1, total_lines - tail_n + 1), total_lines
+    else:
+        s_ln = max(1, int(start_line or 1))
+        req_e = int(end_line or 0)
+        e_ln = min(total_lines, req_e if req_e > 0 else (s_ln + eff_max - 1))
+    sliced = list(all_lines[s_ln - 1 : e_ln]) if total_lines > 0 and s_ln <= total_lines else []
+    if callable(redact_fn):
+        sliced = [redact_fn(ln) for ln in sliced]
+    rendered = "\n".join(f"{s_ln + i}| {ln}" for i, ln in enumerate(sliced)) if include_line_numbers else "\n".join(sliced)
+    return (s_ln if total_lines > 0 else 1), (e_ln if total_lines > 0 else 0), rendered, (e_ln < total_lines)
+
+
 def parse_crop_box(crop_box: Any) -> Optional[Tuple[int, int, int, int]]:
     """Validate normalized `[ymin, xmin, ymax, xmax]` (`0..1000`) crop coordinates."""
     if crop_box is None or crop_box == "" or crop_box == []:
@@ -290,7 +339,7 @@ def _norm_box_to_pixels(
     return left, top, right, bottom
 
 
-def _try_bmp_to_png_stdlib(
+def try_bmp_to_png_stdlib(
     raw_bmp: bytes,
     *,
     crop_box: Optional[Tuple[int, int, int, int]] = None,
@@ -336,6 +385,9 @@ def _try_bmp_to_png_stdlib(
             rgb_out[dst_px + 1] = g_v
             rgb_out[dst_px + 2] = b_v
     return encode_rgb_png_stdlib(rgb_out, out_w, out_h), out_w, out_h, width, height
+
+
+_try_bmp_to_png_stdlib = try_bmp_to_png_stdlib
 
 
 def _compose_pil_storyboard_grid(
@@ -422,7 +474,7 @@ def _compose_pil_storyboard_grid(
     return out_bytes, out_mime, int(cur.width), int(cur.height), layout_str
 
 
-def read_image_bytes_as_mcp_blocks(
+def _parse_image_bytes_structured(
     raw_bytes: bytes,
     *,
     path_str: str = "",
@@ -433,44 +485,32 @@ def read_image_bytes_as_mcp_blocks(
     use_pillow: Optional[bool] = None,
     healed_note: str = "",
     extra_meta: Optional[Dict[str, Any]] = None,
-) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
-    """
-    Process static, cropped, extended-format (`.heic/.avif/.tiff/.ico`), or multi-frame animated
-    image bytes into MCP `[TextContent, ImageContent]` blocks (or structured error dict).
-    """
+    max_inline_bytes: int = MAX_STATIC_OVERVIEW_BYTES,
+    max_long_edge: int = MAX_RENDER_LONG_EDGE,
+    enforce_max_long_edge: bool = False,
+) -> ParsedMediaResult:
     eff_name = file_name or (Path(path_str).name if path_str else "image.bin")
     eff_sfx = (suffix or Path(eff_name).suffix).lower()
     st_size = len(raw_bytes)
+    eff_inline_cap = max(16384, int(max_inline_bytes or MAX_STATIC_OVERVIEW_BYTES))
+    eff_long_edge = max(160, int(max_long_edge or MAX_RENDER_LONG_EDGE))
     if st_size > MAX_IMAGE_FILE_BYTES:
-        return {
-            "ok": False,
-            "error_code": "ERR_IMAGE_TOO_LARGE",
-            "path": path_str,
-            "is_image": True,
-            "byte_size": st_size,
-            "error": f"Image `{eff_name}` ({st_size} bytes) exceeds 50 MiB limit.",
-        }
+        return _parsed_err(
+            error_code="ERR_IMAGE_TOO_LARGE", path=path_str, is_image=True, byte_size=st_size,
+            error=f"Image `{eff_name}` ({st_size} bytes) exceeds 50 MiB limit.",
+        )
 
     try:
         parsed_crop = parse_crop_box(crop_box)
     except ValueError as exc:
-        return {
-            "ok": False,
-            "error_code": "INVALID_CROP_BOX",
-            "path": path_str,
-            "is_image": True,
-            "error": str(exc),
-        }
+        return _parsed_err(error_code="INVALID_CROP_BOX", path=path_str, is_image=True, error=str(exc))
 
     magic_mime = _detect_extended_image_mime(raw_bytes[:128], suffix=eff_sfx)
     if magic_mime is None:
-        return {
-            "ok": False,
-            "error_code": "ERR_INVALID_IMAGE_HEADER",
-            "path": path_str,
-            "is_image": True,
-            "error": f"Invalid or unrecognized image header for `{eff_name}`.",
-        }
+        return _parsed_err(
+            error_code="ERR_INVALID_IMAGE_HEADER", path=path_str, is_image=True,
+            error=f"Invalid or unrecognized image header for `{eff_name}`.",
+        )
 
     pil_available = False
     if use_pillow is not False:
@@ -484,50 +524,34 @@ def read_image_bytes_as_mcp_blocks(
 
     sha = hashlib.sha256(raw_bytes).hexdigest().lower()
 
-    # Fast lossless PNG passthrough ONLY when non-animated, no crop_box, and small
-    if (
-        magic_mime == "image/png"
-        and parsed_crop is None
-        and st_size <= MAX_STATIC_OVERVIEW_BYTES
-        and b"acTL" not in raw_bytes[:256]
-    ):
+    if magic_mime == "image/png" and parsed_crop is None and st_size <= eff_inline_cap and b"acTL" not in raw_bytes[:256]:
         png_w, png_h = parse_image_dimensions_stdlib(raw_bytes, "image/png")
         if (png_w <= 0 or png_h <= 0) and pil_available:
             from PIL import Image  # type: ignore
 
             with Image.open(io.BytesIO(raw_bytes)) as src_png:
                 png_w, png_h = int(src_png.width), int(src_png.height)
-        is_small_flat = 0 < png_w <= 8192 and 0 < png_h <= 8192 and st_size <= MAX_SMALL_LOSSLESS_PNG_BYTES
-        is_medium_bounded = (
-            0 < png_w <= MAX_RENDER_LONG_EDGE
-            and 0 < png_h <= MAX_RENDER_LONG_EDGE
-            and st_size <= MAX_STATIC_OVERVIEW_BYTES
+        is_small_flat = (
+            not enforce_max_long_edge and 0 < png_w <= 8192 and 0 < png_h <= 8192
+            and st_size <= min(MAX_SMALL_LOSSLESS_PNG_BYTES, eff_inline_cap)
         )
+        is_medium_bounded = 0 < png_w <= eff_long_edge and 0 < png_h <= eff_long_edge and st_size <= eff_inline_cap
         if is_small_flat or is_medium_bounded:
             meta_png: Dict[str, Any] = {
-                "ok": True,
-                "path": path_str,
-                "is_image": True,
-                "encoder": "png_lossless_passthrough",
-                "compression_mode": "png_lossless_passthrough",
-                "resized": False,
-                "mime_type": "image/png",
-                "source_mime_type": "image/png",
+                "ok": True, "path": path_str, "is_image": True,
+                "encoder": "png_lossless_passthrough", "compression_mode": "png_lossless_passthrough",
+                "resized": False, "mime_type": "image/png", "source_mime_type": "image/png",
                 "uri": "file:///localpc_capture_1.png",
-                "width": int(png_w),
-                "height": int(png_h),
-                "original_width": int(png_w),
-                "original_height": int(png_h),
-                "byte_size": st_size,
-                "source_byte_size": st_size,
-                "sha256": sha,
-                "sha256_prefix": sha[:12],
+                "width": int(png_w), "height": int(png_h),
+                "original_width": int(png_w), "original_height": int(png_h),
+                "byte_size": st_size, "source_byte_size": st_size,
+                "sha256": sha, "sha256_prefix": sha[:12],
             }
             if healed_note:
                 meta_png["healed_note"] = healed_note
             if extra_meta:
                 meta_png.update(extra_meta)
-            return [make_text_block(meta_png), make_image_block(raw_bytes, "image/png")]
+            return ParsedMediaResult(meta_png, [make_image_block(raw_bytes, "image/png")], raw_bytes, "image/png")
 
     if pil_available:
         from PIL import Image, ImageOps  # type: ignore
@@ -535,14 +559,10 @@ def read_image_bytes_as_mcp_blocks(
         try:
             src_im = Image.open(io.BytesIO(raw_bytes))
         except Exception as exc:
-            return {
-                "ok": False,
-                "error_code": "ERR_IMAGE_DECODE_FAILED",
-                "path": path_str,
-                "is_image": True,
-                "mime_type": magic_mime,
-                "error": f"Failed to decode image `{eff_name}` ({type(exc).__name__}: {exc}).",
-            }
+            return _parsed_err(
+                error_code="ERR_IMAGE_DECODE_FAILED", path=path_str, is_image=True, mime_type=magic_mime,
+                error=f"Failed to decode image `{eff_name}` ({type(exc).__name__}: {exc}).",
+            )
 
         with src_im:
             n_frames = int(getattr(src_im, "n_frames", 1) or 1)
@@ -553,15 +573,17 @@ def read_image_bytes_as_mcp_blocks(
                 try:
                     sel_pages = parse_page_spec(pages, n_frames)[:MAX_PDF_RENDER_PAGES]
                 except ValueError as pexc:
-                    return {"ok": False, "error_code": "INVALID_PAGE_RANGE", "path": path_str, "error": str(pexc)}
+                    return ParsedMediaResult(
+                        {"ok": False, "error_code": "INVALID_PAGE_RANGE", "path": path_str, "error": str(pexc)}
+                    )
                 resample_lz = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
                 blocks_tiff: List[Dict[str, Any]] = []
                 orig_w_t, orig_h_t = int(src_im.width), int(src_im.height)
                 for p_num in sel_pages:
                     src_im.seek(p_num - 1)
                     fr_t = src_im.convert("RGB")
-                    if max(fr_t.size) > MAX_RENDER_LONG_EDGE:
-                        sc_t = float(MAX_RENDER_LONG_EDGE) / float(max(fr_t.size))
+                    if max(fr_t.size) > eff_long_edge:
+                        sc_t = float(eff_long_edge) / float(max(fr_t.size))
                         fr_t = fr_t.resize(
                             (max(1, int(round(fr_t.width * sc_t))), max(1, int(round(fr_t.height * sc_t)))),
                             resample=resample_lz,
@@ -569,7 +591,7 @@ def read_image_bytes_as_mcp_blocks(
                     b_t = io.BytesIO()
                     fr_t.save(b_t, format="PNG", optimize=True)
                     png_t = b_t.getvalue()
-                    if len(png_t) > MAX_STATIC_OVERVIEW_BYTES:
+                    if len(png_t) > eff_inline_cap:
                         b_t = io.BytesIO()
                         fr_t.save(b_t, format="JPEG", quality=78, optimize=True)
                         blocks_tiff.append(make_image_block(b_t.getvalue(), "image/jpeg"))
@@ -589,7 +611,7 @@ def read_image_bytes_as_mcp_blocks(
                 }
                 if extra_meta:
                     meta_tiff.update(extra_meta)
-                return [make_text_block(meta_tiff), *blocks_tiff]
+                return ParsedMediaResult(meta_tiff, blocks_tiff)
 
             # Capability 2: Animated GIF / WebP / APNG storyboard grid (`2x2` or `3x3`, `<=380 KiB`)
             if is_anim and parsed_crop is None and eff_sfx not in (".tiff", ".tif", ".ico"):
@@ -646,7 +668,12 @@ def read_image_bytes_as_mcp_blocks(
                     meta_anim["healed_note"] = healed_note
                 if extra_meta:
                     meta_anim.update(extra_meta)
-                return [make_text_block(meta_anim), make_image_block(grid_bytes, grid_mime)]
+                return ParsedMediaResult(
+                    meta_anim,
+                    [make_image_block(grid_bytes, grid_mime)],
+                    primary_bytes=grid_bytes,
+                    primary_mime=grid_mime,
+                )
 
             # Static frame (or frame 0 when cropping an animated image)
             if is_anim:
@@ -698,7 +725,12 @@ def read_image_bytes_as_mcp_blocks(
                     meta_crop["healed_note"] = healed_note
                 if extra_meta:
                     meta_crop.update(extra_meta)
-                return [make_text_block(meta_crop), make_image_block(crop_png, "image/png")]
+                return ParsedMediaResult(
+                    meta_crop,
+                    [make_image_block(crop_png, "image/png")],
+                    primary_bytes=crop_png,
+                    primary_mime="image/png",
+                )
 
             # Capability 1b: Global overview (`<=1440px`, `<=340 KiB`) with `original_width/original_height`
             if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
@@ -710,8 +742,8 @@ def read_image_bytes_as_mcp_blocks(
                 im = im.convert("RGB")
 
             resample_lanczos = getattr(getattr(Image, "Resampling", Image), "LANCZOS")
-            if max(im.size) > MAX_RENDER_LONG_EDGE:
-                scale = float(MAX_RENDER_LONG_EDGE) / float(max(im.size))
+            if max(im.size) > eff_long_edge:
+                scale = float(eff_long_edge) / float(max(im.size))
                 nw = max(1, int(round(im.width * scale)))
                 nh = max(1, int(round(im.height * scale)))
                 im = im.resize((nw, nh), resample=resample_lanczos)
@@ -721,7 +753,7 @@ def read_image_bytes_as_mcp_blocks(
                 buf_png = io.BytesIO()
                 im.save(buf_png, format="PNG", optimize=True)
                 cand_v = buf_png.getvalue()
-                if len(cand_v) <= MAX_STATIC_OVERVIEW_BYTES:
+                if len(cand_v) <= eff_inline_cap:
                     png_cand_bytes = cand_v
 
             img_bytes = b""
@@ -729,9 +761,9 @@ def read_image_bytes_as_mcp_blocks(
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=quality, optimize=True)
                 img_bytes = buf.getvalue()
-                if len(img_bytes) <= MAX_STATIC_OVERVIEW_BYTES:
+                if len(img_bytes) <= eff_inline_cap:
                     break
-            while len(img_bytes) > MAX_STATIC_OVERVIEW_BYTES and max(im.size) > 160:
+            while len(img_bytes) > eff_inline_cap and max(im.size) > 160:
                 nw = max(1, int(round(im.width * 0.82)))
                 nh = max(1, int(round(im.height * 0.82)))
                 im = im.resize((nw, nh), resample=resample_lanczos)
@@ -773,11 +805,16 @@ def read_image_bytes_as_mcp_blocks(
                 meta_std["healed_note"] = healed_note
             if extra_meta:
                 meta_std.update(extra_meta)
-            return [make_text_block(meta_std), make_image_block(img_bytes, out_mime)]
+            return ParsedMediaResult(
+                meta_std,
+                [make_image_block(img_bytes, out_mime)],
+                primary_bytes=img_bytes,
+                primary_mime=out_mime,
+            )
 
     # L0 Pure-Stdlib Fallback (Pillow unavailable or disabled)
     if magic_mime == "image/bmp":
-        conv = _try_bmp_to_png_stdlib(raw_bytes, crop_box=parsed_crop)
+        conv = try_bmp_to_png_stdlib(raw_bytes, crop_box=parsed_crop)
         if conv is not None:
             png_bytes, w, h, orig_w_b, orig_h_b = conv
             if len(png_bytes) <= MAX_DEFAULT_READ_BYTES:
@@ -804,81 +841,104 @@ def read_image_bytes_as_mcp_blocks(
                     meta_bmp["healed_note"] = healed_note
                 if extra_meta:
                     meta_bmp.update(extra_meta)
-                return [make_text_block(meta_bmp), make_image_block(png_bytes, "image/png")]
+                return ParsedMediaResult(
+                    meta_bmp,
+                    [make_image_block(png_bytes, "image/png")],
+                    primary_bytes=png_bytes,
+                    primary_mime="image/png",
+                )
 
     w_std, h_std = parse_image_dimensions_stdlib(raw_bytes, magic_mime)
+    pil_hint = "pip install 'Pillow>=12.2.0'"
     if parsed_crop is not None:
-        return {
-            "ok": False,
-            "error_code": "ERR_IMAGE_REQUIRES_PILLOW",
-            "path": path_str,
-            "is_image": True,
-            "mime_type": magic_mime,
-            "original_width": w_std,
-            "original_height": h_std,
-            "byte_size": st_size,
-            "install_hint": "pip install 'Pillow>=12.2.0'",
-            "error": (
-                f"Cropping `{eff_name}` ({magic_mime}) with `crop_box` requires `Pillow>=12.2.0` "
-                "(install via `pip install 'Pillow>=12.2.0'`)."
-            ),
-        }
-
+        return _parsed_err(
+            error_code="ERR_IMAGE_REQUIRES_PILLOW", path=path_str, is_image=True, mime_type=magic_mime,
+            original_width=w_std, original_height=h_std, byte_size=st_size, install_hint=pil_hint,
+            error=f"Cropping `{eff_name}` ({magic_mime}) with `crop_box` requires `Pillow>=12.2.0` (install via `{pil_hint}`).",
+        )
     if magic_mime not in ("image/png", "image/jpeg", "image/webp", "image/gif", "image/bmp"):
-        return {
-            "ok": False,
-            "error_code": "ERR_IMAGE_REQUIRES_PILLOW",
-            "path": path_str,
-            "is_image": True,
-            "mime_type": magic_mime,
-            "byte_size": st_size,
-            "install_hint": "pip install 'Pillow>=12.2.0'",
-            "error": (
-                f"Decoding `{eff_name}` ({magic_mime}) requires `Pillow>=12.2.0` "
-                "(and `pillow-heif` for HEIC/HEIF if needed)."
-            ),
-        }
-
+        return _parsed_err(
+            error_code="ERR_IMAGE_REQUIRES_PILLOW", path=path_str, is_image=True, mime_type=magic_mime,
+            byte_size=st_size, install_hint=pil_hint,
+            error=f"Decoding `{eff_name}` ({magic_mime}) requires `Pillow>=12.2.0` (and `pillow-heif` for HEIC/HEIF if needed).",
+        )
     if st_size > MAX_DEFAULT_READ_BYTES:
-        return {
-            "ok": False,
-            "error_code": "ERR_IMAGE_REQUIRES_PILLOW",
-            "path": path_str,
-            "is_image": True,
-            "too_large_without_pillow": True,
-            "mime_type": magic_mime,
-            "original_width": w_std,
-            "original_height": h_std,
-            "byte_size": st_size,
-            "install_hint": "pip install 'Pillow>=12.2.0'",
-            "error": (
+        return _parsed_err(
+            error_code="ERR_IMAGE_REQUIRES_PILLOW", path=path_str, is_image=True, too_large_without_pillow=True,
+            mime_type=magic_mime, original_width=w_std, original_height=h_std, byte_size=st_size, install_hint=pil_hint,
+            error=(
                 f"Image `{eff_name}` ({st_size} bytes, {w_std}x{h_std}) exceeds the 2 MiB raw passthrough limit "
-                "when `Pillow` is not installed. Install `Pillow>=12.2.0` (`pip install 'Pillow>=12.2.0'`) "
+                f"when `Pillow` is not installed. Install `Pillow>=12.2.0` (`{pil_hint}`) "
                 "to enable automatic downscaling and `crop_box` lossless zoom."
             ),
-        }
+        )
 
     meta_fb: Dict[str, Any] = {
-        "ok": True,
-        "path": path_str,
-        "is_image": True,
-        "encoder": "stdlib_raw",
-        "mime_type": magic_mime,
-        "source_mime_type": magic_mime,
-        "width": w_std,
-        "height": h_std,
-        "original_width": w_std,
-        "original_height": h_std,
-        "byte_size": st_size,
-        "source_byte_size": st_size,
-        "sha256": sha,
-        "sha256_prefix": sha[:12],
+        "ok": True, "path": path_str, "is_image": True, "encoder": "stdlib_raw",
+        "mime_type": magic_mime, "source_mime_type": magic_mime,
+        "width": w_std, "height": h_std, "original_width": w_std, "original_height": h_std,
+        "byte_size": st_size, "source_byte_size": st_size, "sha256": sha, "sha256_prefix": sha[:12],
     }
     if healed_note:
         meta_fb["healed_note"] = healed_note
     if extra_meta:
         meta_fb.update(extra_meta)
-    return [make_text_block(meta_fb), make_image_block(raw_bytes, magic_mime)]
+    return ParsedMediaResult(meta_fb, [make_image_block(raw_bytes, magic_mime)], raw_bytes, magic_mime)
+
+
+def read_image_bytes_as_mcp_blocks(raw_bytes: bytes, **kwargs: Any) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+    """Process static, cropped, extended-format, or animated image bytes into MCP `[TextContent, ImageContent]` blocks."""
+    return _parse_image_bytes_structured(raw_bytes, **kwargs).to_wire()
+
+
+def finalize_captured_image_artifact(
+    raw_bytes: bytes,
+    *,
+    source_label: str = "capture",
+    save_path: str = "",
+    guard: Optional[Any] = None,
+    workspace_root: str = "",
+    tool_name: str = "capture",
+    file_name: str = "capture.png",
+    suffix: str = ".png",
+    use_pillow: Optional[bool] = None,
+    max_inline_bytes: int = MAX_STATIC_OVERVIEW_BYTES,
+    max_long_edge: int = MAX_RENDER_LONG_EDGE,
+    extra_meta: Optional[Dict[str, Any]] = None,
+    error_meta: Optional[Dict[str, Any]] = None,
+) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+    """Shared capture/screenshot compression, optional WorkspaceGuard disk save, and MCP block builder."""
+    parsed = _parse_image_bytes_structured(
+        raw_bytes, file_name=file_name, suffix=suffix, use_pillow=use_pillow,
+        max_inline_bytes=max_inline_bytes, max_long_edge=max_long_edge, enforce_max_long_edge=True,
+    )
+    if not parsed.meta.get("ok") or not parsed.attachment_blocks:
+        return {**(error_meta or {}), **parsed.meta}
+
+    clean_save = (save_path or "").strip()
+    if clean_save:
+        if guard is not None:
+            resolved = guard.normalize_target_path(clean_save, base_dir=workspace_root or None)
+            err = guard.check_path_access(resolved, mode="write", tool_name=tool_name)
+            if err:
+                return {"ok": False, "blocked_by_guardrail": True, **(error_meta or {}), "error": err}
+        else:
+            resolved = Path(clean_save).expanduser().resolve()
+        try:
+            resolved.parent.mkdir(parents=True, exist_ok=True)
+            resolved.write_bytes(parsed.primary_bytes if parsed.primary_bytes is not None else raw_bytes)
+        except OSError as exc:
+            return {"ok": False, **(error_meta or {}), "error": f"{type(exc).__name__}: {exc}"}
+        saved_str = str(resolved)
+        parsed.meta["saved_path"] = saved_str
+        parsed.meta.setdefault("path", saved_str)
+        if not parsed.meta["path"]:
+            parsed.meta["path"] = saved_str
+
+    parsed.meta["source"] = source_label
+    if extra_meta:
+        parsed.meta.update(extra_meta)
+    return parsed.to_wire()
 
 
 def read_image_file_multimodal(
@@ -1020,7 +1080,7 @@ def rasterize_svg_to_png_bytes(svg_xml: str, *, resources_dir: Optional[str] = N
     return png_bytes, pw, ph
 
 
-def read_svg_multimodal(
+def _parse_svg_structured(
     fp: Path,
     raw_bytes: bytes,
     *,
@@ -1032,8 +1092,7 @@ def read_svg_multimodal(
     crop_box: Any = None,
     redact_fn: Optional[Any] = None,
     healed_note: str = "",
-) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
-    """Return `[TextContent(line-numbered XML), ImageContent(rasterized PNG)]` for `.svg`."""
+) -> ParsedMediaResult:
     import gzip as _gzip
 
     xml_bytes = raw_bytes
@@ -1048,44 +1107,18 @@ def read_svg_multimodal(
         enc_tag = "utf-8"
 
     all_lines = svg_text.splitlines()
-    total_lines = len(all_lines)
-    eff_max = max(1, min(4000, int(max_lines or 800)))
-    if int(start_line) < 0:
-        tail_n = min(eff_max, abs(int(start_line)))
-        s_ln = max(1, total_lines - tail_n + 1)
-        e_ln = total_lines
-    else:
-        s_ln = max(1, int(start_line or 1))
-        req_e = int(end_line or 0)
-        if req_e > 0 and req_e < s_ln:
-            return {"ok": False, "path": str(fp), "error": f"Invalid line range {s_ln}..{req_e}: end_line < start_line."}
-        e_ln = min(total_lines, req_e if req_e > 0 else (s_ln + eff_max - 1))
-
-    sliced = all_lines[s_ln - 1 : e_ln] if total_lines > 0 and s_ln <= total_lines else []
-    if callable(redact_fn):
-        sliced = [redact_fn(ln) for ln in sliced]
-    rendered_xml = (
-        "\n".join(f"{s_ln + i}| {ln}" for i, ln in enumerate(sliced))
-        if include_line_numbers
-        else "\n".join(sliced)
+    if int(start_line) >= 0 and int(end_line or 0) > 0 and int(end_line) < max(1, int(start_line or 1)):
+        return _parsed_err(path=str(fp), error=f"Invalid line range {max(1, int(start_line or 1))}..{int(end_line)}: end_line < start_line.")
+    s_ln, e_ln, rendered_xml, truncated = _slice_doc_lines(
+        all_lines, start_line, end_line, max_lines, include_line_numbers, redact_fn
     )
-    truncated = e_ln < total_lines
 
     eff_render = (render or "auto").strip().lower()
     base_meta: Dict[str, Any] = {
-        "ok": True,
-        "path": str(fp),
-        "is_svg": True,
-        "mime_type": "image/svg+xml",
-        "encoding": enc_tag,
-        "start_line": s_ln if total_lines > 0 else 1,
-        "end_line": e_ln if total_lines > 0 else 0,
-        "total_lines": total_lines,
-        "total_bytes": len(raw_bytes),
-        "truncated": truncated,
-        "sha256": sha,
-        "sha256_prefix": sha[:12],
-        "content": rendered_xml,
+        "ok": True, "path": str(fp), "is_svg": True, "mime_type": "image/svg+xml",
+        "encoding": enc_tag, "start_line": s_ln, "end_line": e_ln, "total_lines": len(all_lines),
+        "total_bytes": len(raw_bytes), "truncated": truncated,
+        "sha256": sha, "sha256_prefix": sha[:12], "content": rendered_xml,
     }
     if truncated:
         base_meta["next_start_line"] = e_ln + 1
@@ -1093,60 +1126,46 @@ def read_svg_multimodal(
         base_meta["healed_note"] = healed_note
 
     if eff_render == "text":
-        return base_meta
+        return ParsedMediaResult(base_meta)
 
     try:
         rast = rasterize_svg_to_png_bytes(svg_text, resources_dir=str(fp.parent))
     except Exception as exc:
         if eff_render == "image":
-            return {
-                "ok": False,
-                "error_code": "ERR_SVG_RENDER_FAILED",
-                "path": str(fp),
-                "is_svg": True,
-                "error": f"Failed to rasterize SVG `{fp.name}`: {exc}",
-            }
+            return _parsed_err(error_code="ERR_SVG_RENDER_FAILED", path=str(fp), is_svg=True, error=f"Failed to rasterize SVG `{fp.name}`: {exc}")
         base_meta["rendered_png"] = False
         base_meta["svg_render_error"] = str(exc)
-        return base_meta
+        return ParsedMediaResult(base_meta)
 
     if rast is None:
         if eff_render == "image":
-            return {
-                "ok": False,
-                "error_code": "ERR_SVG_RENDER_UNAVAILABLE",
-                "path": str(fp),
-                "is_svg": True,
-                "install_hint": "pip install 'resvg-py>=0.5.0'",
-                "error": "SVG rasterization requires `resvg-py>=0.5.0` (`pip install 'resvg-py>=0.5.0'`).",
-            }
+            return _parsed_err(
+                error_code="ERR_SVG_RENDER_UNAVAILABLE", path=str(fp), is_svg=True,
+                install_hint="pip install 'resvg-py>=0.5.0'",
+                error="SVG rasterization requires `resvg-py>=0.5.0` (`pip install 'resvg-py>=0.5.0'`).",
+            )
         base_meta["rendered_png"] = False
         base_meta["svg_rasterizer_available"] = False
-        return base_meta
+        return ParsedMediaResult(base_meta)
 
     png_bytes, pw, ph = rast
     if crop_box is not None:
-        cropped_res = read_image_bytes_as_mcp_blocks(
-            png_bytes,
-            path_str=str(fp),
-            file_name=fp.stem + ".png",
-            suffix=".png",
-            crop_box=crop_box,
+        cropped_res = _parse_image_bytes_structured(
+            png_bytes, path_str=str(fp), file_name=fp.stem + ".png", suffix=".png", crop_box=crop_box,
         )
-        if isinstance(cropped_res, list) and len(cropped_res) >= 2:
-            base_meta["rendered_png"] = True
-            base_meta["original_width"] = pw
-            base_meta["original_height"] = ph
-            base_meta["crop_box"] = list(parse_crop_box(crop_box) or ())
-            return [make_text_block(base_meta), cropped_res[1]]
-        if isinstance(cropped_res, dict) and not cropped_res.get("ok"):
+        if cropped_res.meta.get("ok") and cropped_res.attachment_blocks:
+            base_meta.update({"rendered_png": True, "original_width": pw, "original_height": ph, "crop_box": list(parse_crop_box(crop_box) or ())})
+            return ParsedMediaResult(base_meta, cropped_res.attachment_blocks, cropped_res.primary_bytes, cropped_res.primary_mime)
+        if not cropped_res.meta.get("ok"):
             return cropped_res
 
-    base_meta["rendered_png"] = True
-    base_meta["rendered_width"] = pw
-    base_meta["rendered_height"] = ph
-    base_meta["rendered_byte_size"] = len(png_bytes)
-    return [make_text_block(base_meta), make_image_block(png_bytes, "image/png")]
+    base_meta.update({"rendered_png": True, "rendered_width": pw, "rendered_height": ph, "rendered_byte_size": len(png_bytes)})
+    return ParsedMediaResult(base_meta, [make_image_block(png_bytes, "image/png")], png_bytes, "image/png")
+
+
+def read_svg_multimodal(fp: Path, raw_bytes: bytes, **kwargs: Any) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+    """Return `[TextContent(line-numbered XML), ImageContent(rasterized PNG)]` for `.svg`."""
+    return _parse_svg_structured(fp, raw_bytes, **kwargs).to_wire()
 
 
 # ---------------------------------------------------------------------------
@@ -1281,7 +1300,7 @@ def _render_pdf_pages_via_pdfium(
     return rendered
 
 
-def read_pdf_multimodal(
+def _parse_pdf_structured(
     fp: Optional[Path],
     raw_bytes: bytes,
     *,
@@ -1297,57 +1316,40 @@ def read_pdf_multimodal(
     redact_fn: Optional[Any] = None,
     stdlib_text_extractor: Optional[Any] = None,
     healed_note: str = "",
-) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
-    """
-    Process `.pdf` in `"auto" | "text" | "image" | "pdf"` mode:
-    - Inspects per-page char count, embedded images, and `MediaBox` via `pypdf`.
-    - Auto-renders pages at `180 DPI` via `pypdfium2` when target pages average `<30` non-space chars or `render="image"`.
-    - Slices subset PDF (`<=700 KiB`) into `EmbeddedResource(application/pdf)` when `render="pdf"`.
-    """
+) -> ParsedMediaResult:
     eff_path = path_str or (str(fp) if fp is not None else file_name)
     eff_name = file_name or (fp.name if fp is not None else "document.pdf")
     eff_render = (render or "auto").strip().lower()
     if eff_render not in RENDER_MODES:
-        return {
-            "ok": False,
-            "error_code": "INVALID_PARAMETER",
-            "path": eff_path,
-            "error": f"Invalid `render` mode {render!r}; expected 'auto', 'text', 'image', or 'pdf'.",
-        }
+        return _parsed_err(
+            error_code="INVALID_PARAMETER", path=eff_path,
+            error=f"Invalid `render` mode {render!r}; expected 'auto', 'text', 'image', or 'pdf'.",
+        )
 
     try:
         parsed_crop = parse_crop_box(crop_box)
     except ValueError as exc:
-        return {"ok": False, "error_code": "INVALID_CROP_BOX", "path": eff_path, "error": str(exc)}
+        return _parsed_err(error_code="INVALID_CROP_BOX", path=eff_path, error=str(exc))
 
     sha = hashlib.sha256(raw_bytes).hexdigest().lower()
     pypdf_mod = None
-    try:
+    with contextlib.suppress(ImportError):
         import pypdf as _pypdf  # type: ignore
 
         pypdf_mod = _pypdf
-    except ImportError:
-        pypdf_mod = None
 
     if eff_render == "pdf":
         if pypdf_mod is None:
-            return {
-                "ok": False,
-                "error_code": "ERR_MISSING_PYPDF",
-                "path": eff_path,
-                "install_hint": "pip install 'pypdf>=6.0.0'",
-                "error": "Slicing PDF pages (`render='pdf'`) requires `pypdf>=6.0.0`.",
-            }
+            return _parsed_err(
+                error_code="ERR_MISSING_PYPDF", path=eff_path, install_hint="pip install 'pypdf>=6.0.0'",
+                error="Slicing PDF pages (`render='pdf'`) requires `pypdf>=6.0.0`.",
+            )
         try:
             reader = pypdf_mod.PdfReader(io.BytesIO(raw_bytes))
             total_pages = len(reader.pages)
             if total_pages == 0:
-                return {"ok": False, "path": eff_path, "error": f"PDF `{eff_name}` contains 0 pages."}
-            if (pages or "").strip():
-                sel_pages = parse_page_spec(pages, total_pages)
-            else:
-                sel_pages = list(range(1, min(total_pages, DEFAULT_PDF_RENDER_PAGES) + 1))
-
+                return _parsed_err(path=eff_path, error=f"PDF `{eff_name}` contains 0 pages.")
+            sel_pages = parse_page_spec(pages, total_pages) if (pages or "").strip() else list(range(1, min(total_pages, DEFAULT_PDF_RENDER_PAGES) + 1))
             writer = pypdf_mod.PdfWriter()
             for p1 in sel_pages:
                 writer.add_page(reader.pages[p1 - 1])
@@ -1355,50 +1357,34 @@ def read_pdf_multimodal(
             writer.write(out_buf)
             sub_pdf_bytes = out_buf.getvalue()
         except ValueError as vexc:
-            return {"ok": False, "error_code": "INVALID_PAGE_RANGE", "path": eff_path, "error": str(vexc)}
+            return _parsed_err(error_code="INVALID_PAGE_RANGE", path=eff_path, error=str(vexc))
         except Exception as exc:
-            return {"ok": False, "path": eff_path, "error": f"Failed to slice PDF `{eff_name}`: {exc}"}
+            return _parsed_err(path=eff_path, error=f"Failed to slice PDF `{eff_name}`: {exc}")
 
         if len(sub_pdf_bytes) > MAX_EMBEDDED_RESOURCE_RAW_BYTES:
-            return {
-                "ok": False,
-                "error_code": "ERR_PDF_SLICE_TOO_LARGE",
-                "path": eff_path,
-                "total_pages": total_pages,
-                "selected_pages": sel_pages,
-                "slice_bytes": len(sub_pdf_bytes),
-                "max_embedded_bytes": MAX_EMBEDDED_RESOURCE_RAW_BYTES,
-                "recommended_params": {"pages": f"{sel_pages[0]}-{sel_pages[0]}", "render": "image"},
-                "error": (
-                    f"Sliced PDF subset ({len(sub_pdf_bytes)} bytes) exceeds 700 KiB limit. "
-                    "Pass fewer `pages` (e.g. '1-2') or use `render='image'`."
-                ),
-            }
+            return _parsed_err(
+                error_code="ERR_PDF_SLICE_TOO_LARGE", path=eff_path, total_pages=total_pages,
+                selected_pages=sel_pages, slice_bytes=len(sub_pdf_bytes), max_embedded_bytes=MAX_EMBEDDED_RESOURCE_RAW_BYTES,
+                recommended_params={"pages": f"{sel_pages[0]}-{sel_pages[0]}", "render": "image"},
+                error=f"Sliced PDF subset ({len(sub_pdf_bytes)} bytes) exceeds 700 KiB limit. Pass fewer `pages` (e.g. '1-2') or use `render='image'`.",
+            )
 
         stem_clean = Path(eff_name).stem or "doc"
         page_tag = f"p{sel_pages[0]}_{sel_pages[-1]}" if len(sel_pages) > 1 else f"p{sel_pages[0]}"
         safe_pdf_nm = sanitize_media_uri_name(f"{stem_clean}_{page_tag}.pdf", ".pdf")
         meta_pdf_res: Dict[str, Any] = {
-            "ok": True,
-            "path": eff_path,
-            "document_format": "pdf",
-            "render": "pdf",
-            "mime_type": "application/pdf",
-            "total_pages": total_pages,
-            "selected_pages": sel_pages,
-            "slice_byte_size": len(sub_pdf_bytes),
-            "source_byte_size": len(raw_bytes),
-            "sha256": sha,
-            "sha256_prefix": sha[:12],
-            "uri": f"file:///localpc_media_{safe_pdf_nm}",
-            "task_mode_howto": TASK_MODE_HOWTO,
+            "ok": True, "path": eff_path, "document_format": "pdf", "render": "pdf",
+            "mime_type": "application/pdf", "total_pages": total_pages, "selected_pages": sel_pages,
+            "slice_byte_size": len(sub_pdf_bytes), "source_byte_size": len(raw_bytes),
+            "sha256": sha, "sha256_prefix": sha[:12],
+            "uri": f"file:///localpc_media_{safe_pdf_nm}", "task_mode_howto": TASK_MODE_HOWTO,
         }
         if healed_note:
             meta_pdf_res["healed_note"] = healed_note
-        return [
-            make_text_block(meta_pdf_res),
-            make_media_resource_block(safe_pdf_nm, "application/pdf", sub_pdf_bytes),
-        ]
+        return ParsedMediaResult(
+            meta_pdf_res, [make_media_resource_block(safe_pdf_nm, "application/pdf", sub_pdf_bytes)],
+            sub_pdf_bytes, "application/pdf",
+        )
 
     # Inspect text & page metrics with `pypdf` if available
     page_stats: List[Dict[str, Any]] = []
@@ -1441,30 +1427,34 @@ def read_pdf_multimodal(
                     doc_lines.append(f"[Page {p1}]")
                     doc_lines.extend(ln.rstrip() for ln in raw_t.splitlines() if ln.strip())
         except ValueError as vexc:
-            return {"ok": False, "error_code": "INVALID_PAGE_RANGE", "path": eff_path, "error": str(vexc)}
+            return ParsedMediaResult({"ok": False, "error_code": "INVALID_PAGE_RANGE", "path": eff_path, "error": str(vexc)})
         except Exception as exc:
             if eff_render == "text":
-                return {
-                    "ok": False,
-                    "path": eff_path,
-                    "is_document_extract": True,
-                    "document_format": "pdf",
-                    "error": f"Failed to extract PDF text from `{eff_name}` ({type(exc).__name__}: {exc}).",
-                }
+                return ParsedMediaResult(
+                    {
+                        "ok": False,
+                        "path": eff_path,
+                        "is_document_extract": True,
+                        "document_format": "pdf",
+                        "error": f"Failed to extract PDF text from `{eff_name}` ({type(exc).__name__}: {exc}).",
+                    }
+                )
 
-    # L0 stdlib text extraction when `pypdf` is unavailable (run before image fallback so readable ASCII/UTF-16 PDFs return text cleanly)
+    # L0 stdlib text extraction when `pypdf` is unavailable
     if pypdf_mod is None and eff_render in ("auto", "text") and parsed_crop is None:
         if callable(stdlib_text_extractor) and fp is not None:
             try:
                 doc_lines = list(stdlib_text_extractor(fp))
             except Exception as exc:
-                return {
-                    "ok": False,
-                    "path": eff_path,
-                    "is_document_extract": True,
-                    "document_format": "pdf",
-                    "error": f"Failed to extract plain text from `{eff_name}` ({type(exc).__name__}: {exc}).",
-                }
+                return ParsedMediaResult(
+                    {
+                        "ok": False,
+                        "path": eff_path,
+                        "is_document_extract": True,
+                        "document_format": "pdf",
+                        "error": f"Failed to extract plain text from `{eff_name}` ({type(exc).__name__}: {exc}).",
+                    }
+                )
         elif raw_bytes:
             for m_bt in re.finditer(rb"BT\b([\s\S]*?)\bET\b", raw_bytes):
                 for m_lit in re.finditer(rb"\(((?:\\.|[^\\()])*)\)", m_bt.group(1)):
@@ -1515,12 +1505,14 @@ def read_pdf_multimodal(
         except Exception as exc:
             rendered_pages = None
             if eff_render == "image":
-                return {
-                    "ok": False,
-                    "error_code": "ERR_PDF_RENDER_FAILED",
-                    "path": eff_path,
-                    "error": f"Failed to render PDF `{eff_name}` via pypdfium2: {exc}",
-                }
+                return ParsedMediaResult(
+                    {
+                        "ok": False,
+                        "error_code": "ERR_PDF_RENDER_FAILED",
+                        "path": eff_path,
+                        "error": f"Failed to render PDF `{eff_name}` via pypdfium2: {exc}",
+                    }
+                )
 
         if rendered_pages:
             preview_txt = "\n".join(doc_lines[:120])
@@ -1549,75 +1541,40 @@ def read_pdf_multimodal(
                 meta_img_pdf["layout_hint"] = "; ".join(layout_warnings)
             if pages_capped:
                 last_r = rendered_pages[-1][0]
-                meta_img_pdf["next_pages_hint"] = f"Pass pages='{last_r + 1}-{min(total_pages, last_r + MAX_PDF_RENDER_PAGES)}' to view subsequent pages."
+                meta_img_pdf["next_pages_hint"] = (
+                    f"Pass pages='{last_r + 1}-{min(total_pages, last_r + MAX_PDF_RENDER_PAGES)}' to view subsequent pages."
+                )
             if healed_note:
                 meta_img_pdf["healed_note"] = healed_note
             img_blocks = [make_image_block(b_data, b_mime) for _, b_data, b_mime, _, _ in rendered_pages]
-            return [make_text_block(meta_img_pdf), *img_blocks]
+            return ParsedMediaResult(meta_img_pdf, img_blocks)
 
         if eff_render == "image":
-            return {
-                "ok": False,
-                "error_code": "ERR_MISSING_PYPDFIUM2",
-                "path": eff_path,
-                "install_hint": "pip install 'pypdfium2>=5.0.0'",
-                "error": "Rendering PDF pages to images requires `pypdfium2>=5.0.0` (`pip install 'pypdfium2>=5.0.0'`).",
-            }
+            return _parsed_err(
+                error_code="ERR_MISSING_PYPDFIUM2", path=eff_path, install_hint="pip install 'pypdfium2>=5.0.0'",
+                error="Rendering PDF pages to images requires `pypdfium2>=5.0.0` (`pip install 'pypdfium2>=5.0.0'`).",
+            )
 
     if eff_render == "text" and not any(str(ln).strip() for ln in doc_lines):
-        return {
-            "ok": False,
-            "error_code": "ERR_BINARY_UNSUPPORTED_AS_TEXT",
-            "path": eff_path,
-            "is_binary": True,
-            "is_document_extract": True,
-            "document_format": "pdf",
-            "mime_type": "application/pdf",
-            "is_scanned_or_empty_text": True,
-            "total_pages": total_pages,
-            "recommended_params": {"path": eff_path, "render": "image", "pages": "1-4"},
-            "error": (
+        return _parsed_err(
+            error_code="ERR_BINARY_UNSUPPORTED_AS_TEXT", path=eff_path, is_binary=True,
+            is_document_extract=True, document_format="pdf", mime_type="application/pdf",
+            is_scanned_or_empty_text=True, total_pages=total_pages,
+            recommended_params={"path": eff_path, "render": "image", "pages": "1-4"},
+            error=(
                 f"[ERR_BINARY_UNSUPPORTED_AS_TEXT]: PDF `{eff_name}` contains no extractable text layer under `render='text'`. "
                 "Pass `render='image'` (or `render='auto'`) to inspect rendered page images."
             ),
-        }
+        )
 
-    total_lines = len(doc_lines)
-    eff_max_l = max(1, min(4000, int(max_lines or 800)))
-    if int(start_line) < 0:
-        tail_n = min(eff_max_l, abs(int(start_line)))
-        s_ln = max(1, total_lines - tail_n + 1)
-        e_ln = total_lines
-    else:
-        s_ln = max(1, int(start_line or 1))
-        req_e = int(end_line or 0)
-        e_ln = min(total_lines, req_e if req_e > 0 else (s_ln + eff_max_l - 1))
-
-    sliced_l = doc_lines[s_ln - 1 : e_ln] if total_lines > 0 and s_ln <= total_lines else []
-    if callable(redact_fn):
-        sliced_l = [redact_fn(ln) for ln in sliced_l]
-    rendered_text = (
-        "\n".join(f"{s_ln + idx}| {ln}" for idx, ln in enumerate(sliced_l))
-        if include_line_numbers
-        else "\n".join(sliced_l)
+    s_ln, e_ln, rendered_text, truncated = _slice_doc_lines(
+        doc_lines, start_line, end_line, max_lines, include_line_numbers, redact_fn
     )
-    truncated = e_ln < total_lines
-
     out_txt_pdf: Dict[str, Any] = {
-        "ok": True,
-        "path": eff_path,
-        "is_document_extract": True,
-        "read_only_extract": True,
-        "document_format": "pdf",
-        "total_pages": total_pages,
-        "page_stats": page_stats[:20],
-        "start_line": s_ln if total_lines > 0 else 1,
-        "end_line": e_ln if total_lines > 0 else 0,
-        "total_lines": total_lines,
-        "truncated": truncated,
-        "sha256": sha,
-        "sha256_prefix": sha[:12],
-        "content": rendered_text,
+        "ok": True, "path": eff_path, "is_document_extract": True, "read_only_extract": True,
+        "document_format": "pdf", "total_pages": total_pages, "page_stats": page_stats[:20],
+        "start_line": s_ln, "end_line": e_ln, "total_lines": len(doc_lines),
+        "truncated": truncated, "sha256": sha, "sha256_prefix": sha[:12], "content": rendered_text,
     }
     if layout_warnings:
         out_txt_pdf["layout_hint"] = "; ".join(layout_warnings)
@@ -1631,7 +1588,12 @@ def read_pdf_multimodal(
         out_txt_pdf["next_start_line"] = e_ln + 1
     if healed_note:
         out_txt_pdf["healed_note"] = healed_note
-    return out_txt_pdf
+    return ParsedMediaResult(out_txt_pdf)
+
+
+def read_pdf_multimodal(fp: Optional[Path], raw_bytes: bytes, **kwargs: Any) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
+    """Process `.pdf` in `'auto' | 'text' | 'image' | 'pdf'` mode into MCP blocks or structured dict."""
+    return _parse_pdf_structured(fp, raw_bytes, **kwargs).to_wire()
 
 
 # ---------------------------------------------------------------------------
@@ -1639,32 +1601,12 @@ def read_pdf_multimodal(
 # ---------------------------------------------------------------------------
 
 
-def _local_xml_tag(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
-
-
-def _col_letters_to_1based(col_str: str) -> int:
-    n = 0
-    for ch in col_str.upper():
-        if "A" <= ch <= "Z":
-            n = n * 26 + (ord(ch) - ord("A") + 1)
-    return n
-
-
-def _col_1based_to_letters(col_1based: int) -> str:
-    n = max(1, int(col_1based))
-    out: List[str] = []
-    while n > 0:
-        n, rem = divmod(n - 1, 26)
-        out.append(chr(ord("A") + rem))
-    return "".join(reversed(out))
-
-
 def inspect_office_zip_metadata(raw_bytes: bytes, suffix: str) -> Dict[str, Any]:
     """
-    Inspect `.docx`/`.xlsx`/`.pptx` ZIP archive for:
+    Inspect `.docx`/`.xlsx`/`.pptx` ZIP archive via `SafeOoxmlArchive` for:
     - `word/media/*`, `xl/media/*`, `ppt/media/*` embedded media inventory
     - `.xlsx` `<dimension>` bloated column/row span (`print_area_warning`) and `<f>` formula list
+    Raises `OfficeZipBombError` when archive entry sizes, inflate ratios, or cumulative bytes exceed safety limits.
     """
     ext = (suffix or "").lower()
     media_items: List[Dict[str, Any]] = []
@@ -1672,124 +1614,71 @@ def inspect_office_zip_metadata(raw_bytes: bytes, suffix: str) -> Dict[str, Any]
     xlsx_formulas: List[Dict[str, str]] = []
 
     try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-            infos = sorted(zf.infolist(), key=lambda inf: inf.filename)
-            for inf in infos:
-                fn = inf.filename
-                if fn.endswith("/"):
-                    continue
-                if re.match(r"^(?:word|xl|ppt)/media/[^/]+$", fn, re.IGNORECASE):
-                    m_sfx = Path(fn).suffix.lower()
-                    head_m = b""
-                    with contextlib.suppress(Exception):
-                        with zf.open(fn, "r") as mfh:
-                            head_m = mfh.read(64)
-                    mime_m = _detect_extended_image_mime(head_m, suffix=m_sfx) or "application/octet-stream"
-                    media_items.append(
-                        {
-                            "index": len(media_items),
-                            "zip_path": fn,
-                            "name": Path(fn).name,
-                            "mime_type": mime_m,
-                            "byte_size": int(inf.file_size),
-                        }
-                    )
-
+        with SafeOoxmlArchive(raw_bytes, label=f"archive{ext or '.zip'}") as arc:
+            media_items = arc.list_embedded_media(_detect_extended_image_mime)
             if ext == ".xlsx":
-                names = set(zf.namelist())
-                rels_map: Dict[str, str] = {}
-                if "xl/_rels/workbook.xml.rels" in names:
-                    with contextlib.suppress(Exception):
-                        rel_root = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-                        for rel in rel_root.iter():
-                            if _local_xml_tag(rel.tag) == "Relationship":
-                                rid = rel.attrib.get("Id", "")
-                                tgt = rel.attrib.get("Target", "").lstrip("/")
-                                if rid and tgt:
-                                    rels_map[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+                for sname, _sxml, sh_root in arc.iter_xlsx_sheet_xmls(strict_xml=False):
+                    dim_ref = ""
+                    max_pop_col = 0
+                    max_pop_row = 0
+                    non_empty_cells = 0
+                    shared_f: Dict[str, str] = {}
 
-                sheet_specs: List[Tuple[str, str]] = []
-                if "xl/workbook.xml" in names:
-                    with contextlib.suppress(Exception):
-                        wb_root = ET.fromstring(zf.read("xl/workbook.xml"))
-                        for el in wb_root.iter():
-                            if _local_xml_tag(el.tag) == "sheet":
-                                sname = el.attrib.get("name", "Sheet")
-                                rid = ""
-                                for ak, av in el.attrib.items():
-                                    if _local_xml_tag(ak) == "id":
-                                        rid = av
-                                        break
-                                t_xml = rels_map.get(rid, "")
-                                if t_xml in names:
-                                    sheet_specs.append((sname, t_xml))
-                if not sheet_specs:
-                    for nm in sorted(names):
-                        if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", nm):
-                            sheet_specs.append((Path(nm).stem, nm))
+                    for el in sh_root.iter():
+                        ltag = local_xml_tag(el.tag)
+                        if ltag == "dimension" and not dim_ref:
+                            dim_ref = str(el.attrib.get("ref") or "").strip()
+                        elif ltag == "c":
+                            ref_c = str(el.attrib.get("r") or "").strip().upper()
+                            f_el = next((ch for ch in list(el) if local_xml_tag(ch.tag) == "f"), None)
+                            v_el = next((ch for ch in list(el) if local_xml_tag(ch.tag) == "v"), None)
+                            has_inline = el.attrib.get("t") == "inlineStr" and any(
+                                (t.text or "").strip() for t in el.iter() if local_xml_tag(t.tag) == "t"
+                            )
+                            f_txt = ""
+                            if f_el is not None:
+                                f_txt = (f_el.text or "").strip()
+                                si_k = f_el.attrib.get("si", "")
+                                if f_txt and si_k:
+                                    shared_f[si_k] = f_txt
+                                elif not f_txt and si_k and si_k in shared_f:
+                                    f_txt = shared_f[si_k]
+                                if f_txt and len(xlsx_formulas) < 200:
+                                    norm_f = f_txt if f_txt.startswith("=") else f"={f_txt}"
+                                    xlsx_formulas.append({"sheet": sname, "cell": ref_c, "formula": norm_f})
+                            v_txt = (v_el.text or "").strip() if v_el is not None else ""
+                            if f_txt or v_txt or has_inline:
+                                non_empty_cells += 1
+                                m_rc = re.match(r"^([A-Z]+)(\d+)$", ref_c)
+                                if m_rc:
+                                    c_n = col_letters_to_1based(m_rc.group(1))
+                                    r_n = int(m_rc.group(2))
+                                    if c_n > max_pop_col:
+                                        max_pop_col = c_n
+                                    if r_n > max_pop_row:
+                                        max_pop_row = r_n
 
-                for sname, sxml in sheet_specs:
-                    with contextlib.suppress(Exception):
-                        sh_root = ET.fromstring(zf.read(sxml))
-                        dim_ref = ""
-                        max_pop_col = 0
-                        max_pop_row = 0
-                        non_empty_cells = 0
-                        shared_f: Dict[str, str] = {}
-
-                        for el in sh_root.iter():
-                            ltag = _local_xml_tag(el.tag)
-                            if ltag == "dimension" and not dim_ref:
-                                dim_ref = str(el.attrib.get("ref") or "").strip()
-                            elif ltag == "c":
-                                ref_c = str(el.attrib.get("r") or "").strip().upper()
-                                f_el = next((ch for ch in list(el) if _local_xml_tag(ch.tag) == "f"), None)
-                                v_el = next((ch for ch in list(el) if _local_xml_tag(ch.tag) == "v"), None)
-                                has_inline = el.attrib.get("t") == "inlineStr" and any(
-                                    (t.text or "").strip() for t in el.iter() if _local_xml_tag(t.tag) == "t"
+                    if dim_ref:
+                        end_part = dim_ref.split(":")[-1].strip().upper()
+                        m_dim = re.match(r"^([A-Z]+)(\d+)$", end_part)
+                        if m_dim:
+                            decl_col_let = m_dim.group(1)
+                            decl_col = col_letters_to_1based(decl_col_let)
+                            decl_row = int(m_dim.group(2))
+                            if decl_col >= 1024 and max_pop_col <= max(64, decl_col // 16):
+                                pop_col_let = col_1based_to_letters(max_pop_col) if max_pop_col > 0 else "none"
+                                xlsx_warnings.append(
+                                    f"Sheet '{sname}' <dimension ref='{dim_ref}'> spans {decl_col} columns "
+                                    f"(up to `{decl_col_let}`), whereas populated data ends at column `{pop_col_let}` "
+                                    f"({non_empty_cells} non-empty cells); whole-row styling/fill will cause blank print pages."
                                 )
-                                f_txt = ""
-                                if f_el is not None:
-                                    f_txt = (f_el.text or "").strip()
-                                    si_k = f_el.attrib.get("si", "")
-                                    if f_txt and si_k:
-                                        shared_f[si_k] = f_txt
-                                    elif not f_txt and si_k and si_k in shared_f:
-                                        f_txt = shared_f[si_k]
-                                    if f_txt and len(xlsx_formulas) < 200:
-                                        norm_f = f_txt if f_txt.startswith("=") else f"={f_txt}"
-                                        xlsx_formulas.append({"sheet": sname, "cell": ref_c, "formula": norm_f})
-                                v_txt = (v_el.text or "").strip() if v_el is not None else ""
-                                if f_txt or v_txt or has_inline:
-                                    non_empty_cells += 1
-                                    m_rc = re.match(r"^([A-Z]+)(\d+)$", ref_c)
-                                    if m_rc:
-                                        c_n = _col_letters_to_1based(m_rc.group(1))
-                                        r_n = int(m_rc.group(2))
-                                        if c_n > max_pop_col:
-                                            max_pop_col = c_n
-                                        if r_n > max_pop_row:
-                                            max_pop_row = r_n
-
-                        if dim_ref:
-                            end_part = dim_ref.split(":")[-1].strip().upper()
-                            m_dim = re.match(r"^([A-Z]+)(\d+)$", end_part)
-                            if m_dim:
-                                decl_col_let = m_dim.group(1)
-                                decl_col = _col_letters_to_1based(decl_col_let)
-                                decl_row = int(m_dim.group(2))
-                                if decl_col >= 1024 and max_pop_col <= max(64, decl_col // 16):
-                                    pop_col_let = _col_1based_to_letters(max_pop_col) if max_pop_col > 0 else "none"
-                                    xlsx_warnings.append(
-                                        f"Sheet '{sname}' <dimension ref='{dim_ref}'> spans {decl_col} columns "
-                                        f"(up to `{decl_col_let}`), whereas populated data ends at column `{pop_col_let}` "
-                                        f"({non_empty_cells} non-empty cells); whole-row styling/fill will cause blank print pages."
-                                    )
-                                elif decl_row >= 50000 and max_pop_row <= max(500, decl_row // 20):
-                                    xlsx_warnings.append(
-                                        f"Sheet '{sname}' <dimension ref='{dim_ref}'> spans {decl_row} rows, "
-                                        f"whereas populated data ends at row {max_pop_row}."
-                                    )
+                            elif decl_row >= 50000 and max_pop_row <= max(500, decl_row // 20):
+                                xlsx_warnings.append(
+                                    f"Sheet '{sname}' <dimension ref='{dim_ref}'> spans {decl_row} rows, "
+                                    f"whereas populated data ends at row {max_pop_row}."
+                                )
+    except OfficeZipBombError:
+        raise
     except Exception:
         pass
 
@@ -1813,36 +1702,52 @@ def extract_office_embedded_media_blocks(
     use_pillow: Optional[bool] = None,
     healed_note: str = "",
 ) -> Union[List[Dict[str, Any]], Dict[str, Any]]:
-    """Extract the `extract_media_index`-th image inside `.docx/.xlsx/.pptx` (`word|xl|ppt/media/*`)."""
+    """Extract the `extract_media_index`-th image inside `.docx/.xlsx/.pptx` (`word|xl|ppt/media/*`) via `SafeOoxmlArchive`."""
     idx = int(extract_media_index)
-    info = inspect_office_zip_metadata(raw_bytes, fp.suffix)
-    media_list = list(info.get("embedded_media") or [])
-    if not media_list:
+    try:
+        with SafeOoxmlArchive(raw_bytes, label=fp.name) as arc:
+            media_list = arc.list_embedded_media(_detect_extended_image_mime)
+            if not media_list:
+                return {
+                    "ok": False,
+                    "error_code": "ERR_NO_EMBEDDED_MEDIA",
+                    "path": str(fp),
+                    "embedded_media_count": 0,
+                    "error": f"Document `{fp.name}` contains 0 embedded media files under `word/xl/ppt/media/*`.",
+                }
+            if idx < 0 or idx >= len(media_list):
+                return {
+                    "ok": False,
+                    "error_code": "ERR_MEDIA_INDEX_OUT_OF_RANGE",
+                    "path": str(fp),
+                    "extract_media_index": idx,
+                    "embedded_media_count": len(media_list),
+                    "embedded_media": media_list[:20],
+                    "error": (
+                        f"`extract_media_index={idx}` is out of range for `{fp.name}` "
+                        f"(valid range: 0..{len(media_list) - 1})."
+                    ),
+                }
+            chosen = media_list[idx]
+            zip_entry = str(chosen["zip_path"])
+            media_bytes = arc.read_member(zip_entry)
+    except OfficeZipBombError as zb_exc:
         return {
             "ok": False,
-            "error_code": "ERR_NO_EMBEDDED_MEDIA",
             "path": str(fp),
-            "embedded_media_count": 0,
-            "error": f"Document `{fp.name}` contains 0 embedded media files under `word/xl/ppt/media/*`.",
+            "is_document_extract": True,
+            "document_format": fp.suffix.lower().lstrip("."),
+            "error_code": "ERR_OFFICE_ZIP_BOMB",
+            "error": str(zb_exc),
         }
-    if idx < 0 or idx >= len(media_list):
+    except Exception as exc:
         return {
             "ok": False,
-            "error_code": "ERR_MEDIA_INDEX_OUT_OF_RANGE",
             "path": str(fp),
-            "extract_media_index": idx,
-            "embedded_media_count": len(media_list),
-            "embedded_media": media_list[:20],
-            "error": (
-                f"`extract_media_index={idx}` is out of range for `{fp.name}` "
-                f"(valid range: 0..{len(media_list) - 1})."
-            ),
+            "is_document_extract": True,
+            "document_format": fp.suffix.lower().lstrip("."),
+            "error": f"Failed to read Office archive `{fp.name}` ({type(exc).__name__}: {exc}).",
         }
-
-    chosen = media_list[idx]
-    zip_entry = str(chosen["zip_path"])
-    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-        media_bytes = zf.read(zip_entry)
 
     extra = {
         "source_document": str(fp),
@@ -1980,7 +1885,7 @@ def extract_ipynb_cell_image_blocks(
                 image_blocks.append(make_image_block(png_b, "image/png"))
                 img_summaries.append({"output_image_index": img_i, "mime_type": "image/png", "width": pw, "height": ph})
             continue
-        sub = read_image_bytes_as_mcp_blocks(
+        sub = _parse_image_bytes_structured(
             img_b,
             path_str=str(fp),
             file_name=f"cell_{c_idx}_img_{img_i}{sfx_map.get(m_type, '.png')}",
@@ -1988,9 +1893,9 @@ def extract_ipynb_cell_image_blocks(
             crop_box=crop_box,
             use_pillow=use_pillow,
         )
-        if isinstance(sub, list) and len(sub) >= 2:
-            sub_meta = json.loads(sub[0]["text"])
-            image_blocks.append(sub[1])
+        if sub.meta.get("ok") and sub.attachment_blocks:
+            sub_meta = sub.meta
+            image_blocks.append(sub.attachment_blocks[0])
             img_summaries.append(
                 {
                     "output_image_index": img_i,
@@ -2001,8 +1906,8 @@ def extract_ipynb_cell_image_blocks(
                     "original_height": sub_meta.get("original_height"),
                 }
             )
-        elif isinstance(sub, dict) and not sub.get("ok"):
-            return sub
+        elif not sub.meta.get("ok"):
+            return sub.meta
 
     if not image_blocks:
         return {
@@ -3212,7 +3117,7 @@ def process_fetched_http_media(
         )
 
     # `application/pdf`
-    pdf_res = read_pdf_multimodal(
+    pdf_parsed = _parse_pdf_structured(
         None,
         raw_bytes,
         path_str=url,
@@ -3220,8 +3125,8 @@ def process_fetched_http_media(
         render="auto",
         redact_fn=redact_fn,
     )
-    if isinstance(pdf_res, list) and pdf_res:
-        meta_p = json.loads(pdf_res[0]["text"])
+    meta_p = pdf_parsed.meta
+    if meta_p.get("ok") and pdf_parsed.attachment_blocks:
         raw_c = str(meta_p.get("content") or "")
         sliced_c = raw_c[offset : offset + max_chars]
         wrapped_c = f"{untrusted_open_tag}\n{sliced_c}\n{untrusted_close_tag}" if wrap_untrusted else sliced_c
@@ -3236,35 +3141,33 @@ def process_fetched_http_media(
                 "untrusted_boundary": bool(wrap_untrusted),
             }
         )
-        return [make_text_block(meta_p), *pdf_res[1:]]
+        return pdf_parsed.to_wire()
 
-    if isinstance(pdf_res, dict):
-        if not pdf_res.get("ok"):
-            return {**pdf_res, "action": "fetch", "url": url, "status": status, "content_type": content_type}
-        full_t = str(pdf_res.get("content") or "")
-        sliced_t = full_t[offset : offset + max_chars]
-        has_more = (offset + len(sliced_t)) < len(full_t)
-        wrapped_t = f"{untrusted_open_tag}\n{sliced_t}\n{untrusted_close_tag}" if wrap_untrusted else sliced_t
-        return {
-            "ok": True,
-            "action": "fetch",
-            "url": url,
-            "status": status,
-            "is_pdf": True,
-            "total_pages": pdf_res.get("total_pages", 0),
-            "content_type": content_type,
-            "content": sliced_t,
-            "wrapped_content": wrapped_t,
-            "untrusted_boundary": bool(wrap_untrusted),
-            "offset": offset,
-            "max_chars": max_chars,
-            "total_chars": len(full_t),
-            "char_count": len(sliced_t),
-            "truncated": has_more,
-            "has_more": has_more,
-            "next_offset": (offset + len(sliced_t)) if has_more else None,
-        }
-    return {"ok": False, "action": "fetch", "url": url, "error": "Unsupported media response."}
+    if not meta_p.get("ok"):
+        return {**meta_p, "action": "fetch", "url": url, "status": status, "content_type": content_type}
+    full_t = str(meta_p.get("content") or "")
+    sliced_t = full_t[offset : offset + max_chars]
+    has_more = (offset + len(sliced_t)) < len(full_t)
+    wrapped_t = f"{untrusted_open_tag}\n{sliced_t}\n{untrusted_close_tag}" if wrap_untrusted else sliced_t
+    return {
+        "ok": True,
+        "action": "fetch",
+        "url": url,
+        "status": status,
+        "is_pdf": True,
+        "total_pages": meta_p.get("total_pages", 0),
+        "content_type": content_type,
+        "content": sliced_t,
+        "wrapped_content": wrapped_t,
+        "untrusted_boundary": bool(wrap_untrusted),
+        "offset": offset,
+        "max_chars": max_chars,
+        "total_chars": len(full_t),
+        "char_count": len(sliced_t),
+        "truncated": has_more,
+        "has_more": has_more,
+        "next_offset": (offset + len(sliced_t)) if has_more else None,
+    }
 
 
 def inspect_skill_resource_multimodal(
@@ -3280,29 +3183,28 @@ def inspect_skill_resource_multimodal(
     ext_img_mime = _detect_extended_image_mime(raw_bytes[:128], suffix=sfx)
 
     if sfx in SVG_EXTS:
-        svg_res = read_svg_multimodal(target_file, raw_bytes, include_line_numbers=False, render="auto")
-        if isinstance(svg_res, list) and len(svg_res) >= 2:
-            m0 = json.loads(svg_res[0]["text"])
+        svg_parsed = _parse_svg_structured(target_file, raw_bytes, include_line_numbers=False, render="auto")
+        if svg_parsed.meta.get("ok") and svg_parsed.attachment_blocks:
             return {
                 "ok": True,
                 "is_multimodal": True,
                 "is_binary": False,
                 "is_svg": True,
                 "mime_type": "image/svg+xml",
-                "text_content": str(m0.get("content") or ""),
-                "content_blocks": svg_res,
+                "text_content": str(svg_parsed.meta.get("content") or ""),
+                "content_blocks": svg_parsed.to_wire(),
             }
         return None
 
     if sfx in RASTER_IMAGE_EXTS or (ext_img_mime is not None and ext_img_mime.startswith("image/")):
-        img_res = read_image_bytes_as_mcp_blocks(
+        img_parsed = _parse_image_bytes_structured(
             raw_bytes,
             path_str=str(target_file),
             file_name=target_file.name,
             suffix=sfx,
         )
-        if isinstance(img_res, list) and len(img_res) >= 2:
-            m_im = json.loads(img_res[0]["text"])
+        if img_parsed.meta.get("ok") and img_parsed.attachment_blocks:
+            m_im = dict(img_parsed.meta)
             summary_txt = (
                 f"[Skill Image Asset: {target_file.name} | MIME: {m_im.get('mime_type')} | "
                 f"Size: {m_im.get('original_width')}x{m_im.get('original_height')} px | "
@@ -3316,13 +3218,12 @@ def inspect_skill_resource_multimodal(
                 "mime_type": str(m_im.get("mime_type") or ext_img_mime or "image/png"),
                 "image_meta": m_im,
                 "text_content": summary_txt,
-                "content_blocks": img_res,
+                "content_blocks": img_parsed.to_wire(),
             }
-        if isinstance(img_res, dict):
-            return {**img_res, "is_multimodal": True, "is_binary": True}
+        return {**img_parsed.meta, "is_multimodal": True, "is_binary": True}
 
     if sfx == ".pdf" or (magic is not None and magic[0] == "application/pdf"):
-        pdf_res = read_pdf_multimodal(
+        pdf_parsed = _parse_pdf_structured(
             target_file,
             raw_bytes,
             path_str=str(target_file),
@@ -3330,8 +3231,8 @@ def inspect_skill_resource_multimodal(
             include_line_numbers=False,
             render="auto",
         )
-        if isinstance(pdf_res, list) and pdf_res:
-            m_pdf = json.loads(pdf_res[0]["text"])
+        m_pdf = pdf_parsed.meta
+        if m_pdf.get("ok") and pdf_parsed.attachment_blocks:
             body = str(m_pdf.get("content") or "").strip() or (
                 f"[Skill Scanned PDF Asset: {target_file.name} | {m_pdf.get('total_pages', 0)} page(s) rendered at 180 DPI]"
             )
@@ -3343,21 +3244,20 @@ def inspect_skill_resource_multimodal(
                 "mime_type": "application/pdf",
                 "total_pages": m_pdf.get("total_pages", 0),
                 "text_content": body,
-                "content_blocks": pdf_res,
+                "content_blocks": pdf_parsed.to_wire(),
             }
-        if isinstance(pdf_res, dict):
-            if not pdf_res.get("ok"):
-                return {**pdf_res, "is_binary": True, "mime_type": "application/pdf"}
-            return {
-                "ok": True,
-                "is_multimodal": True,
-                "is_binary": True,
-                "is_pdf": True,
-                "mime_type": "application/pdf",
-                "total_pages": pdf_res.get("total_pages", 0),
-                "text_content": str(pdf_res.get("content") or ""),
-                "content_blocks": [make_text_block(pdf_res)],
-            }
+        if not m_pdf.get("ok"):
+            return {**m_pdf, "is_binary": True, "mime_type": "application/pdf"}
+        return {
+            "ok": True,
+            "is_multimodal": True,
+            "is_binary": True,
+            "is_pdf": True,
+            "mime_type": "application/pdf",
+            "total_pages": m_pdf.get("total_pages", 0),
+            "text_content": str(m_pdf.get("content") or ""),
+            "content_blocks": [make_text_block(m_pdf)],
+        }
 
     if magic is not None:
         return {
