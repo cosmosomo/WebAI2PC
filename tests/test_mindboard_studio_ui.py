@@ -397,6 +397,7 @@ def test_mindboard_i18n_and_docs_static_hygiene() -> None:
         assert f'"{zh_key}":' in brand_js, f"Missing ZH_TO_EN entry for `{zh_key}` in brand-packs.js"
 
 
+@pytest.mark.browser
 @pytest.mark.skipif(
     not find_system_chromium_binary(),
     reason="No local Chromium/Edge/Chrome binary available for headless viewport verification.",

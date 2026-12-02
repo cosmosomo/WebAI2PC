@@ -315,11 +315,9 @@ def test_core_tools_undo_redo_atomic_no_copy2_redo_cleanup_and_posix_flock_order
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # 1) Static check: zero `shutil.copy2` in `undo_last_edit`
-    import inspect as py_inspect
-
-    undo_src = py_inspect.getsource(fs_tx.undo_last_edit)
-    assert "shutil.copy2" not in undo_src
+    # 1) Static check: zero `shutil.copy2` across the entire `core/fs_tx.py` module
+    fs_tx_src = (REPO_ROOT / "src" / "cosmos_mcp" / "core" / "fs_tx.py").read_text(encoding="utf-8")
+    assert "shutil.copy2" not in fs_tx_src
 
     # 2) POSIX `CrossProcessFileLock.release` order: `flock(LOCK_UN)` -> `close()`, NEVER `unlink` on POSIX!
     events: list[str] = []

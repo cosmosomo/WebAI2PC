@@ -32,7 +32,6 @@ from cosmos_mcp.core.config import LiveRuntimePolicy, ensure_initialized  # noqa
 from cosmos_mcp.core.contracts import SafetyBand, ToolSpec  # noqa: E402
 from cosmos_mcp.core.guard import WorkspaceGuard  # noqa: E402
 from cosmos_mcp.core.proc import ProcessManager  # noqa: E402
-from cosmos_mcp.protocol import tools as tools_mod  # noqa: E402
 from cosmos_mcp.protocol import transport as transport_mod  # noqa: E402
 from cosmos_mcp.protocol.dispatcher import KernelDispatcher  # noqa: E402
 from cosmos_mcp.protocol.jsonrpc_lite import (  # noqa: E402
@@ -902,82 +901,138 @@ def test_tool_schemas_dispatcher_passthrough_skill_doc_and_hygiene(tmp_path: Pat
     assert "append_base64" in wf_props["expected_sha256"]["description"]
     assert "append_base64" in wf["description"]
 
-    # 1) Old `core/fs.py` compatibility: passing new multimodal kwargs does NOT raise TypeError on legacy `fs.read_file`
+    # 1) Public `dispatcher.call_tool_raw("pc_read_file", ...)` multimodal parameter behavior
     txt_p = ws_dir / "note.txt"
     txt_p.write_text("alpha\nbeta\n", encoding="utf-8")
-    legacy_res, legacy_err = asyncio.run(
+    txt_res, txt_err = asyncio.run(
         dispatcher.call_tool_raw(
             "pc_read_file",
             {
                 "path": str(txt_p),
-                "pages": "1-2",
-                "render": "image",
-                "crop_box": [100, 100, 500, 500],
-                "start_sec": 1.5,
-                "end_sec": 8.0,
-                "fps": 10.0,
-                "cell_index": 2,
-                "extract_media_index": 0,
+                "start_line": 1,
+                "end_line": 2,
             },
         )
     )
-    assert legacy_err is False and legacy_res["ok"] is True
+    assert txt_err is False and txt_res["ok"] is True
+    assert "alpha" in txt_res["content"]
 
-    # 2) Forward-compatibility: once `file_ops.read_file` & `file_ops.write_file` accept multimodal kwargs, all pass through!
-    captured_read: Dict[str, Any] = {}
-    captured_write: Dict[str, Any] = {}
+    # Bad `render` parameter fails deterministically through public dispatcher
+    bad_render_res, _ = asyncio.run(
+        dispatcher.call_tool_raw("pc_read_file", {"path": str(txt_p), "render": "invalid_render_mode"})
+    )
+    assert bad_render_res["ok"] is False
+    assert bad_render_res["error_code"] == "INVALID_PARAMETER"
 
-    def _spy_read_file(**kwargs: Any) -> Dict[str, Any]:
-        captured_read.update(kwargs)
-        return {"ok": True, "path": str(kwargs.get("path") or "")}
-
-    def _spy_write_file(**kwargs: Any) -> Dict[str, Any]:
-        captured_write.update(kwargs)
-        return {"ok": True, "path": str(kwargs.get("path") or ""), "mode": kwargs.get("mode")}
-
-    monkeypatch.setattr(tools_mod.file_ops, "read_file", _spy_read_file)
-    monkeypatch.setattr(tools_mod.file_ops, "write_file", _spy_write_file)
-
-    _, err_r = asyncio.run(
+    # `bbox` alias -> `crop_box` on real PNG + `.ipynb` `cell_index` + `.wav` `start_sec`/`end_sec`
+    png_p = ws_dir / "crop_probe.png"
+    png_p.write_bytes(_make_png_bytes((30, 160, 90)))
+    crop_res, crop_err = asyncio.run(
         dispatcher.call_tool_raw(
             "pc_read_file",
             {
-                "path": str(txt_p),
-                "pages": "1-4",
-                "render": "pdf",
-                "bbox": [50, 60, 700, 800],
-                "start_sec": 2.0,
-                "end_sec": 12.5,
-                "fps": 12.0,
-                "cell_index": 3,
-                "extract_media_index": 1,
+                "path": str(png_p),
+                "bbox": [0, 0, 500, 500],
             },
         )
     )
-    assert err_r is False
-    assert captured_read["pages"] == "1-4"
-    assert captured_read["render"] == "pdf"
-    assert captured_read["crop_box"] == [50, 60, 700, 800]
-    assert captured_read["start_sec"] == 2.0 and captured_read["end_sec"] == 12.5 and captured_read["fps"] == 12.0
-    assert captured_read["cell_index"] == 3 and captured_read["extract_media_index"] == 1
+    assert crop_err is False and isinstance(crop_res, list) and len(crop_res) >= 2
+    assert crop_res[1]["type"] == "image"
+    crop_meta = json.loads(crop_res[0]["text"])
+    assert crop_meta["ok"] is True
+    assert crop_meta.get("crop_box") == [0, 0, 500, 500]
 
+    nb_p = ws_dir / "probe.ipynb"
+    nb_png_b64 = base64.b64encode(_make_png_bytes((200, 60, 60))).decode("ascii")
+    nb_p.write_text(
+        json.dumps(
+            {
+                "nbformat": 4,
+                "nbformat_minor": 5,
+                "metadata": {},
+                "cells": [
+                    {
+                        "cell_type": "code",
+                        "execution_count": 1,
+                        "metadata": {},
+                        "source": ["plt.plot([1, 2])\n"],
+                        "outputs": [
+                            {
+                                "output_type": "display_data",
+                                "data": {"image/png": nb_png_b64, "text/plain": ["<Figure>"]},
+                                "metadata": {},
+                            }
+                        ],
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    nb_res, nb_err = asyncio.run(
+        dispatcher.call_tool_raw("pc_read_file", {"path": str(nb_p), "cell_index": 0})
+    )
+    assert nb_err is False and isinstance(nb_res, list) and any(b.get("type") == "image" for b in nb_res)
+
+    wav_p = ws_dir / "clip_probe.wav"
+    wav_p.write_bytes(_make_wav_bytes(1600))
+    wav_res, wav_err = asyncio.run(
+        dispatcher.call_tool_raw(
+            "pc_read_file",
+            {"path": str(wav_p), "start_sec": 0.0, "end_sec": 0.05},
+        )
+    )
+    assert wav_err is False and isinstance(wav_res, list) and len(wav_res) >= 2
+
+    # 2) Public `dispatcher.call_tool_raw("pc_write_file", ...)` chunked `append_base64` & `expected_sha256`
     out_bin = ws_dir / "chunked.bin"
-    _, err_w = asyncio.run(
+    c1 = b"chunk-alpha-"
+    c2 = b"chunk-beta"
+    full_sha = hashlib.sha256(c1 + c2).hexdigest()
+
+    w1_res, err_w1 = asyncio.run(
         dispatcher.call_tool_raw(
             "pc_write_file",
             {
                 "path": str(out_bin),
-                "content": base64.b64encode(b"chunk-data").decode("ascii"),
+                "content": base64.b64encode(c1).decode("ascii"),
                 "mode": "append_base64",
                 "encoding": "base64",
-                "expected_sha256": "a" * 64,
             },
         )
     )
-    assert err_w is False
-    assert captured_write["mode"] == "append_base64"
-    assert captured_write["encoding"] == "base64"
-    assert captured_write["expected_sha256"] == "a" * 64
+    assert err_w1 is False and w1_res["ok"] is True
+
+    w2_res, err_w2 = asyncio.run(
+        dispatcher.call_tool_raw(
+            "pc_write_file",
+            {
+                "path": str(out_bin),
+                "content": base64.b64encode(c2).decode("ascii"),
+                "mode": "append_base64",
+                "encoding": "base64",
+                "expected_sha256": full_sha,
+            },
+        )
+    )
+    assert err_w2 is False and w2_res["ok"] is True
+    assert out_bin.read_bytes() == c1 + c2
+
+    # Bad `expected_sha256` on `append_base64` rejects atomically without corrupting target file
+    w_bad_res, _ = asyncio.run(
+        dispatcher.call_tool_raw(
+            "pc_write_file",
+            {
+                "path": str(out_bin),
+                "content": base64.b64encode(b"tampered").decode("ascii"),
+                "mode": "append_base64",
+                "encoding": "base64",
+                "expected_sha256": "0" * 64,
+            },
+        )
+    )
+    assert w_bad_res["ok"] is False
+    assert out_bin.read_bytes() == c1 + c2
 
     # 3) `host_skills/SKILL.md` contract & pure-stdlib / zero-private-leak hygiene check
     skill_md = (REPO_ROOT / "host_skills" / "SKILL.md").read_text(encoding="utf-8")

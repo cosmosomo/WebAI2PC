@@ -66,11 +66,16 @@ TOUCHED_REPO_FILES: Tuple[str, ...] = (
     "tests/test_conn_security_hardening.py",
 )
 
-CORE_HARDENED_FILES: Tuple[str, ...] = (
-    "src/cosmos_mcp/core/guard.py",
-    "src/cosmos_mcp/core/fs_tx.py",
-    "src/cosmos_mcp/core/sandbox_hook.py",
-)
+def _iter_module_scope_ast_nodes(node: ast.AST) -> Any:
+    """Yield AST nodes executed at module import time (excluding lazy imports inside function bodies)."""
+    for child in ast.iter_child_nodes(node):
+        if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            for dec in child.decorator_list:
+                yield dec
+                yield from _iter_module_scope_ast_nodes(dec)
+            continue
+        yield child
+        yield from _iter_module_scope_ast_nodes(child)
 
 
 @pytest.fixture(autouse=True)
@@ -111,24 +116,33 @@ def test_core_stdlib_purity_and_fstring_compat_gate() -> None:
         src = (REPO_ROOT / rel).read_text(encoding="utf-8")
         _assert_no_py310_fstring_backslash(src, rel)
 
-    for rel in CORE_HARDENED_FILES:
-        src = (REPO_ROOT / rel).read_text(encoding="utf-8")
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    from ci_preflight import check_python_source_compat
+
+    core_py_files = sorted((REPO_ROOT / "src" / "cosmos_mcp" / "core").glob("*.py"))
+    assert len(core_py_files) >= 20, f"Expected >=20 modules under src/cosmos_mcp/core/, found {len(core_py_files)}"
+    for py_path in core_py_files:
+        rel = py_path.relative_to(REPO_ROOT).as_posix()
+        src = py_path.read_text(encoding="utf-8")
+        _assert_no_py310_fstring_backslash(src, rel)
+        compat_issues = check_python_source_compat(src, rel)
+        assert not compat_issues, f"POSIX/Win32 source compat issues in {rel}: {compat_issues}"
         tree = ast.parse(src, filename=rel)
-        for node in ast.walk(tree):
+        for node in _iter_module_scope_ast_nodes(tree):
             if isinstance(node, ast.Import):
                 for alias in node.names:
                     top_pkg = alias.name.split(".")[0]
                     if top_pkg == "cosmos_mcp":
                         assert alias.name.startswith("cosmos_mcp.core"), f"Forbidden import {alias.name} in {rel}"
                     else:
-                        assert top_pkg in stdlib_names, f"Non-stdlib import {alias.name} in {rel}"
+                        assert top_pkg in stdlib_names, f"Non-stdlib top-level import {alias.name} in {rel}"
             elif isinstance(node, ast.ImportFrom) and (node.level or 0) == 0:
                 mod_name = node.module or ""
                 top_pkg = mod_name.split(".")[0]
                 if top_pkg == "cosmos_mcp":
                     assert mod_name.startswith("cosmos_mcp.core"), f"Forbidden from-import {mod_name} in {rel}"
                 else:
-                    assert top_pkg in stdlib_names, f"Non-stdlib from-import {mod_name} in {rel}"
+                    assert top_pkg in stdlib_names, f"Non-stdlib top-level from-import {mod_name} in {rel}"
 
 
 def test_browser_pack_remote_ssrf_isolation_and_worker_ctx_refresh(
