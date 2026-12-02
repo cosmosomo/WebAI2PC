@@ -17,6 +17,7 @@ Design invariants:
    that never blocks SQLite transactions if an editor holds a Windows file handle.
 """
 
+from contextlib import contextmanager
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -28,7 +29,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from . import memory as _legacy_wm
 from .guard import (
@@ -37,6 +38,11 @@ from .guard import (
     default_user_state_dir,
     expand_env_and_tilde,
     redact_sensitive_output,
+)
+from .sqlite_wal import (
+    ManagedWalDatabase,
+    is_shared_memory_fallback_active,
+    safe_rollback as _safe_rollback,
 )
 
 DEFAULT_BUSY_TIMEOUT_MS = 5000
@@ -108,10 +114,6 @@ _PLACEHOLDER_IDS: Set[str] = {
     "http", "mcp", "string", "xxx", "?",
 }
 
-_DB_INIT_LOCK = threading.RLock()
-_INITIALIZED_MINDBOARD_DBS: Set[str] = set()
-_IN_MEMORY_FALLBACK_LOCK = threading.RLock()
-_IN_MEMORY_FALLBACK_STORES: Dict[str, "_InMemoryMindboardFallback"] = {}
 _BELL_SEEN_LOCK = threading.RLock()
 _BELL_SEEN_SEQ_BY_CONN: Dict[str, int] = {}
 _NUDGE_SEEN_CONNS: Set[str] = set()
@@ -127,28 +129,6 @@ def _redact(text: str, guard: Optional[WorkspaceGuard] = None) -> str:
     if guard is not None:
         return guard.redact_sensitive_output(text)
     return redact_sensitive_output(text)
-
-
-def _begin_immediate(conn: sqlite3.Connection, *, max_attempts: int = 6) -> None:
-    """Acquire a SQLite `BEGIN IMMEDIATE` write lock with bounded retry under bursty multi-thread contention."""
-    for attempt in range(max_attempts):
-        try:
-            conn.execute("BEGIN IMMEDIATE;")
-            return
-        except sqlite3.OperationalError as exc:
-            msg = str(exc).lower()
-            if ("locked" in msg or "busy" in msg) and attempt + 1 < max_attempts:
-                time.sleep(0.015 * (attempt + 1))
-                continue
-            raise
-
-
-def _safe_rollback(conn: sqlite3.Connection) -> None:
-    try:
-        if conn.in_transaction:
-            conn.execute("ROLLBACK;")
-    except sqlite3.Error:
-        pass
 
 
 def mint_session_id() -> str:
@@ -286,113 +266,98 @@ def _ensure_sessions_columns(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_ddl};")
 
 
-def _open_mindboard_conn(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    resolved_db = db_path.resolve()
-    norm_base = os.path.normcase(str(resolved_db))
-    stat_sig = ""
-    if resolved_db.exists():
-        try:
-            st = resolved_db.stat()
-            stat_sig = f":{st.st_ctime_ns}:{1 if st.st_size > 0 else 0}"
-        except OSError:
-            stat_sig = ""
-    init_key = f"{norm_base}{stat_sig}"
-    if init_key not in _INITIALIZED_MINDBOARD_DBS or not resolved_db.exists():
-        with _DB_INIT_LOCK:
-            if init_key not in _INITIALIZED_MINDBOARD_DBS or not resolved_db.exists():
-                init_c = sqlite3.connect(
-                    str(resolved_db),
-                    timeout=max(1.0, busy_timeout_ms / 1000.0),
-                    isolation_level=None,
-                )
-                try:
-                    init_c.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)};")
-                    init_c.execute("PRAGMA journal_mode = WAL;")
-                    init_c.execute("PRAGMA synchronous = NORMAL;")
-                    init_c.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS sessions (
-                            session_id TEXT PRIMARY KEY,
-                            title TEXT NOT NULL DEFAULT '',
-                            initial_scope TEXT NOT NULL DEFAULT '',
-                            current_scope TEXT NOT NULL DEFAULT '',
-                            scope_history_json TEXT NOT NULL DEFAULT '[]',
-                            status TEXT NOT NULL DEFAULT 'exploring',
-                            retention TEXT NOT NULL DEFAULT 'working',
-                            thought TEXT NOT NULL DEFAULT '',
-                            associations TEXT NOT NULL DEFAULT '',
-                            assumptions TEXT NOT NULL DEFAULT '',
-                            open_questions_json TEXT NOT NULL DEFAULT '[]',
-                            reader_prediction TEXT NOT NULL DEFAULT '',
-                            skeleton TEXT NOT NULL DEFAULT '',
-                            slots_json TEXT NOT NULL DEFAULT '{}',
-                            refs_json TEXT NOT NULL DEFAULT '[]',
-                            scope_locked INTEGER NOT NULL DEFAULT 0,
-                            rev INTEGER NOT NULL DEFAULT 1,
-                            created_at REAL NOT NULL,
-                            updated_at REAL NOT NULL,
-                            issued_by TEXT NOT NULL DEFAULT 'auto',
-                            custom_label TEXT NOT NULL DEFAULT '',
-                            default_cwd TEXT NOT NULL DEFAULT '',
-                            locked_roots_json TEXT NOT NULL DEFAULT '[]',
-                            lock_mode TEXT NOT NULL DEFAULT 'unlocked',
-                            max_tier TEXT NOT NULL DEFAULT 'inherit',
-                            allow_native_shell INTEGER NOT NULL DEFAULT 1,
-                            last_tool TEXT NOT NULL DEFAULT '',
-                            last_target_path TEXT NOT NULL DEFAULT ''
-                        );
-                        """
-                    )
-                    _ensure_sessions_columns(init_c)
-                    init_c.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS board_messages (
-                            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-                            from_id TEXT NOT NULL,
-                            to_ids_json TEXT NOT NULL DEFAULT '[]',
-                            kind TEXT NOT NULL DEFAULT 'note',
-                            content TEXT NOT NULL DEFAULT '',
-                            refs_json TEXT NOT NULL DEFAULT '[]',
-                            reader_prediction TEXT NOT NULL DEFAULT '',
-                            reply_to_seq INTEGER,
-                            source_trust TEXT NOT NULL DEFAULT 'trusted',
-                            created_at REAL NOT NULL
-                        );
-                        """
-                    )
-                    init_c.execute(
-                        """
-                        CREATE TABLE IF NOT EXISTS delivery_cursors (
-                            session_id TEXT PRIMARY KEY,
-                            last_dm_seq INTEGER NOT NULL DEFAULT 0,
-                            last_public_seq INTEGER NOT NULL DEFAULT 0,
-                            recent_tools_json TEXT NOT NULL DEFAULT '[]',
-                            peer_snapshot_sent INTEGER NOT NULL DEFAULT 0,
-                            last_seen_at REAL NOT NULL
-                        );
-                        """
-                    )
-                    init_c.execute("CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);")
-                    init_c.execute("CREATE INDEX IF NOT EXISTS idx_bmsg_created ON board_messages(created_at DESC, seq DESC);")
-                    try:
-                        st_after = resolved_db.stat()
-                        post_key = f"{norm_base}:{st_after.st_ctime_ns}:{1 if st_after.st_size > 0 else 0}"
-                    except OSError:
-                        post_key = init_key
-                    _INITIALIZED_MINDBOARD_DBS.add(post_key)
-                finally:
-                    init_c.close()
-
-    conn = sqlite3.connect(
-        str(resolved_db),
-        timeout=max(1.0, busy_timeout_ms / 1000.0),
-        isolation_level=None,
+def _init_mindboard_schema(init_c: sqlite3.Connection) -> None:
+    init_c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            initial_scope TEXT NOT NULL DEFAULT '',
+            current_scope TEXT NOT NULL DEFAULT '',
+            scope_history_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'exploring',
+            retention TEXT NOT NULL DEFAULT 'working',
+            thought TEXT NOT NULL DEFAULT '',
+            associations TEXT NOT NULL DEFAULT '',
+            assumptions TEXT NOT NULL DEFAULT '',
+            open_questions_json TEXT NOT NULL DEFAULT '[]',
+            reader_prediction TEXT NOT NULL DEFAULT '',
+            skeleton TEXT NOT NULL DEFAULT '',
+            slots_json TEXT NOT NULL DEFAULT '{}',
+            refs_json TEXT NOT NULL DEFAULT '[]',
+            scope_locked INTEGER NOT NULL DEFAULT 0,
+            rev INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            issued_by TEXT NOT NULL DEFAULT 'auto',
+            custom_label TEXT NOT NULL DEFAULT '',
+            default_cwd TEXT NOT NULL DEFAULT '',
+            locked_roots_json TEXT NOT NULL DEFAULT '[]',
+            lock_mode TEXT NOT NULL DEFAULT 'unlocked',
+            max_tier TEXT NOT NULL DEFAULT 'inherit',
+            allow_native_shell INTEGER NOT NULL DEFAULT 1,
+            last_tool TEXT NOT NULL DEFAULT '',
+            last_target_path TEXT NOT NULL DEFAULT ''
+        );
+        """
     )
-    conn.row_factory = sqlite3.Row
-    conn.execute(f"PRAGMA busy_timeout = {int(busy_timeout_ms)};")
-    conn.execute("PRAGMA synchronous = NORMAL;")
-    return conn
+    _ensure_sessions_columns(init_c)
+    init_c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS board_messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_id TEXT NOT NULL,
+            to_ids_json TEXT NOT NULL DEFAULT '[]',
+            kind TEXT NOT NULL DEFAULT 'note',
+            content TEXT NOT NULL DEFAULT '',
+            refs_json TEXT NOT NULL DEFAULT '[]',
+            reader_prediction TEXT NOT NULL DEFAULT '',
+            reply_to_seq INTEGER,
+            source_trust TEXT NOT NULL DEFAULT 'trusted',
+            created_at REAL NOT NULL
+        );
+        """
+    )
+    init_c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS delivery_cursors (
+            session_id TEXT PRIMARY KEY,
+            last_dm_seq INTEGER NOT NULL DEFAULT 0,
+            last_public_seq INTEGER NOT NULL DEFAULT 0,
+            recent_tools_json TEXT NOT NULL DEFAULT '[]',
+            peer_snapshot_sent INTEGER NOT NULL DEFAULT 0,
+            last_seen_at REAL NOT NULL
+        );
+        """
+    )
+    init_c.execute("CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);")
+    init_c.execute("CREATE INDEX IF NOT EXISTS idx_bmsg_created ON board_messages(created_at DESC, seq DESC);")
+
+
+def _managed_mindboard_db(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> ManagedWalDatabase:
+    return ManagedWalDatabase(
+        db_path,
+        schema_init=_init_mindboard_schema,
+        busy_timeout_ms=busy_timeout_ms,
+        allow_shared_memory_fallback=True,
+        row_factory=sqlite3.Row,
+        backoff_base_sec=0.015,
+        exponential_backoff=True,
+    )
+
+
+def _db_exists_or_degraded(db_path: Path) -> bool:
+    return db_path.is_file() or is_shared_memory_fallback_active(db_path)
+
+
+def _open_mindboard_conn(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
+    return _managed_mindboard_db(db_path, busy_timeout_ms=busy_timeout_ms).connect()
+
+
+@contextmanager
+def _mindboard_tx(db_path: Path, *, max_attempts: int = 6) -> Iterator[sqlite3.Connection]:
+    with _managed_mindboard_db(db_path).immediate_tx(max_attempts=max_attempts) as conn:
+        yield conn
 
 
 def _loads_list(raw: Any) -> List[Any]:
@@ -669,9 +634,10 @@ def refresh_mindboard_views(db_path: Path, *, session_id: Optional[str] = None, 
     """Best-effort refresh `views/<safe_sid>.md` and debounced `views/_overview.md`."""
     try:
         eff_db = Path(db_path).expanduser().resolve()
+        if is_shared_memory_fallback_active(eff_db):
+            return
         views_dir = eff_db.parent / "views"
-        conn = _open_mindboard_conn(eff_db)
-        try:
+        with _managed_mindboard_db(eff_db).read_conn() as conn:
             if session_id:
                 row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (session_id,)).fetchone()
                 if row is not None:
@@ -695,8 +661,6 @@ def refresh_mindboard_views(db_path: Path, *, session_id: Optional[str] = None, 
 
             s_rows = conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 40;").fetchall()
             m_rows = conn.execute("SELECT * FROM board_messages ORDER BY seq DESC LIMIT 30;").fetchall()
-        finally:
-            conn.close()
 
         ov_lines: List[str] = [
             "# Mindboard Overview (`think + blackboard`)",
@@ -839,25 +803,16 @@ def unlock_session_scope(db_path: Path, session_id: str) -> Dict[str, Any]:
 
     eff_db = Path(db_path).expanduser().resolve()
     now = time.time()
-    conn = _open_mindboard_conn(eff_db)
-    try:
-        _begin_immediate(conn)
-        try:
-            updated_row = _unlock_session_in_tx(conn, sid, now, reason="human_unlock")
-            if updated_row is None:
-                _safe_rollback(conn)
-                return {
-                    "ok": False,
-                    "error_code": "ERR_SESSION_NOT_FOUND",
-                    "session_id": sid,
-                    "error": f"Session `{sid}` not found.",
-                }
-            conn.execute("COMMIT;")
-        except Exception:
+    with _mindboard_tx(eff_db) as conn:
+        updated_row = _unlock_session_in_tx(conn, sid, now, reason="human_unlock")
+        if updated_row is None:
             _safe_rollback(conn)
-            raise
-    finally:
-        conn.close()
+            return {
+                "ok": False,
+                "error_code": "ERR_SESSION_NOT_FOUND",
+                "session_id": sid,
+                "error": f"Session `{sid}` not found.",
+            }
 
     refresh_mindboard_views(eff_db, session_id=sid, force_overview=True)
     return {
@@ -894,28 +849,19 @@ def post_human_annotation(
     eff_db = Path(db_path).expanduser().resolve()
     now = time.time()
     scope_unlocked = False
-    conn = _open_mindboard_conn(eff_db)
-    try:
-        _begin_immediate(conn)
-        try:
-            cur = conn.execute(
-                """
-                INSERT INTO board_messages (
-                    from_id, to_ids_json, kind, content, refs_json, reader_prediction, reply_to_seq, source_trust, created_at
-                ) VALUES ('human', ?, 'human_note', ?, '[]', '', NULL, 'human', ?);
-                """,
-                (json.dumps([tid_clean], ensure_ascii=False), clean_body, now),
-            )
-            new_seq = int(cur.lastrowid or 0)
-            if unlock_scope:
-                unlocked_row = _unlock_session_in_tx(conn, tid_clean, now, reason="human_annotation_unlock")
-                scope_unlocked = unlocked_row is not None
-            conn.execute("COMMIT;")
-        except Exception:
-            _safe_rollback(conn)
-            raise
-    finally:
-        conn.close()
+    with _mindboard_tx(eff_db) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO board_messages (
+                from_id, to_ids_json, kind, content, refs_json, reader_prediction, reply_to_seq, source_trust, created_at
+            ) VALUES ('human', ?, 'human_note', ?, '[]', '', NULL, 'human', ?);
+            """,
+            (json.dumps([tid_clean], ensure_ascii=False), clean_body, now),
+        )
+        new_seq = int(cur.lastrowid or 0)
+        if unlock_scope:
+            unlocked_row = _unlock_session_in_tx(conn, tid_clean, now, reason="human_annotation_unlock")
+            scope_unlocked = unlocked_row is not None
 
     refresh_mindboard_views(eff_db, session_id=tid_clean if scope_unlocked else None, force_overview=True)
     return {
@@ -1002,10 +948,8 @@ def run_think(
     eff_status_in = status if status is not None else session_status
     sg_lock_initial = str(scope_guard).strip().lower() == "lock_initial"
     now = time.time()
-    conn = _open_mindboard_conn(eff_db)
-    try:
-        _begin_immediate(conn)
-        try:
+    with _mindboard_tx(eff_db) as conn:
+        if True:
             existing = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
             if existing is None:
                 if expected_rev is not None and expected_rev != 0:
@@ -1239,12 +1183,6 @@ def run_think(
 
             saved_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
             unread = _consume_unread_in_tx(conn, sid, max_chars=max_piggyback_chars, wrap_untrusted=True)
-            conn.execute("COMMIT;")
-        except Exception:
-            _safe_rollback(conn)
-            raise
-    finally:
-        conn.close()
 
     refresh_mindboard_views(eff_db, session_id=sid, force_overview=flush_views)
 
@@ -1296,45 +1234,36 @@ def ingest_human_outbox(db_path: Path) -> int:
         return 0
     if not raw_lines:
         return 0
-    conn = _open_mindboard_conn(eff_db)
-    try:
-        _begin_immediate(conn)
-        try:
-            for ln in raw_lines:
-                s = ln.strip()
-                if not s:
-                    continue
-                try:
-                    item = json.loads(s)
-                except Exception:
-                    continue
-                if not isinstance(item, dict):
-                    continue
-                body = _redact(str(item.get("content") or item.get("message") or "").strip())[:MAX_POST_CHARS]
-                if not body:
-                    continue
-                targets = _clean_str_list(item.get("to_ids") or item.get("session_id"), max_items=16, max_item_chars=80)
-                conn.execute(
-                    """
-                    INSERT INTO board_messages (from_id, to_ids_json, kind, content, refs_json, reader_prediction, reply_to_seq, source_trust, created_at)
-                    VALUES (?, ?, ?, ?, ?, '', NULL, 'human', ?);
-                    """,
-                    (
-                        str(item.get("from_id") or "human")[:64],
-                        json.dumps(targets, ensure_ascii=False),
-                        str(item.get("kind") or "human_note")[:40],
-                        body,
-                        json.dumps(_clean_str_list(item.get("refs"), max_items=16), ensure_ascii=False),
-                        time.time(),
-                    ),
-                )
-                count += 1
-            conn.execute("COMMIT;")
-        except Exception:
-            _safe_rollback(conn)
-            raise
-    finally:
-        conn.close()
+    with _mindboard_tx(eff_db) as conn:
+        for ln in raw_lines:
+            s = ln.strip()
+            if not s:
+                continue
+            try:
+                item = json.loads(s)
+            except Exception:
+                continue
+            if not isinstance(item, dict):
+                continue
+            body = _redact(str(item.get("content") or item.get("message") or "").strip())[:MAX_POST_CHARS]
+            if not body:
+                continue
+            targets = _clean_str_list(item.get("to_ids") or item.get("session_id"), max_items=16, max_item_chars=80)
+            conn.execute(
+                """
+                INSERT INTO board_messages (from_id, to_ids_json, kind, content, refs_json, reader_prediction, reply_to_seq, source_trust, created_at)
+                VALUES (?, ?, ?, ?, ?, '', NULL, 'human', ?);
+                """,
+                (
+                    str(item.get("from_id") or "human")[:64],
+                    json.dumps(targets, ensure_ascii=False),
+                    str(item.get("kind") or "human_note")[:40],
+                    body,
+                    json.dumps(_clean_str_list(item.get("refs"), max_items=16), ensure_ascii=False),
+                    time.time(),
+                ),
+            )
+            count += 1
     return count
 
 
@@ -1425,44 +1354,35 @@ def run_blackboard(
     eff_limit = max(1, min(100, int(limit or 20)))
 
     if act == "inspect_board":
-        conn = _open_mindboard_conn(eff_db)
-        try:
-            _begin_immediate(conn)
-            try:
-                st_f = str(status_filter or "").strip().lower()
-                rf_f = str(ref_filter or "").strip().lower()
-                s_rows = conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 200;").fetchall()
-                sessions_out: List[Dict[str, Any]] = []
-                for r in s_rows:
-                    rd = _session_row_to_radar_dict(r)
-                    if st_f and rd["status"].lower() != st_f:
-                        continue
-                    if only_open_questions and rd["open_questions_count"] <= 0:
-                        continue
-                    if rf_f and not any(rf_f in str(x).lower() for x in rd["refs"]):
-                        continue
-                    sessions_out.append(rd)
-                    if len(sessions_out) >= eff_limit:
-                        break
+        with _mindboard_tx(eff_db) as conn:
+            st_f = str(status_filter or "").strip().lower()
+            rf_f = str(ref_filter or "").strip().lower()
+            s_rows = conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 200;").fetchall()
+            sessions_out: List[Dict[str, Any]] = []
+            for r in s_rows:
+                rd = _session_row_to_radar_dict(r)
+                if st_f and rd["status"].lower() != st_f:
+                    continue
+                if only_open_questions and rd["open_questions_count"] <= 0:
+                    continue
+                if rf_f and not any(rf_f in str(x).lower() for x in rd["refs"]):
+                    continue
+                sessions_out.append(rd)
+                if len(sessions_out) >= eff_limit:
+                    break
 
-                p_rows = conn.execute(
-                    "SELECT * FROM board_messages WHERE to_ids_json = '[]' ORDER BY seq DESC LIMIT ?;",
-                    (eff_limit,),
-                ).fetchall()
-                public_posts: List[Dict[str, Any]] = []
-                for pr in p_rows:
-                    pd = _msg_row_to_dict(pr, wrap_untrusted=True)
-                    if rf_f and not (rf_f in pd["content"].lower() or any(rf_f in str(x).lower() for x in pd["refs"])):
-                        continue
-                    public_posts.append(pd)
+            p_rows = conn.execute(
+                "SELECT * FROM board_messages WHERE to_ids_json = '[]' ORDER BY seq DESC LIMIT ?;",
+                (eff_limit,),
+            ).fetchall()
+            public_posts: List[Dict[str, Any]] = []
+            for pr in p_rows:
+                pd = _msg_row_to_dict(pr, wrap_untrusted=True)
+                if rf_f and not (rf_f in pd["content"].lower() or any(rf_f in str(x).lower() for x in pd["refs"])):
+                    continue
+                public_posts.append(pd)
 
-                unread = _consume_unread_in_tx(conn, eff_sid, max_chars=max_piggyback_chars, wrap_untrusted=True) if eff_sid else []
-                conn.execute("COMMIT;")
-            except Exception:
-                _safe_rollback(conn)
-                raise
-        finally:
-            conn.close()
+            unread = _consume_unread_in_tx(conn, eff_sid, max_chars=max_piggyback_chars, wrap_untrusted=True) if eff_sid else []
 
         out_b: Dict[str, Any] = {
             "ok": True,
@@ -1482,29 +1402,20 @@ def run_blackboard(
         tid_clean, _, tid_err = normalize_session_id(target_id or session_id, allow_new=False)
         if tid_err:
             return {"ok": False, "error_code": "ERR_INVALID_TARGET_ID", "error": tid_err}
-        conn = _open_mindboard_conn(eff_db)
-        try:
-            _begin_immediate(conn)
-            try:
-                s_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (tid_clean,)).fetchone()
-                cur_row = conn.execute("SELECT * FROM delivery_cursors WHERE session_id = ?;", (tid_clean,)).fetchone()
-                posts_out: List[Dict[str, Any]] = []
-                if include_posts:
-                    m_rows = conn.execute(
-                        "SELECT * FROM board_messages WHERE from_id = ? OR to_ids_json LIKE ? ORDER BY seq DESC LIMIT ?;",
-                        (tid_clean, f'%"{tid_clean}"%', eff_limit),
-                    ).fetchall()
-                    for mr in m_rows:
-                        t_list = _loads_list(mr["to_ids_json"])
-                        if str(mr["from_id"]) == tid_clean or tid_clean in t_list:
-                            posts_out.append(_msg_row_to_dict(mr, wrap_untrusted=True))
-                unread = _consume_unread_in_tx(conn, eff_sid, max_chars=max_piggyback_chars, wrap_untrusted=True) if eff_sid else []
-                conn.execute("COMMIT;")
-            except Exception:
-                _safe_rollback(conn)
-                raise
-        finally:
-            conn.close()
+        with _mindboard_tx(eff_db) as conn:
+            s_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (tid_clean,)).fetchone()
+            cur_row = conn.execute("SELECT * FROM delivery_cursors WHERE session_id = ?;", (tid_clean,)).fetchone()
+            posts_out: List[Dict[str, Any]] = []
+            if include_posts:
+                m_rows = conn.execute(
+                    "SELECT * FROM board_messages WHERE from_id = ? OR to_ids_json LIKE ? ORDER BY seq DESC LIMIT ?;",
+                    (tid_clean, f'%"{tid_clean}"%', eff_limit),
+                ).fetchall()
+                for mr in m_rows:
+                    t_list = _loads_list(mr["to_ids_json"])
+                    if str(mr["from_id"]) == tid_clean or tid_clean in t_list:
+                        posts_out.append(_msg_row_to_dict(mr, wrap_untrusted=True))
+            unread = _consume_unread_in_tx(conn, eff_sid, max_chars=max_piggyback_chars, wrap_untrusted=True) if eff_sid else []
 
         turns_payload: Optional[Dict[str, Any]] = None
         if turn_range is not None and callable(turn_reader):
@@ -1583,36 +1494,27 @@ def run_blackboard(
             return {"ok": False, "error_code": "ERR_INVALID_REPLY_SEQ", "error": "`reply_to_seq` must be an integer."}
 
     now = time.time()
-    conn = _open_mindboard_conn(eff_db)
-    try:
-        _begin_immediate(conn)
-        try:
-            cur = conn.execute(
-                """
-                INSERT INTO board_messages (
-                    from_id, to_ids_json, kind, content, refs_json, reader_prediction, reply_to_seq, source_trust, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
-                """,
-                (
-                    sender,
-                    json.dumps(clean_targets, ensure_ascii=False),
-                    eff_kind,
-                    clean_body,
-                    json.dumps(eff_refs, ensure_ascii=False),
-                    eff_rpred,
-                    eff_reply,
-                    eff_trust,
-                    now,
-                ),
-            )
-            new_seq = int(cur.lastrowid or 0)
-            unread = _consume_unread_in_tx(conn, sender, max_chars=max_piggyback_chars, wrap_untrusted=True) if sender != "human" else []
-            conn.execute("COMMIT;")
-        except Exception:
-            _safe_rollback(conn)
-            raise
-    finally:
-        conn.close()
+    with _mindboard_tx(eff_db) as conn:
+        cur = conn.execute(
+            """
+            INSERT INTO board_messages (
+                from_id, to_ids_json, kind, content, refs_json, reader_prediction, reply_to_seq, source_trust, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (
+                sender,
+                json.dumps(clean_targets, ensure_ascii=False),
+                eff_kind,
+                clean_body,
+                json.dumps(eff_refs, ensure_ascii=False),
+                eff_rpred,
+                eff_reply,
+                eff_trust,
+                now,
+            ),
+        )
+        new_seq = int(cur.lastrowid or 0)
+        unread = _consume_unread_in_tx(conn, sender, max_chars=max_piggyback_chars, wrap_untrusted=True) if sender != "human" else []
 
     refresh_mindboard_views(eff_db, session_id=None, force_overview=flush_views)
 
@@ -1684,14 +1586,12 @@ def collect_sideband_piggyback(
                 )
                 extra["suggested_session_id"] = sug
 
-    if not eff_db.is_file() and not eff_sid:
+    if not _db_exists_or_degraded(eff_db) and not eff_sid:
         return extra
 
     now = time.time()
-    conn = _open_mindboard_conn(eff_db)
-    try:
-        _begin_immediate(conn)
-        try:
+    with _mindboard_tx(eff_db) as conn:
+        if True:
             if eff_sid:
                 cur_row = conn.execute(
                     "SELECT last_dm_seq, recent_tools_json, peer_snapshot_sent FROM delivery_cursors WHERE session_id = ?;",
@@ -1788,12 +1688,6 @@ def collect_sideband_piggyback(
                             extra["_blackboard_bell"] = (
                                 f"当前有发给会话 [{preview_ids}] 的未读消息，请传入 `session_id`/`caller` 或调用 `blackboard` 查收。"
                             )
-            conn.execute("COMMIT;")
-        except Exception:
-            _safe_rollback(conn)
-            raise
-    finally:
-        conn.close()
 
     return extra
 
@@ -2067,248 +1961,6 @@ def _resolve_session_db_candidates(
     return primary, cands
 
 
-class _InMemoryMindboardFallback:
-    """Thread-safe in-memory session security & blackboard fallback mirroring the SQLite `sessions` schema."""
-
-    def __init__(self) -> None:
-        self._lock = threading.RLock()
-        self.sessions: Dict[str, Dict[str, Any]] = {}
-        self.board_messages: List[Dict[str, Any]] = []
-        self.delivery_cursors: Dict[str, Dict[str, Any]] = {}
-
-    def mint_and_register_session(
-        self,
-        *,
-        prefix: str = "sid",
-        custom_label: str = "",
-        default_cwd: str = "",
-        locked_roots: Optional[Sequence[Union[str, Path]]] = None,
-        lock_mode: str = "unlocked",
-        max_tier: str = _DEFAULT_MAX_TIER,
-        allow_native_shell: bool = True,
-        issued_by: str = "server_minted",
-        new_session_permission: str = "inherit",
-        guard: Optional[WorkspaceGuard] = None,
-        session_id: Optional[str] = None,
-    ) -> Dict[str, Any]:
-        clean_lm, _, clean_ib, clean_nsp = _validate_session_policy_enums(
-            lock_mode=lock_mode,
-            issued_by=issued_by,
-            new_session_permission=new_session_permission,
-        )
-        assert clean_lm is not None and clean_ib is not None and clean_nsp is not None
-        if clean_ib == "server_minted" and clean_nsp == "readonly" and max_tier is _DEFAULT_MAX_TIER:
-            eff_mt = "readonly"
-        else:
-            _, validated_mt, _, _ = _validate_session_policy_enums(max_tier=str(max_tier))
-            assert validated_mt is not None
-            eff_mt = validated_mt
-
-        norm_cwd, norm_roots = _normalize_and_normalize_pair(default_cwd, locked_roots, guard)
-        clean_pfx = re.sub(r"[^A-Za-z0-9_]", "", str(prefix or "sid").strip())[:16] or "sid"
-        clean_lbl = _redact(str(custom_label or "").strip(), guard)[:MAX_TITLE_CHARS]
-        now = time.time()
-        with self._lock:
-            if session_id is not None and str(session_id).strip() and str(session_id).strip().lower() != "new":
-                sid, _, err = normalize_session_id(session_id, allow_new=False)
-                if err:
-                    raise SessionPolicyError(err)
-            else:
-                sid = f"{clean_pfx}-{secrets.token_hex(3)}"
-                while sid in self.sessions:
-                    sid = f"{clean_pfx}-{secrets.token_hex(3)}"
-            rec: Dict[str, Any] = {
-                "session_id": sid,
-                "title": clean_lbl,
-                "initial_scope": "",
-                "current_scope": "",
-                "scope_history_json": "[]",
-                "status": "active",
-                "retention": "working",
-                "thought": "",
-                "associations": "",
-                "assumptions": "",
-                "open_questions_json": "[]",
-                "reader_prediction": "",
-                "skeleton": "",
-                "slots_json": "{}",
-                "refs_json": "[]",
-                "scope_locked": 0,
-                "rev": 0,
-                "created_at": now,
-                "updated_at": now,
-                "issued_by": clean_ib,
-                "custom_label": clean_lbl,
-                "default_cwd": norm_cwd,
-                "locked_roots_json": json.dumps(norm_roots, ensure_ascii=False),
-                "lock_mode": clean_lm,
-                "max_tier": eff_mt,
-                "allow_native_shell": 1 if bool(allow_native_shell) else 0,
-                "last_tool": "",
-                "last_target_path": "",
-            }
-            self.sessions[sid] = rec
-            return _session_row_to_summary_dict(rec)
-
-    def get_session_security_profile(self, session_id: str) -> Optional[Dict[str, Any]]:
-        sid, _, err = normalize_session_id(session_id, allow_new=False)
-        if err:
-            return None
-        with self._lock:
-            rec = self.sessions.get(sid)
-            if rec is None:
-                return None
-            return _session_row_to_security_profile(rec)
-
-    def update_session_lock_policy(
-        self,
-        session_id: str,
-        *,
-        custom_label: Optional[str] = None,
-        default_cwd: Optional[str] = None,
-        locked_roots: Optional[Sequence[Union[str, Path]]] = None,
-        lock_mode: Optional[str] = None,
-        max_tier: Optional[str] = None,
-        allow_native_shell: Optional[bool] = None,
-        guard: Optional[WorkspaceGuard] = None,
-    ) -> Dict[str, Any]:
-        sid, _, err = normalize_session_id(session_id, allow_new=False)
-        if err:
-            raise SessionPolicyError(err)
-        clean_lm, clean_mt, _, _ = _validate_session_policy_enums(lock_mode=lock_mode, max_tier=max_tier)
-        norm_cwd, norm_roots = _normalize_and_validate_session_paths(
-            default_cwd=default_cwd,
-            locked_roots=locked_roots,
-            guard=guard,
-        )
-        now = time.time()
-        with self._lock:
-            rec = self.sessions.get(sid)
-            if rec is None:
-                lbl_init = _redact(str(custom_label or "").strip(), guard)[:MAX_TITLE_CHARS] if custom_label is not None else ""
-                rec = {
-                    "session_id": sid,
-                    "title": lbl_init,
-                    "initial_scope": "",
-                    "current_scope": "",
-                    "scope_history_json": "[]",
-                    "status": "active",
-                    "retention": "working",
-                    "thought": "",
-                    "associations": "",
-                    "assumptions": "",
-                    "open_questions_json": "[]",
-                    "reader_prediction": "",
-                    "skeleton": "",
-                    "slots_json": "{}",
-                    "refs_json": "[]",
-                    "scope_locked": 0,
-                    "rev": 0,
-                    "created_at": now,
-                    "updated_at": now,
-                    "issued_by": "human_preset",
-                    "custom_label": lbl_init,
-                    "default_cwd": norm_cwd if norm_cwd is not None else "",
-                    "locked_roots_json": json.dumps(norm_roots if norm_roots is not None else [], ensure_ascii=False),
-                    "lock_mode": clean_lm if clean_lm is not None else "unlocked",
-                    "max_tier": clean_mt if clean_mt is not None else "inherit",
-                    "allow_native_shell": (1 if bool(allow_native_shell) else 0) if allow_native_shell is not None else 1,
-                    "last_tool": "",
-                    "last_target_path": "",
-                }
-                self.sessions[sid] = rec
-            else:
-                if custom_label is not None:
-                    clean_l = _redact(str(custom_label).strip(), guard)[:MAX_TITLE_CHARS]
-                    rec["custom_label"] = clean_l
-                    if not rec.get("title"):
-                        rec["title"] = clean_l
-                if norm_cwd is not None:
-                    rec["default_cwd"] = norm_cwd
-                if norm_roots is not None:
-                    rec["locked_roots_json"] = json.dumps(norm_roots, ensure_ascii=False)
-                if clean_lm is not None:
-                    rec["lock_mode"] = clean_lm
-                if clean_mt is not None:
-                    rec["max_tier"] = clean_mt
-                if allow_native_shell is not None:
-                    rec["allow_native_shell"] = 1 if bool(allow_native_shell) else 0
-                rec["updated_at"] = now
-            return _session_row_to_summary_dict(rec)
-
-    def record_session_tool_activity(
-        self,
-        session_id: str,
-        *,
-        tool_name: str = "",
-        target_path: str = "",
-        auto_anchor_cwd: bool = True,
-        guard: Optional[WorkspaceGuard] = None,
-    ) -> None:
-        sid, _, err = normalize_session_id(session_id, allow_new=False)
-        if err:
-            return
-        clean_tool = str(tool_name or "").strip()[:80]
-        clean_target = _redact(str(target_path or "").strip(), guard)[:500]
-        anchor_dir = _infer_auto_anchor_cwd(target_path, guard=guard) if auto_anchor_cwd else ""
-        now = time.time()
-        with self._lock:
-            rec = self.sessions.get(sid)
-            if rec is None:
-                self.sessions[sid] = {
-                    "session_id": sid,
-                    "title": "",
-                    "initial_scope": "",
-                    "current_scope": "",
-                    "scope_history_json": "[]",
-                    "status": "active",
-                    "retention": "working",
-                    "thought": "",
-                    "associations": "",
-                    "assumptions": "",
-                    "open_questions_json": "[]",
-                    "reader_prediction": "",
-                    "skeleton": "",
-                    "slots_json": "{}",
-                    "refs_json": "[]",
-                    "scope_locked": 0,
-                    "rev": 0,
-                    "created_at": now,
-                    "updated_at": now,
-                    "issued_by": "auto",
-                    "custom_label": "",
-                    "default_cwd": anchor_dir,
-                    "locked_roots_json": "[]",
-                    "lock_mode": "unlocked",
-                    "max_tier": "inherit",
-                    "allow_native_shell": 1,
-                    "last_tool": clean_tool,
-                    "last_target_path": clean_target,
-                }
-            else:
-                if clean_tool:
-                    rec["last_tool"] = clean_tool
-                if clean_target:
-                    rec["last_target_path"] = clean_target
-                if auto_anchor_cwd and anchor_dir and not str(rec.get("default_cwd") or "").strip():
-                    rec["default_cwd"] = anchor_dir
-                rec["updated_at"] = now
-
-    def get_mindboard_overview(self, *, max_sessions: int = 50, max_messages: int = 60) -> Dict[str, Any]:
-        with self._lock:
-            ordered = sorted(self.sessions.values(), key=lambda r: float(r.get("updated_at") or 0.0), reverse=True)
-            sess_out = [_session_row_to_summary_dict(r) for r in ordered[: max(1, int(max_sessions))]]
-            msgs_out = list(reversed(self.board_messages[-max(1, int(max_messages)) :]))
-        return {
-            "ok": True,
-            "generated_iso": _utc_iso(),
-            "sessions": sess_out,
-            "active_sessions": [s for s in sess_out if s.get("status") not in ("done", "archived")],
-            "messages": msgs_out,
-            "recent_tools_by_session": {},
-        }
-
-
 def _normalize_and_normalize_pair(
     default_cwd: str,
     locked_roots: Optional[Sequence[Union[str, Path]]],
@@ -2382,16 +2034,6 @@ def _infer_auto_anchor_cwd(target_path: str, *, guard: Optional[WorkspaceGuard] 
         return ""
 
 
-def _get_in_memory_fallback(db_path: Path) -> _InMemoryMindboardFallback:
-    key = os.path.normcase(str(db_path))
-    with _IN_MEMORY_FALLBACK_LOCK:
-        fb = _IN_MEMORY_FALLBACK_STORES.get(key)
-        if fb is None:
-            fb = _InMemoryMindboardFallback()
-            _IN_MEMORY_FALLBACK_STORES[key] = fb
-        return fb
-
-
 def mint_and_register_session(
     state_root: Optional[Union[Path, str]] = None,
     *,
@@ -2447,72 +2089,47 @@ def mint_and_register_session(
         db_path=db_path,
     )
 
-    try:
-        conn = _open_mindboard_conn(primary_db)
-    except sqlite3.Error:
-        return _get_in_memory_fallback(primary_db).mint_and_register_session(
-            prefix=prefix,
-            custom_label=custom_label,
-            default_cwd=default_cwd,
-            locked_roots=locked_roots,
-            lock_mode=lock_mode,
-            max_tier=max_tier,
-            allow_native_shell=allow_native_shell,
-            issued_by=issued_by,
-            new_session_permission=new_session_permission,
-            guard=guard,
-            session_id=session_id,
-        )
-
     now = time.time()
-    try:
-        _begin_immediate(conn)
-        try:
-            if explicit_sid:
-                sid = explicit_sid
-                exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-                if exists is not None:
-                    raise SessionPolicyError(f"Session `{sid}` already exists; use `update_session_lock_policy` to modify it.")
-            else:
+    with _mindboard_tx(primary_db) as conn:
+        if explicit_sid:
+            sid = explicit_sid
+            exists = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+            if exists is not None:
+                raise SessionPolicyError(f"Session `{sid}` already exists; use `update_session_lock_policy` to modify it.")
+        else:
+            sid = f"{clean_pfx}-{secrets.token_hex(3)}"
+            for _ in range(16):
+                dup = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+                if dup is None:
+                    break
                 sid = f"{clean_pfx}-{secrets.token_hex(3)}"
-                for _ in range(16):
-                    dup = conn.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-                    if dup is None:
-                        break
-                    sid = f"{clean_pfx}-{secrets.token_hex(3)}"
 
-            conn.execute(
-                """
-                INSERT INTO sessions (
-                    session_id, title, initial_scope, current_scope, scope_history_json,
-                    status, retention, thought, associations, assumptions,
-                    open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
-                    scope_locked, rev, created_at, updated_at,
-                    issued_by, custom_label, default_cwd, locked_roots_json,
-                    lock_mode, max_tier, allow_native_shell, last_tool, last_target_path
-                ) VALUES (?, ?, '', '', '[]', 'active', 'working', '', '', '', '[]', '', '', '{}', '[]', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '');
-                """,
-                (
-                    sid,
-                    clean_lbl,
-                    now,
-                    now,
-                    clean_ib,
-                    clean_lbl,
-                    norm_cwd,
-                    json.dumps(norm_roots, ensure_ascii=False),
-                    clean_lm,
-                    eff_max_tier,
-                    allow_shell_int,
-                ),
-            )
-            saved_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-            conn.execute("COMMIT;")
-        except Exception:
-            _safe_rollback(conn)
-            raise
-    finally:
-        conn.close()
+        conn.execute(
+            """
+            INSERT INTO sessions (
+                session_id, title, initial_scope, current_scope, scope_history_json,
+                status, retention, thought, associations, assumptions,
+                open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
+                scope_locked, rev, created_at, updated_at,
+                issued_by, custom_label, default_cwd, locked_roots_json,
+                lock_mode, max_tier, allow_native_shell, last_tool, last_target_path
+            ) VALUES (?, ?, '', '', '[]', 'active', 'working', '', '', '', '[]', '', '', '{}', '[]', 0, 0, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '');
+            """,
+            (
+                sid,
+                clean_lbl,
+                now,
+                now,
+                clean_ib,
+                clean_lbl,
+                norm_cwd,
+                json.dumps(norm_roots, ensure_ascii=False),
+                clean_lm,
+                eff_max_tier,
+                allow_shell_int,
+            ),
+        )
+        saved_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
 
     return _session_row_to_summary_dict(saved_row)
 
@@ -2534,7 +2151,7 @@ def get_session_security_profile(
     if sid_err:
         return None
 
-    primary_db, cands = _resolve_session_db_candidates(
+    _, cands = _resolve_session_db_candidates(
         state_root,
         workspace_root=workspace_root,
         guard=guard,
@@ -2542,29 +2159,16 @@ def get_session_security_profile(
         db_path=db_path,
     )
     for cand_db in cands:
-        mem_key = os.path.normcase(str(cand_db))
-        with _IN_MEMORY_FALLBACK_LOCK:
-            mem_fb = _IN_MEMORY_FALLBACK_STORES.get(mem_key)
-        if mem_fb is not None:
-            hit_mem = mem_fb.get_session_security_profile(sid)
-            if hit_mem is not None:
-                return hit_mem
-        if not cand_db.is_file():
+        if not _db_exists_or_degraded(cand_db):
             continue
         try:
-            conn = _open_mindboard_conn(cand_db)
-            try:
+            with _managed_mindboard_db(cand_db).read_conn() as conn:
                 row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-            finally:
-                conn.close()
             if row is not None:
                 return _session_row_to_security_profile(row)
         except sqlite3.Error:
             continue
 
-    mem_primary = _IN_MEMORY_FALLBACK_STORES.get(os.path.normcase(str(primary_db)))
-    if mem_primary is not None:
-        return mem_primary.get_session_security_profile(sid)
     return None
 
 
@@ -2609,14 +2213,11 @@ def update_session_lock_policy(
 
     target_dbs: List[Path] = []
     for cand_db in cands:
-        if not cand_db.is_file():
+        if not _db_exists_or_degraded(cand_db):
             continue
         try:
-            conn_chk = _open_mindboard_conn(cand_db)
-            try:
+            with _managed_mindboard_db(cand_db).read_conn() as conn_chk:
                 found = conn_chk.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-            finally:
-                conn_chk.close()
             if found is not None:
                 target_dbs.append(cand_db)
         except sqlite3.Error:
@@ -2628,93 +2229,70 @@ def update_session_lock_policy(
     latest_summary: Optional[Dict[str, Any]] = None
     now = time.time()
     for t_db in target_dbs:
-        try:
-            conn = _open_mindboard_conn(t_db)
-        except sqlite3.Error:
-            latest_summary = _get_in_memory_fallback(t_db).update_session_lock_policy(
-                sid,
-                custom_label=custom_label,
-                default_cwd=default_cwd,
-                locked_roots=locked_roots,
-                lock_mode=lock_mode,
-                max_tier=max_tier,
-                allow_native_shell=allow_native_shell,
-                guard=guard,
-            )
-            continue
-
-        try:
-            _begin_immediate(conn)
-            try:
-                existing = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-                if existing is None:
-                    init_lbl = _redact(str(custom_label or "").strip(), guard)[:MAX_TITLE_CHARS] if custom_label is not None else ""
-                    conn.execute(
-                        """
-                        INSERT INTO sessions (
-                            session_id, title, initial_scope, current_scope, scope_history_json,
-                            status, retention, thought, associations, assumptions,
-                            open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
-                            scope_locked, rev, created_at, updated_at,
-                            issued_by, custom_label, default_cwd, locked_roots_json,
-                            lock_mode, max_tier, allow_native_shell, last_tool, last_target_path
-                        ) VALUES (?, ?, '', '', '[]', 'active', 'working', '', '', '', '[]', '', '', '{}', '[]', 0, 0, ?, ?, 'human_preset', ?, ?, ?, ?, ?, ?, '', '');
-                        """,
-                        (
-                            sid,
-                            init_lbl,
-                            now,
-                            now,
-                            init_lbl,
-                            norm_cwd if norm_cwd is not None else "",
-                            json.dumps(norm_roots if norm_roots is not None else [], ensure_ascii=False),
-                            clean_lm if clean_lm is not None else "unlocked",
-                            clean_mt if clean_mt is not None else "inherit",
-                            (1 if bool(allow_native_shell) else 0) if allow_native_shell is not None else 1,
-                        ),
-                    )
-                else:
-                    cur_sec = _extract_session_security_fields(existing)
-                    eff_lbl = (
-                        _redact(str(custom_label).strip(), guard)[:MAX_TITLE_CHARS]
-                        if custom_label is not None
-                        else cur_sec["custom_label"]
-                    )
-                    cur_title = str(existing["title"] or "")
-                    eff_title = eff_lbl if (custom_label is not None and not cur_title) else cur_title
-                    eff_cwd = norm_cwd if norm_cwd is not None else cur_sec["default_cwd"]
-                    eff_roots = norm_roots if norm_roots is not None else cur_sec["locked_roots"]
-                    eff_lm = clean_lm if clean_lm is not None else cur_sec["lock_mode"]
-                    eff_mt = clean_mt if clean_mt is not None else cur_sec["max_tier"]
-                    eff_sh = (1 if bool(allow_native_shell) else 0) if allow_native_shell is not None else (1 if cur_sec["allow_native_shell"] else 0)
-                    conn.execute(
-                        """
-                        UPDATE sessions SET
-                            title = ?, custom_label = ?, default_cwd = ?, locked_roots_json = ?,
-                            lock_mode = ?, max_tier = ?, allow_native_shell = ?, updated_at = ?
-                        WHERE session_id = ?;
-                        """,
-                        (
-                            eff_title,
-                            eff_lbl,
-                            eff_cwd,
-                            json.dumps(eff_roots, ensure_ascii=False),
-                            eff_lm,
-                            eff_mt,
-                            eff_sh,
-                            now,
-                            sid,
-                        ),
-                    )
-                updated_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-                conn.execute("COMMIT;")
-                if latest_summary is None:
-                    latest_summary = _session_row_to_summary_dict(updated_row)
-            except Exception:
-                _safe_rollback(conn)
-                raise
-        finally:
-            conn.close()
+        with _mindboard_tx(t_db) as conn:
+            existing = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+            if existing is None:
+                init_lbl = _redact(str(custom_label or "").strip(), guard)[:MAX_TITLE_CHARS] if custom_label is not None else ""
+                conn.execute(
+                    """
+                    INSERT INTO sessions (
+                        session_id, title, initial_scope, current_scope, scope_history_json,
+                        status, retention, thought, associations, assumptions,
+                        open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
+                        scope_locked, rev, created_at, updated_at,
+                        issued_by, custom_label, default_cwd, locked_roots_json,
+                        lock_mode, max_tier, allow_native_shell, last_tool, last_target_path
+                    ) VALUES (?, ?, '', '', '[]', 'active', 'working', '', '', '', '[]', '', '', '{}', '[]', 0, 0, ?, ?, 'human_preset', ?, ?, ?, ?, ?, ?, '', '');
+                    """,
+                    (
+                        sid,
+                        init_lbl,
+                        now,
+                        now,
+                        init_lbl,
+                        norm_cwd if norm_cwd is not None else "",
+                        json.dumps(norm_roots if norm_roots is not None else [], ensure_ascii=False),
+                        clean_lm if clean_lm is not None else "unlocked",
+                        clean_mt if clean_mt is not None else "inherit",
+                        (1 if bool(allow_native_shell) else 0) if allow_native_shell is not None else 1,
+                    ),
+                )
+            else:
+                cur_sec = _extract_session_security_fields(existing)
+                eff_lbl = (
+                    _redact(str(custom_label).strip(), guard)[:MAX_TITLE_CHARS]
+                    if custom_label is not None
+                    else cur_sec["custom_label"]
+                )
+                cur_title = str(existing["title"] or "")
+                eff_title = eff_lbl if (custom_label is not None and not cur_title) else cur_title
+                eff_cwd = norm_cwd if norm_cwd is not None else cur_sec["default_cwd"]
+                eff_roots = norm_roots if norm_roots is not None else cur_sec["locked_roots"]
+                eff_lm = clean_lm if clean_lm is not None else cur_sec["lock_mode"]
+                eff_mt = clean_mt if clean_mt is not None else cur_sec["max_tier"]
+                eff_sh = (1 if bool(allow_native_shell) else 0) if allow_native_shell is not None else (1 if cur_sec["allow_native_shell"] else 0)
+                conn.execute(
+                    """
+                    UPDATE sessions SET
+                        title = ?, custom_label = ?, default_cwd = ?, locked_roots_json = ?,
+                        lock_mode = ?, max_tier = ?, allow_native_shell = ?, updated_at = ?
+                    WHERE session_id = ?;
+                    """,
+                    (
+                        eff_title,
+                        eff_lbl,
+                        eff_cwd,
+                        json.dumps(eff_roots, ensure_ascii=False),
+                        eff_lm,
+                        eff_mt,
+                        eff_sh,
+                        now,
+                        sid,
+                    ),
+                )
+            updated_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+            if latest_summary is None:
+                latest_summary = _session_row_to_summary_dict(updated_row)
 
     assert latest_summary is not None
     return latest_summary
@@ -2755,73 +2333,50 @@ def record_session_tool_activity(
 
     target_db = primary_db
     for cand_db in cands:
-        if not cand_db.is_file():
+        if not _db_exists_or_degraded(cand_db):
             continue
         try:
-            conn_chk = _open_mindboard_conn(cand_db)
-            try:
+            with _managed_mindboard_db(cand_db).read_conn() as conn_chk:
                 found = conn_chk.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-            finally:
-                conn_chk.close()
             if found is not None:
                 target_db = cand_db
                 break
         except sqlite3.Error:
             continue
 
-    try:
-        conn = _open_mindboard_conn(target_db)
-    except sqlite3.Error:
-        _get_in_memory_fallback(target_db).record_session_tool_activity(
-            sid,
-            tool_name=tool_name,
-            target_path=target_path,
-            auto_anchor_cwd=auto_anchor_cwd,
-            guard=guard,
-        )
-        return
-
     now = time.time()
-    try:
-        _begin_immediate(conn)
-        try:
-            existing = conn.execute(
-                "SELECT default_cwd, last_tool, last_target_path FROM sessions WHERE session_id = ?;",
-                (sid,),
-            ).fetchone()
-            if existing is None:
-                conn.execute(
-                    """
-                    INSERT INTO sessions (
-                        session_id, title, initial_scope, current_scope, scope_history_json,
-                        status, retention, thought, associations, assumptions,
-                        open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
-                        scope_locked, rev, created_at, updated_at,
-                        issued_by, custom_label, default_cwd, locked_roots_json,
-                        lock_mode, max_tier, allow_native_shell, last_tool, last_target_path
-                    ) VALUES (?, '', '', '', '[]', 'active', 'working', '', '', '', '[]', '', '', '{}', '[]', 0, 0, ?, ?, 'auto', '', ?, '[]', 'unlocked', 'inherit', 1, ?, ?);
-                    """,
-                    (sid, now, now, anchor_dir, clean_tool, clean_target),
-                )
-            else:
-                cur_dcwd = str(existing["default_cwd"] or "").strip()
-                eff_dcwd = anchor_dir if (auto_anchor_cwd and anchor_dir and not cur_dcwd) else cur_dcwd
-                eff_tool = clean_tool if clean_tool else str(existing["last_tool"] or "")
-                eff_target = clean_target if clean_target else str(existing["last_target_path"] or "")
-                conn.execute(
-                    """
-                    UPDATE sessions SET
-                        default_cwd = ?, last_tool = ?, last_target_path = ?, updated_at = ?
-                    WHERE session_id = ?;
-                    """,
-                    (eff_dcwd, eff_tool, eff_target, now, sid),
-                )
-            conn.execute("COMMIT;")
-        except Exception:
-            _safe_rollback(conn)
-            raise
-    finally:
-        conn.close()
+    with _mindboard_tx(target_db) as conn:
+        existing = conn.execute(
+            "SELECT default_cwd, last_tool, last_target_path FROM sessions WHERE session_id = ?;",
+            (sid,),
+        ).fetchone()
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, title, initial_scope, current_scope, scope_history_json,
+                    status, retention, thought, associations, assumptions,
+                    open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
+                    scope_locked, rev, created_at, updated_at,
+                    issued_by, custom_label, default_cwd, locked_roots_json,
+                    lock_mode, max_tier, allow_native_shell, last_tool, last_target_path
+                ) VALUES (?, '', '', '', '[]', 'active', 'working', '', '', '', '[]', '', '', '{}', '[]', 0, 0, ?, ?, 'auto', '', ?, '[]', 'unlocked', 'inherit', 1, ?, ?);
+                """,
+                (sid, now, now, anchor_dir, clean_tool, clean_target),
+            )
+        else:
+            cur_dcwd = str(existing["default_cwd"] or "").strip()
+            eff_dcwd = anchor_dir if (auto_anchor_cwd and anchor_dir and not cur_dcwd) else cur_dcwd
+            eff_tool = clean_tool if clean_tool else str(existing["last_tool"] or "")
+            eff_target = clean_target if clean_target else str(existing["last_target_path"] or "")
+            conn.execute(
+                """
+                UPDATE sessions SET
+                    default_cwd = ?, last_tool = ?, last_target_path = ?, updated_at = ?
+                WHERE session_id = ?;
+                """,
+                (eff_dcwd, eff_tool, eff_target, now, sid),
+            )
 
 
 def get_mindboard_overview(
@@ -2857,19 +2412,15 @@ def get_mindboard_overview(
         elif workspace_root is None and guard is None and db_path is None:
             scan_dbs.append(c_db)
 
+    degraded = any(is_shared_memory_fallback_active(s_db) for s_db in scan_dbs)
     for idx_db, s_db in enumerate(scan_dbs):
-        mem_fb = _IN_MEMORY_FALLBACK_STORES.get(os.path.normcase(str(s_db)))
-        if mem_fb is not None:
-            mem_ov = mem_fb.get_mindboard_overview(max_sessions=max_sessions, max_messages=max_messages)
-            for ms in mem_ov.get("sessions", []):
-                ms_id = str(ms.get("session_id") or "")
-                if ms_id and ms_id not in sessions_by_id:
-                    sessions_by_id[ms_id] = ms
-        if not s_db.is_file():
+        if not _db_exists_or_degraded(s_db):
             continue
         try:
-            conn = _open_mindboard_conn(s_db)
-            try:
+            mgr = _managed_mindboard_db(s_db)
+            with mgr.read_conn() as conn:
+                if mgr.degraded_in_memory:
+                    degraded = True
                 s_rows = conn.execute(
                     "SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?;",
                     (int(max_sessions),),
@@ -2882,8 +2433,6 @@ def get_mindboard_overview(
                     if idx_db == 0
                     else []
                 )
-            finally:
-                conn.close()
         except sqlite3.Error:
             continue
 
@@ -2920,6 +2469,7 @@ def get_mindboard_overview(
         "ok": True,
         "generated_iso": _utc_iso(),
         "db_path": str(primary_db),
+        "degraded_in_memory": degraded,
         "sessions": ordered_sessions,
         "active_sessions": [s for s in ordered_sessions if s.get("status") not in ("done", "archived")],
         "messages": messages_out,
@@ -2930,15 +2480,12 @@ def get_mindboard_overview(
 def export_mindboard_snapshot(db_path: Path, *, max_sessions: int = 50, max_messages: int = 60) -> Dict[str, Any]:
     """Export compact JSON snapshot of `sessions` and `board_messages` for cross-node view mirroring."""
     eff_db = Path(db_path).expanduser().resolve()
-    if not eff_db.is_file():
+    if not _db_exists_or_degraded(eff_db):
         return {"ok": True, "sessions": [], "messages": [], "cursors": {}}
-    conn = _open_mindboard_conn(eff_db)
-    try:
+    with _managed_mindboard_db(eff_db).read_conn() as conn:
         s_rows = conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT ?;", (int(max_sessions),)).fetchall()
         m_rows = conn.execute("SELECT * FROM board_messages ORDER BY seq DESC LIMIT ?;", (int(max_messages),)).fetchall()
         c_rows = conn.execute("SELECT session_id, recent_tools_json, last_seen_at FROM delivery_cursors ORDER BY last_seen_at DESC LIMIT 100;").fetchall()
-    finally:
-        conn.close()
 
     sessions_list: List[Dict[str, Any]] = [_session_row_to_full_dict(r, include_scope_history=True) for r in s_rows]
     seen_sids = {str(s.get("session_id") or "") for s in sessions_list}
@@ -3035,7 +2582,6 @@ __all__ = [
     "SESSION_LOCK_MODES",
     "SESSION_MAX_TIERS",
     "SessionPolicyError",
-    "_InMemoryMindboardFallback",
     "_session_row_to_summary_dict",
     "attach_sideband_fields_to_result",
     "collect_sideband_piggyback",
