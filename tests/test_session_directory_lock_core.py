@@ -30,8 +30,7 @@ from cosmos_mcp.core.guard import (
     session_confinement_scope,
 )
 from cosmos_mcp.core.mindboard import (
-     SessionPolicyError,
-    _InMemoryMindboardFallback,
+    SessionPolicyError,
     export_mindboard_snapshot,
     get_mindboard_overview,
     get_session_security_profile,
@@ -171,25 +170,85 @@ def test_legacy_sqlite_alter_table_migration_and_in_memory_fallback(tmp_path: Pa
     assert prof["last_tool"] == ""
     assert prof["last_target_path"] == ""
 
-    # Verify `_InMemoryMindboardFallback` parity
-    mem = _InMemoryMindboardFallback()
-    minted = mem.mint_and_register_session(
+    # Verify diskless fallback parity via public APIs when target SQLite path is unopenable
+    # (decoupled from `_InMemoryMindboardFallback`, which Wave 1 D2 replaces with shared-memory SQLite).
+    unopenable_db = tmp_path / "unopenable_db_dir_fault" / "mindboard.sqlite3"
+    unopenable_db.mkdir(parents=True, exist_ok=True)
+    outside_fault_dir = tmp_path / "outside_fault"
+    outside_fault_dir.mkdir(parents=True, exist_ok=True)
+    fb_guard = WorkspaceGuard(
+        tier="L3",
+        workspace_roots=[ws_dir],
+        restrict_to_workspace=True,
+        state_root=st_root,
+        enable_sandbox_hook=False,
+    )
+
+    minted = mint_and_register_session(
+        st_root,
         custom_label="Mem Win",
         locked_roots=[ws_dir],
         lock_mode="write_fence",
         new_session_permission="readonly",
+        guard=fb_guard,
+        db_path=unopenable_db,
     )
     msid = minted["session_id"]
     assert re.fullmatch(r"sid-[0-9a-f]{6}", msid)
     assert minted["max_tier"] == "readonly"
     assert minted["lock_mode"] == "write_fence"
-    mem.record_session_tool_activity(msid, tool_name="read_file", target_path=str(ws_dir / "x.py"))
-    mprof = mem.get_session_security_profile(msid)
+    assert minted["locked_roots"] == [str(canonical_realpath(ws_dir))]
+
+    record_session_tool_activity(
+        st_root,
+        msid,
+        tool_name="read_file",
+        target_path=str(ws_dir / "x.py"),
+        guard=fb_guard,
+        db_path=unopenable_db,
+    )
+    mprof = get_session_security_profile(st_root, msid, guard=fb_guard, db_path=unopenable_db)
     assert mprof is not None
     assert mprof["last_tool"] == "read_file"
     assert mprof["default_cwd"] == str(canonical_realpath(ws_dir))
-    mem_ov = mem.get_mindboard_overview()
-    assert any(s["session_id"] == msid for s in mem_ov["sessions"])
+    assert mprof["lock_mode"] == "write_fence"
+    assert mprof["max_tier"] == "readonly"
+
+    upd_fb = update_session_lock_policy(
+        st_root,
+        msid,
+        custom_label="Mem Jailed",
+        lock_mode="full_jail",
+        max_tier="inherit",
+        allow_native_shell=False,
+        guard=fb_guard,
+        db_path=unopenable_db,
+    )
+    assert upd_fb["custom_label"] == "Mem Jailed"
+    assert upd_fb["lock_mode"] == "full_jail"
+    assert upd_fb["max_tier"] == "inherit"
+    assert upd_fb["allow_native_shell"] is False
+
+    mprof_after = get_session_security_profile(st_root, msid, guard=fb_guard, db_path=unopenable_db)
+    assert mprof_after is not None
+    assert mprof_after["lock_mode"] == "full_jail"
+    assert mprof_after["max_tier"] == "inherit"
+    assert mprof_after["allow_native_shell"] is False
+
+    with pytest.raises(SessionPolicyError):
+        update_session_lock_policy(
+            st_root,
+            msid,
+            locked_roots=[outside_fault_dir],
+            lock_mode="write_fence",
+            guard=fb_guard,
+            db_path=unopenable_db,
+        )
+
+    mem_ov = get_mindboard_overview(st_root, guard=fb_guard, db_path=unopenable_db)
+    matched_ov = [s for s in mem_ov["sessions"] if s["session_id"] == msid]
+    assert len(matched_ov) == 1
+    assert matched_ov[0]["lock_mode"] == "full_jail"
 
 
 def test_mint_crud_readonly_anti_bypass_intersection_and_non_think_overview(

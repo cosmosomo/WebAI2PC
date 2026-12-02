@@ -1,26 +1,28 @@
 """Wave 1 Track D Regression Suite: `open_page="auth"`, Secrecy UI Wiring, Docs & Screenshot Redaction."""
 from __future__ import annotations
 
-import json
 from pathlib import Path
 import re
-import shutil
 import struct
-import subprocess
 import sys
 from typing import Dict, List
 
+import httpx
 import pytest
 from PIL import Image
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
+TESTS_ROOT = Path(__file__).resolve().parent
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
+if str(TESTS_ROOT) not in sys.path:
+    sys.path.insert(0, str(TESTS_ROOT))
 
 from cosmos_mcp.core import tutorials_catalog  # noqa: E402
-
-CREATE_NO_WINDOW = 0x08000000 if sys.platform == "win32" else 0
+from cosmos_mcp.core.fs_tx import atomic_write_json  # noqa: E402
+from _harnesses import StudioCsrfTestClient  # noqa: E402
+from _studio_driver import LiveStudioServer, SharedBrowserEngine, StudioPageDriver  # noqa: E402
 
 
 def test_open_page_auth_and_appearance_catalog_and_guides_aligned() -> None:
@@ -95,19 +97,26 @@ def test_tutorials_html_anti_share_visible_and_studio_v2_labels() -> None:
         assert legacy_tab not in tut_html, f"Found stale Studio 1.0 label {legacy_tab!r} in tutorials.html"
 
 
-def test_security_uninstall_js_selectors_bilingual_copy_guard_and_state_paths() -> None:
-    """Verify `security-uninstall.js` binds real `index.html` IDs, decorates ZH/EN prompts, and drops `.undo_history`."""
-    js_path = REPO_ROOT / "src/cosmos_mcp/studio/static/security-uninstall.js"
-    js_src = js_path.read_text(encoding="utf-8")
+def test_studio_endpoint_secret_api_and_static_bundle_path_hygiene(
+    inproc_studio_client: StudioCsrfTestClient,
+) -> None:
+    """Verify Studio HTML/API endpoint-secret controls & static bundle path hygiene without file-level JS coupling."""
+    static_dir = REPO_ROOT / "src" / "cosmos_mcp" / "studio" / "static"
+    js_files = sorted(static_dir.glob("*.js"))
+    assert js_files, "Expected Studio static JS assets under studio/static/"
+    combined_js = "\n".join(p.read_text(encoding="utf-8") for p in js_files)
 
-    assert ".undo_history" not in js_src
-    assert "<state_root>/history" in js_src
-    assert "<state_root>/trash" in js_src
-    assert "更换私密地址" not in js_src
-    assert "开启 / 更换路径" in js_src
-    assert "cmcp_*" in js_src
+    assert ".undo_history" not in combined_js
+    assert "更换私密地址" not in combined_js
+    assert "<state_root>/history" in combined_js
+    assert "<state_root>/trash" in combined_js
+    assert "开启 / 更换路径" in combined_js
+    assert "cmcp_*" in combined_js
 
-    for real_id in (
+    r_root = inproc_studio_client.get("/")
+    assert r_root.status_code == 200
+    root_html = r_root.text
+    for control_id in (
         "gw-endpoint-secret-status-pill",
         "auth-endpoint-secret-pill",
         "gw-rotate-endpoint-secret-btn",
@@ -115,148 +124,223 @@ def test_security_uninstall_js_selectors_bilingual_copy_guard_and_state_paths() 
         "gw-disable-endpoint-secret-btn",
         "auth-disable-endpoint-secret-btn",
     ):
-        assert real_id in js_src, f"Missing index.html element ID {real_id!r} in security-uninstall.js"
+        assert control_id in root_html, f"Missing Studio endpoint-secret DOM hook {control_id!r} in rendered `/`"
 
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("node binary not installed")
-
-    harness = r"""
-const fs = require("fs");
-const vm = require("vm");
-
-const jsCode = fs.readFileSync(process.argv[1], "utf8");
-
-function makeEl(id, tag = "DIV", text = "") {
-  const attrs = {};
-  const listeners = {};
-  return {
-    id,
-    tagName: tag,
-    textContent: text,
-    className: "",
-    disabled: false,
-    style: { display: "" },
-    children: [],
-    firstChild: null,
-    parentElement: null,
-    setAttribute(k, v) { attrs[k] = String(v); },
-    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? attrs[k] : null; },
-    removeAttribute(k) { delete attrs[k]; },
-    hasAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k); },
-    addEventListener(ev, fn) { (listeners[ev] = listeners[ev] || []).push(fn); },
-    insertBefore(child) { this.children.unshift(child); this.firstChild = child; els[child.id] = child; },
-    appendChild(child) { this.children.push(child); els[child.id] = child; },
-    _listeners: listeners,
-  };
-}
-
-const els = {
-  "studio-boot-data": makeEl("studio-boot-data", "SCRIPT", JSON.stringify({
-    csrf_token: "csrf_test_123",
-    connection: {
-      endpoint_secret_enabled: true,
-      endpoint_secret_masked: "ab12••••yz90",
-      plaintext_password_wiped: true,
-    }
-  })),
-  "gw-endpoint-secret-status-pill": makeEl("gw-endpoint-secret-status-pill", "SPAN"),
-  "auth-endpoint-secret-pill": makeEl("auth-endpoint-secret-pill", "SPAN"),
-  "gw-rotate-endpoint-secret-btn": makeEl("gw-rotate-endpoint-secret-btn", "BUTTON"),
-  "auth-rotate-endpoint-secret-btn": makeEl("auth-rotate-endpoint-secret-btn", "BUTTON"),
-  "gw-disable-endpoint-secret-btn": makeEl("gw-disable-endpoint-secret-btn", "BUTTON", "关闭并恢复 /mcp"),
-  "auth-disable-endpoint-secret-btn": makeEl("auth-disable-endpoint-secret-btn", "BUTTON", "关闭并恢复 /mcp"),
-  "auth-wipe-plaintext-pw-btn": makeEl("auth-wipe-plaintext-pw-btn", "BUTTON"),
-};
-const tutMain = makeEl("tut-modules-container", "MAIN");
-
-let lastCopied = "";
-const nav = {
-  clipboard: {
-    writeText(txt) { lastCopied = String(txt); return Promise.resolve(); }
-  }
-};
-const doc = {
-  readyState: "complete",
-  getElementById(id) { return els[id] || null; },
-  querySelector(sel) {
-    if (sel === ".tut-main") return tutMain;
-    return null;
-  },
-  createElement(tag) { return makeEl("", tag.toUpperCase()); },
-  execCommand() { return true; },
-};
-
-vm.runInNewContext(jsCode, {
-  window: {},
-  document: doc,
-  navigator: nav,
-  fetch: () => Promise.resolve({ ok: false }),
-  Promise,
-  JSON,
-  Object,
-  String,
-  Boolean,
-  setTimeout: () => 0,
-  clearTimeout: () => {},
-});
-
-nav.clipboard.writeText("插件名称：WebAI2PC\nMCP 地址：https://demo.srv.us/mcp");
-const copiedZh = lastCopied;
-nav.clipboard.writeText(copiedZh);
-const copiedZhTwice = lastCopied;
-
-nav.clipboard.writeText("Plugin Name: WebAI2PC\nMCP URL: https://demo.srv.us/mcp");
-const copiedEn = lastCopied;
-nav.clipboard.writeText(copiedEn);
-const copiedEnTwice = lastCopied;
-
-console.log(JSON.stringify({
-  copiedZh,
-  copiedZhIdempotent: copiedZh === copiedZhTwice,
-  copiedEn,
-  copiedEnIdempotent: copiedEn === copiedEnTwice,
-  gwPillText: els["gw-endpoint-secret-status-pill"].textContent,
-  authPillText: els["auth-endpoint-secret-pill"].textContent,
-  gwPillClass: els["gw-endpoint-secret-status-pill"].className,
-  gwRotText: els["gw-rotate-endpoint-secret-btn"].textContent,
-  authRotText: els["auth-rotate-endpoint-secret-btn"].textContent,
-  gwDisDisplay: els["gw-disable-endpoint-secret-btn"].style.display,
-  authDisDisplay: els["auth-disable-endpoint-secret-btn"].style.display,
-  tutStripText: els["tut-anti-share-strip"] ? els["tut-anti-share-strip"].textContent : "",
-}));
-"""
-    proc = subprocess.run(
-        [node_bin, "-e", harness, str(js_path)],
-        stdin=subprocess.DEVNULL,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        timeout=15,
-        check=True,
-        creationflags=CREATE_NO_WINDOW,
+    r_rot = inproc_studio_client.post(
+        "/api/studio/connection",
+        json={"action": "rotate_endpoint_secret", "revoke_sessions": False},
     )
-    out: Dict[str, object] = json.loads(proc.stdout.strip())
-    assert out["copiedZhIdempotent"] is True
-    assert out["copiedEnIdempotent"] is True
-    assert "安全提醒：" in str(out["copiedZh"])
-    assert "开启 / 更换路径" in str(out["copiedZh"])
-    assert "鉴权与凭据" in str(out["copiedZh"])
-    assert "cmcp_*" in str(out["copiedZh"])
-    assert "Security Reminder:" in str(out["copiedEn"])
-    assert "Enable / Rotate Path" in str(out["copiedEn"])
-    assert "Auth & Credentials" in str(out["copiedEn"])
-    assert "cmcp_*" in str(out["copiedEn"])
+    assert r_rot.status_code == 200, r_rot.text
+    rot_conn = r_rot.json()["connection"]
+    assert rot_conn["endpoint_secret_enabled"] is True
+    assert "••••" in str(rot_conn["endpoint_secret_masked"])
 
-    assert out["gwPillText"] == "已开启（/u/ab12••••yz90/mcp）"
-    assert out["authPillText"] == "已开启（/u/ab12••••yz90/mcp）"
-    assert out["gwPillClass"] == "tag tag-ok"
-    assert out["gwRotText"] == "开启 / 更换路径"
-    assert out["authRotText"] == "开启 / 更换路径"
-    assert out["gwDisDisplay"] == "inline-flex"
-    assert out["authDisDisplay"] == "inline-flex"
-    assert "开启 / 更换路径" in str(out["tutStripText"])
-    assert "cmcp_*" in str(out["tutStripText"])
+    r_dis = inproc_studio_client.post(
+        "/api/studio/connection",
+        json={"action": "disable_endpoint_secret"},
+    )
+    assert r_dis.status_code == 200, r_dis.text
+    assert r_dis.json()["connection"]["endpoint_secret_enabled"] is False
+
+
+@pytest.mark.browser
+def test_studio_and_tutorials_anti_share_copy_guard_and_secrecy_pills_browser(
+    tmp_path: Path,
+    shared_browser_engine: SharedBrowserEngine,
+) -> None:
+    """Verify real `/` and `/tutorials` copy flows append ZH/EN anti-share warnings idempotently via `StudioPageDriver`."""
+    state_dir = tmp_path / "state_w1d_browser"
+    ws_dir = tmp_path / "ws_w1d_browser"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    (state_dir / "state").mkdir(parents=True, exist_ok=True)
+    atomic_write_json(
+        state_dir / "state" / "daemon_status.json",
+        {
+            "status": "running",
+            "supervisor_pid": 43210,
+            "gateways": {
+                "instant": {
+                    "enabled": True,
+                    "submode": "public_gateway",
+                    "effective_mode": "srv_us",
+                    "phase": "ready",
+                    "tunnel_ready": True,
+                    "public_url": "https://w1d-copy-guard.srv.us",
+                    "last_error": "",
+                }
+            },
+        },
+    )
+
+    shared_pid = shared_browser_engine.pid
+    with LiveStudioServer(state_dir, ws_dir, tunnel_mode="public_gateway", thread_prefix="w1d-sec-ui") as srv:
+        # 1) Studio `/` console: ZH/EN 1-click prompt anti-share warning, idempotent 2nd copy, and live `/u/<secret>` pill sync
+        with StudioPageDriver(srv.base_url, shared_engine=shared_browser_engine) as driver:
+            assert shared_browser_engine.pid == shared_pid
+            driver.trigger_poll()
+            driver.select_host_scene("chatgpt")
+            driver.wait_until(
+                "() => { const b = document.getElementById('copy-chatgpt-assist-full-btn'); return Boolean(b && !b.disabled); }",
+                description="ChatGPT 1-click button enabled on `/`",
+            )
+
+            # ZH copy + idempotency check
+            driver.evaluate(
+                """() => {
+                    window.__copiedHistory = [];
+                    document.getElementById('copy-chatgpt-assist-full-btn').click();
+                }"""
+            )
+            driver.wait_until(
+                "() => (window.__copiedHistory || []).length >= 1",
+                description="ZH prompt copied on `/`",
+            )
+            copied_zh = str(driver.get_runtime_diagnostics()["copiedHistory"][-1])
+            assert "插件名称：WebAI2PC" in copied_zh
+            assert "MCP 地址：https://w1d-copy-guard.srv.us/mcp" in copied_zh
+            assert "安全提醒：" in copied_zh
+            assert "开启 / 更换路径" in copied_zh
+            assert "鉴权与凭据" in copied_zh
+            assert "cmcp_*" in copied_zh
+
+            driver.evaluate(
+                "(alreadyDecorated) => navigator.clipboard.writeText(alreadyDecorated)",
+                copied_zh,
+            )
+            copied_zh_twice = str(driver.get_runtime_diagnostics()["copiedHistory"][-1])
+            assert copied_zh_twice == copied_zh
+            assert copied_zh_twice.count("安全提醒：") == 1
+
+            # EN copy + idempotency check
+            driver.evaluate(
+                """() => {
+                    window.__copiedHistory = [];
+                    if (window.WebAI2PCI18n && typeof window.WebAI2PCI18n.setLang === 'function') {
+                        window.WebAI2PCI18n.setLang('en');
+                    }
+                    document.getElementById('copy-chatgpt-assist-full-btn').click();
+                }"""
+            )
+            driver.wait_until(
+                "() => (window.__copiedHistory || []).length >= 1",
+                description="EN prompt copied on `/`",
+            )
+            copied_en = str(driver.get_runtime_diagnostics()["copiedHistory"][-1])
+            assert "Plugin Name: WebAI2PC" in copied_en
+            assert "MCP URL: https://w1d-copy-guard.srv.us/mcp" in copied_en
+            assert "Security Reminder:" in copied_en
+            assert "Enable / Rotate Path" in copied_en
+            assert "Auth & Credentials" in copied_en
+            assert "cmcp_*" in copied_en
+
+            driver.evaluate(
+                "(alreadyDecorated) => navigator.clipboard.writeText(alreadyDecorated)",
+                copied_en,
+            )
+            copied_en_twice = str(driver.get_runtime_diagnostics()["copiedHistory"][-1])
+            assert copied_en_twice == copied_en
+            assert copied_en_twice.count("Security Reminder:") == 1
+
+            # Switch back to ZH, rotate endpoint secret, and verify live pill + button states on `/`
+            driver.evaluate(
+                """() => {
+                    if (window.WebAI2PCI18n && typeof window.WebAI2PCI18n.setLang === 'function') {
+                        window.WebAI2PCI18n.setLang('zh');
+                    }
+                }"""
+            )
+            with httpx.Client(base_url=srv.base_url, trust_env=False, timeout=5.0) as api_client:
+                csrf_tok = api_client.get("/api/studio/state").json()["csrf_token"]
+                r_rot = api_client.post(
+                    "/api/studio/connection",
+                    headers={"X-Studio-Csrf": csrf_tok},
+                    json={"action": "rotate_endpoint_secret", "revoke_sessions": False},
+                )
+                assert r_rot.status_code == 200
+                masked_tok = str(r_rot.json()["connection"]["endpoint_secret_masked"])
+
+            driver.trigger_poll()
+            pill_state = driver.wait_until(
+                """(expectedSubstr) => {
+                    const gwPill = document.getElementById('gw-endpoint-secret-status-pill');
+                    const authPill = document.getElementById('auth-endpoint-secret-pill');
+                    const gwRot = document.getElementById('gw-rotate-endpoint-secret-btn');
+                    const authRot = document.getElementById('auth-rotate-endpoint-secret-btn');
+                    const gwDis = document.getElementById('gw-disable-endpoint-secret-btn');
+                    const authDis = document.getElementById('auth-disable-endpoint-secret-btn');
+                    if (!gwPill || !authPill || !gwRot || !authRot || !gwDis || !authDis) return false;
+                    if (!(gwPill.textContent || '').includes(expectedSubstr)) return false;
+                    if (!(authPill.textContent || '').includes(expectedSubstr)) return false;
+                    return {
+                        gwPillText: gwPill.textContent.trim(),
+                        authPillText: authPill.textContent.trim(),
+                        gwPillOk: gwPill.classList.contains('tag-ok'),
+                        gwRotText: gwRot.textContent.trim(),
+                        authRotText: authRot.textContent.trim(),
+                        gwDisVisible: getComputedStyle(gwDis).display !== 'none',
+                        authDisVisible: getComputedStyle(authDis).display !== 'none',
+                    };
+                }""",
+                arg=f"/u/{masked_tok}/mcp",
+                description="endpoint secret pills updated live on `/`",
+            )
+            assert pill_state["gwPillOk"] is True
+            assert pill_state["gwRotText"] == "开启 / 更换路径"
+            assert pill_state["authRotText"] == "开启 / 更换路径"
+            assert pill_state["gwDisVisible"] is True
+            assert pill_state["authDisVisible"] is True
+            assert driver.get_runtime_diagnostics()["jsErrors"] == []
+
+        # 2) Interactive `/tutorials` page in a fresh isolated context sharing the same Chromium process
+        with StudioPageDriver(f"{srv.base_url}/tutorials", shared_engine=shared_browser_engine) as tut_drv:
+            assert shared_browser_engine.pid == shared_pid
+            assert tut_drv.get_runtime_diagnostics()["copiedHistory"] == []
+
+            strip_meta = tut_drv.wait_until(
+                """() => {
+                    const strip = document.getElementById('tut-anti-share-strip');
+                    const copyBtn = document.querySelector('[data-copy-chatgpt-assist="mcp"]');
+                    if (!strip || !copyBtn || copyBtn.disabled) return false;
+                    const cs = getComputedStyle(strip);
+                    if (cs.display === 'none' || cs.visibility === 'hidden') return false;
+                    return { stripText: strip.textContent.trim() };
+                }""",
+                description="Tutorials anti-share strip visible and live 1-click button enabled",
+            )
+            assert "开启 / 更换路径" in strip_meta["stripText"]
+            assert "cmcp_*" in strip_meta["stripText"]
+
+            tut_drv.evaluate(
+                """() => {
+                    window.__copiedHistory = [];
+                    document.querySelector('[data-copy-chatgpt-assist="mcp"]').click();
+                }"""
+            )
+            tut_drv.wait_until(
+                "() => (window.__copiedHistory || []).length >= 1",
+                description="1-click prompt copied on `/tutorials`",
+            )
+            tut_copied = str(tut_drv.get_runtime_diagnostics()["copiedHistory"][-1])
+            assert "插件名称：WebAI2PC" in tut_copied
+            assert "/u/" in tut_copied and "/mcp" in tut_copied
+            assert "安全提醒：" in tut_copied
+            assert "开启 / 更换路径" in tut_copied
+            assert "鉴权与凭据" in tut_copied
+            assert "cmcp_*" in tut_copied
+
+            tut_drv.evaluate(
+                "(alreadyDecorated) => navigator.clipboard.writeText(alreadyDecorated)",
+                tut_copied,
+            )
+            tut_copied_twice = str(tut_drv.get_runtime_diagnostics()["copiedHistory"][-1])
+            assert tut_copied_twice == tut_copied
+            assert tut_copied_twice.count("安全提醒：") == 1
+            assert tut_drv.get_runtime_diagnostics()["jsErrors"] == []
+
+        # 3) Backward-compatible `with StudioPageDriver(srv.base_url) as drv:` smoke check
+        with StudioPageDriver(srv.base_url) as compat_drv:
+            assert compat_drv.evaluate("() => Boolean(document.getElementById('service-status-badge'))") is True
+            assert compat_drv.get_runtime_diagnostics()["jsErrors"] == []
 
 
 def test_bilingual_docs_and_privacy_statements_aligned() -> None:

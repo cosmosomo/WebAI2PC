@@ -26,7 +26,6 @@ import pytest
 from cosmos_mcp.core import config as core_config
 from cosmos_mcp.core import crypto_box
 from cosmos_mcp.core.config import (
-    _stdlib_vault_encrypt,
     dpapi_connection_vault_path,
     enc_connection_vault_path,
     generate_endpoint_secret,
@@ -57,6 +56,19 @@ from cosmos_mcp.core.fs_tx import atomic_write_json
 from cosmos_mcp.launcher import cf_workers_gateway as cfgw
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Frozen historical v1 (`pbkdf2-hmac-ctr-sha256`, 60,000 rounds, AAD `cosmos-vault-v1:pc`) vector
+# decoupling regression coverage from `config._stdlib_vault_encrypt` (retired in Wave 1 B3).
+_FROZEN_LEGACY_V1_SEED_HEX = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+_FROZEN_LEGACY_V1_PLAINTEXT = "98765-ZYXWV-UTSRQ-PNMLK"
+_FROZEN_LEGACY_V1_ENVELOPE: Dict[str, Any] = {
+    "v": 1,
+    "alg": "pbkdf2-hmac-ctr-sha256",
+    "salt": "oaKjpKWmp6ixsrO0tba3uA",
+    "nonce": "wcLDxMXGx8jR0tPU1dbX2A",
+    "ct": "pbwwTZx_1TYihePTYrhzLZVmxxXwy6g",
+    "tag": "98bfe2cbae94e73700edf574df53ca4f31a861ea5b4d19936e315b456af6598f",
+}
 
 
 def _extract_png_chunk_bytes(png_bytes: bytes, target_type: bytes) -> bytes:
@@ -382,15 +394,32 @@ def test_config_connection_password_v2_aead_and_legacy_v1_seamless_upgrade(tmp_p
     st_v1 = tmp_path / "state_legacy_v1"
     sec_v1 = st_v1 / "secrets"
     sec_v1.mkdir(parents=True)
-    legacy_seed = secrets.token_bytes(32)
+    legacy_seed = bytes.fromhex(_FROZEN_LEGACY_V1_SEED_HEX)
     (sec_v1 / "master_seed.bin").write_bytes(legacy_seed)
-    legacy_pw = "98765-ZYXWV-UTSRQ-PNMLK"
-    v1_doc = _stdlib_vault_encrypt(legacy_pw, legacy_seed, "cosmos-vault-v1:pc")
+    legacy_pw = _FROZEN_LEGACY_V1_PLAINTEXT
+    v1_doc = dict(_FROZEN_LEGACY_V1_ENVELOPE)
     assert v1_doc["v"] == 1 and v1_doc["alg"] == "pbkdf2-hmac-ctr-sha256"
     enc_v1_p = enc_connection_vault_path(st_v1, "pc")
     atomic_write_json(enc_v1_p, v1_doc, mode_override=0o600)
 
-    assert load_connection_password(st_v1, "pc") == legacy_pw
+    # 2a) Tampered ciphertext byte MUST be rejected by HMAC verification and NEVER upgrade corrupted data to v2
+    st_v1_tampered = tmp_path / "state_legacy_v1_tampered"
+    sec_v1_tampered = st_v1_tampered / "secrets"
+    sec_v1_tampered.mkdir(parents=True)
+    (sec_v1_tampered / "master_seed.bin").write_bytes(legacy_seed)
+    raw_v1_ct = bytearray(base64.urlsafe_b64decode(v1_doc["ct"] + "=" * (-len(v1_doc["ct"]) % 4)))
+    raw_v1_ct[0] ^= 0x01
+    tampered_v1_doc = {
+        **v1_doc,
+        "ct": base64.urlsafe_b64encode(bytes(raw_v1_ct)).decode("ascii").rstrip("="),
+    }
+    tampered_enc_p = enc_connection_vault_path(st_v1_tampered, "pc")
+    atomic_write_json(tampered_enc_p, tampered_v1_doc, mode_override=0o600)
+    assert load_encrypted_connection_password(st_v1_tampered, "pc") == ""
+    assert json.loads(tampered_enc_p.read_text(encoding="utf-8"))["v"] == 1
+
+    # 2b) Authentic frozen v1 envelope decrypts via public API and upgrades in-place to v2 AEAD
+    assert load_encrypted_connection_password(st_v1, "pc") == legacy_pw
 
     # Verify `connection.enc` was upgraded in-place to v=2 `aes-256-gcm` under `vault_root_key`
     upgraded_doc = json.loads(enc_v1_p.read_text(encoding="utf-8"))
