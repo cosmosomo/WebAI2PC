@@ -693,6 +693,7 @@ def test_studio_loopback_passwordless_remote_guard_poll_vps_diff_and_skills_api(
 # ==============================================================================
 
 
+@pytest.mark.browser
 def test_headless_studio_dual_viewport_and_skills_center_dom_flows(tmp_path: Path) -> None:
     st_dir = tmp_path / "browser_state"
     ws1 = tmp_path / "browser_ws"

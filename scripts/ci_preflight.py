@@ -184,6 +184,42 @@ _RELEASE_AND_SCRIPT_FILES: frozenset[str] = frozenset(
 )
 
 
+_CORE_MODULE_IMPACT_MAP: dict[str, tuple[str, ...]] = {
+    "crypto_box": ("tests/test_crypto_vault_aead.py", "tests/test_secrecy_hardening.py"),
+    "fs": ("tests/test_s1_core_fs_code.py", "tests/test_multimodal_core.py", "tests/test_holistic_core_ctx_rev_ui.py"),
+    "fs_io": ("tests/test_s1_core_fs_code.py", "tests/test_multimodal_core.py"),
+    "ooxml_kit": ("tests/test_s1_core_fs_code.py", "tests/test_multimodal_core.py", "tests/test_holistic_core_ctx_rev_ui.py"),
+    "patch": ("tests/test_s1_core_fs_code.py", "tests/test_holistic_core_ctx_rev_ui.py"),
+    "code": ("tests/test_s1_core_fs_code.py", "tests/test_holistic_core_ctx_rev_ui.py"),
+    "search_nav": ("tests/test_s1_core_fs_code.py", "tests/test_holistic_core_ctx_rev_ui.py"),
+    "fs_tx": ("tests/test_conn_security_hardening.py", "tests/test_holistic_core_ctx_rev_ui.py", "tests/test_s1_core_fs_code.py"),
+    "multimodal": ("tests/test_multimodal_core.py", "tests/test_multimodal_wire.py"),
+    "mindboard": (
+        "tests/test_mindboard_core.py",
+        "tests/test_mindboard_protocol.py",
+        "tests/test_session_directory_lock_core.py",
+    ),
+    "sqlite_wal": ("tests/test_mindboard_core.py", "tests/test_session_directory_lock_core.py"),
+    "memory": ("tests/test_mindboard_protocol.py",),
+    "net_power": ("tests/test_holistic_net_and_packs.py", "tests/test_s2_core_exec_web.py"),
+    "web": ("tests/test_s2_core_exec_web.py", "tests/test_holistic_net_and_packs.py"),
+    "guard": (
+        "tests/test_dom02_guard_heal_audit.py",
+        "tests/test_conn_security_hardening.py",
+        "tests/test_s1_security_redteam.py",
+    ),
+    "path_heal": ("tests/test_dom02_guard_heal_audit.py", "tests/test_dogma_core_fixes.py"),
+    "sandbox_hook": ("tests/test_conn_security_hardening.py", "tests/test_s8_v11_features.py"),
+    "proc": ("tests/test_p0_lifecycle_contract.py", "tests/test_s2_core_exec_web.py"),
+    "os_proc_inspect": ("tests/test_p0_lifecycle_contract.py", "tests/test_dogma_core_fixes.py"),
+    "exec": ("tests/test_s2_core_exec_web.py", "tests/test_dogma_core_fixes.py"),
+    "config": ("tests/test_s3_protocol.py", "tests/test_conn_cfg_hardening.py"),
+    "contracts": ("tests/test_s3_protocol.py",),
+    "policy_schema": ("tests/test_p0_config_contract.py", "tests/test_conn_cfg_hardening.py"),
+    "tutorials_catalog": ("tests/test_ai_accessible_tutorials.py",),
+}
+
+
 def select_impacted_test_files(changed_paths: Iterable[str], root: Path = REPO_ROOT) -> List[str]:
     """Map changed repo-relative file paths to fast, high-signal regression suites for pre-push gating."""
     selected: List[str] = []
@@ -200,30 +236,53 @@ def select_impacted_test_files(changed_paths: Iterable[str], root: Path = REPO_R
         if rel.startswith("tests/test_") and rel.endswith(".py"):
             _add(rel)
             continue
-        if rel == "src/cosmos_mcp/studio/routes.py":
+        if rel.startswith("src/cosmos_mcp/studio/static/"):
+            _add("tests/test_studio_ui_hygiene.py", "tests/test_conn_cfg_hardening.py")
+        elif rel.startswith("src/cosmos_mcp/studio/") or rel == "src/cosmos_mcp/launcher/control_plane.py":
             _add(
                 "tests/test_single_writer_and_poll.py",
                 "tests/test_s6_auth_hardening.py",
                 "tests/test_secrecy_hardening.py",
                 "tests/test_conn_cfg_hardening.py",
                 "tests/test_p0_gateway_stop_contract.py",
+                "tests/test_architecture_contracts_matrix.py",
             )
-        elif rel.startswith("src/cosmos_mcp/studio/static/"):
-            _add("tests/test_studio_ui_hygiene.py", "tests/test_conn_cfg_hardening.py")
-        elif rel.startswith("src/cosmos_mcp/studio/"):
-            _add("tests/test_conn_cfg_hardening.py", "tests/test_p0_gateway_stop_contract.py", "tests/test_studio_ui_hygiene.py")
         elif rel.startswith("src/cosmos_mcp/packs/browser"):
-            _add("tests/test_conn_security_hardening.py")
+            _add(
+                "tests/test_conn_security_hardening.py",
+                "tests/test_p0_lifecycle_contract.py",
+                "tests/test_architecture_contracts_matrix.py",
+            )
         elif rel.startswith("src/cosmos_mcp/packs/"):
-            _add("tests/test_p0_lifecycle_contract.py")
+            _add("tests/test_p0_lifecycle_contract.py", "tests/test_architecture_contracts_matrix.py")
         elif rel.startswith("src/cosmos_mcp/core/"):
-            _add("tests/test_p0_config_contract.py", "tests/test_dogma_core_fixes.py")
+            core_stem = Path(rel).stem
+            mapped = _CORE_MODULE_IMPACT_MAP.get(core_stem, ())
+            _add(
+                *mapped,
+                "tests/test_p0_config_contract.py",
+                "tests/test_dogma_core_fixes.py",
+                "tests/test_architecture_contracts_matrix.py",
+            )
         elif rel.startswith("src/cosmos_mcp/launcher/"):
-            _add("tests/test_p0_gateway_stop_contract.py", "tests/test_conn_cfg_hardening.py")
+            _add(
+                "tests/test_p0_gateway_stop_contract.py",
+                "tests/test_conn_cfg_hardening.py",
+                "tests/test_architecture_contracts_matrix.py",
+            )
         elif rel.startswith("src/cosmos_mcp/protocol/"):
-            _add("tests/test_s3_protocol.py", "tests/test_multigw_oauth_protocol.py", "tests/test_project_rules_injection.py")
+            _add(
+                "tests/test_s3_protocol.py",
+                "tests/test_multigw_oauth_protocol.py",
+                "tests/test_project_rules_injection.py",
+                "tests/test_architecture_contracts_matrix.py",
+            )
         elif rel.startswith("src/cosmos_mcp/capabilities/"):
-            _add("tests/test_s7_skills_deep_merge.py", "tests/test_dogma_core_fixes.py")
+            _add(
+                "tests/test_s7_skills_deep_merge.py",
+                "tests/test_dogma_core_fixes.py",
+                "tests/test_architecture_contracts_matrix.py",
+            )
         elif (
             rel in _RELEASE_AND_SCRIPT_FILES
             or re.fullmatch(r"(?:SECURITY|PRIVACY).*\.md", rel) is not None
@@ -278,7 +337,7 @@ def run_preflight(
     *,
     run_release_gate: bool = True,
     changed_files: Optional[Sequence[str]] = None,
-    pytest_timeout_sec: int = 42,
+    pytest_timeout_sec: float = 42,
 ) -> List[str]:
     issues: List[str] = []
     for py_file in _iter_repo_python_files(root):
@@ -323,9 +382,23 @@ def run_preflight(
             env["PYTHONUTF8"] = "1"
             env["LOCALPC_NO_BROWSER"] = "1"
             env["COSMOS_NO_TRAY"] = "1"
+            eff_timeout = max(0.1, float(pytest_timeout_sec))
+            suites_joined = " ".join(suites)
             try:
                 proc_pt = subprocess.run(
-                    [sys.executable, "-B", "-m", "pytest", "-p", "no:cacheprovider", "-q", "--maxfail=2", *suites],
+                    [
+                        sys.executable,
+                        "-B",
+                        "-m",
+                        "pytest",
+                        "-p",
+                        "no:cacheprovider",
+                        "-q",
+                        "--maxfail=2",
+                        "-m",
+                        "not browser",
+                        *suites,
+                    ],
                     cwd=str(root),
                     env=env,
                     stdin=subprocess.DEVNULL,
@@ -333,19 +406,27 @@ def run_preflight(
                     text=True,
                     encoding="utf-8",
                     errors="replace",
-                    timeout=max(10, int(pytest_timeout_sec)),
+                    timeout=eff_timeout,
                     creationflags=0x08000000 if os.name == "nt" else 0,
                 )
-                if proc_pt.returncode != 0:
-                    tail = "\n".join(((proc_pt.stdout or "") + "\n" + (proc_pt.stderr or "")).strip().splitlines()[-35:])
+                combined_pt = ((proc_pt.stdout or "") + "\n" + (proc_pt.stderr or "")).strip()
+                all_deselected = proc_pt.returncode == 5 and "deselected" in combined_pt
+                if proc_pt.returncode != 0 and not all_deselected:
+                    tail = "\n".join(combined_pt.splitlines()[-35:])
                     issues.append(
-                        f"[IMPACTED-PYTEST] Regression failed in `{' '.join(suites)}`:\n{tail}\n"
+                        f"[IMPACTED-PYTEST] Regression failed in `{suites_joined}`:\n{tail}\n"
                         f"[AI ACTION REQUIRED]: Fix the root cause above (do not weaken security/WCAG assertions), "
-                        f"verify `python -B -m pytest {' '.join(suites)}`, then push again."
+                        f"verify `python -B -m pytest -m \"not browser\" {suites_joined}`, then push again."
                     )
-            except subprocess.TimeoutExpired:
-                sys.stderr.write(
-                    f"[PREFLIGHT-NOTE] Impacted pytest exceeded {pytest_timeout_sec}s local budget; deferring full run to GitHub CI Gate.\n"
+            except subprocess.TimeoutExpired as exc:
+                out_s = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout.decode("utf-8", "replace") if exc.stdout else "")
+                err_s = exc.stderr if isinstance(exc.stderr, str) else (exc.stderr.decode("utf-8", "replace") if exc.stderr else "")
+                timeout_tail_lines = (out_s + "\n" + err_s).strip().splitlines()[-20:]
+                timeout_tail = ("\n" + "\n".join(timeout_tail_lines)) if timeout_tail_lines else ""
+                issues.append(
+                    f"[IMPACTED-PYTEST-TIMEOUT] Impacted pytest exceeded {eff_timeout:g}s budget in `{suites_joined}`:{timeout_tail}\n"
+                    f"[AI ACTION REQUIRED]: Fix hanging/slow tests or isolate heavy browser flows under `@pytest.mark.browser`; "
+                    f"timeouts are hard preflight failures and are never ignored."
                 )
     return issues
 

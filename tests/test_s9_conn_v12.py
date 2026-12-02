@@ -9,6 +9,7 @@ import re
 import sys
 from urllib.parse import parse_qs, urlsplit
 
+import pytest
 from starlette.testclient import TestClient
 
 if sys.platform == "win32":
@@ -1068,6 +1069,7 @@ def test_consent_complete_tunnel_retry_idempotent_and_session_enforced(tmp_path:
         assert "授权已经提交" in r_cc_after_tok.text
 
 
+@pytest.mark.browser
 def test_consent_html_anti_double_click_preserves_local_bridge_auth_mode(tmp_path: Path) -> None:
     from cosmos_mcp.packs.browser import _HeadlessCdpPage, find_system_chromium_binary
 

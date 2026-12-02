@@ -454,6 +454,7 @@ def test_fix5_chatgpt_oneclick_selected_gateway_png_import_and_secret_rotation(t
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.browser
 def test_fix6_fix7_fix8_ui_csrf_sync_password_redaction_update_and_uninstall(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

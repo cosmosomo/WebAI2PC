@@ -151,3 +151,7 @@ packages = [
 pythonpath = ["src"]
 testpaths = ["tests"]
 addopts = "-p no:cacheprovider"
+markers = [
+    "browser: headless Chromium/CDP or StudioPageDriver UI interaction tests requiring a local browser binary and ephemeral server port",
+    "subproc: integration tests spawning real external OS subprocesses",
+]

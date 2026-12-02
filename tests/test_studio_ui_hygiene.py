@@ -20,9 +20,12 @@ from pathlib import Path
 from typing import Dict, List, Tuple
 
 import httpx
+import pytest
 
 from cosmos_mcp.core.fs_tx import atomic_write_json
 from _studio_driver import LiveStudioServer, StudioPageDriver
+
+pytestmark = pytest.mark.browser
 
 STYLE_PACKS: Tuple[str, ...] = (
     "warm-paper",

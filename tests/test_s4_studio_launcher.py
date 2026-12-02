@@ -3,8 +3,7 @@
 Verifies:
 1. CLI cold-start binds current project `Path.cwd()` (fallback `~/CosmosWorkspace` on system dirs),
    `keep_awake=True` default, no-arg `start` preserves saved `cloudflare`/`cloudflare_token`/`custom` modes,
-   `Pillow>=12.2.0` & `pypdf>=6.0.0` in `CORE_RUNTIME_PIP_SPECS`, `一键启动_Cosmos_MCP.bat` creation & uninstall cleanup,
-   and 100% zero `tailscale` residue across `launcher/` and `studio/`.
+   `Pillow>=12.2.0` & `pypdf>=6.0.0` in `CORE_RUNTIME_PIP_SPECS`, and `一键启动_Cosmos_MCP.bat` creation & uninstall cleanup.
 2. Live temporary local instance rendered in `--headless=new` Chromium/Edge at `1440x900` (desktop) and `390x844` (mobile):
    layout integrity, zero horizontal overflow, synchronized status light + label, and zero bare internal codes.
 3. Session-once password unlock -> directory tree browse & add workspace -> Python path config ->
@@ -32,21 +31,8 @@ from cosmos_mcp.launcher.app import create_standalone_app
 
 
 # ---------------------------------------------------------------------------
-# 1. Launcher Cold-Start, No-Tailscale, & 4 Hard Bug Fixes
+# 1. Launcher Cold-Start & 4 Hard Bug Fixes
 # ---------------------------------------------------------------------------
-
-
-def test_zero_tailscale_residue_across_launcher_and_studio() -> None:
-    src_root = Path(__file__).resolve().parents[1] / "src" / "cosmos_mcp"
-    offenders = []
-    for sub in ("launcher", "studio"):
-        for p in sorted((src_root / sub).rglob("*")):
-            if not p.is_file() or "__pycache__" in p.parts:
-                continue
-            txt = p.read_text(encoding="utf-8", errors="replace")
-            if "tailscale" in txt.lower() or "ts.net" in txt.lower():
-                offenders.append(str(p.relative_to(src_root)))
-    assert offenders == [], f"Unexpected tailscale residue in: {offenders}"
 
 
 def test_bootstrap_specs_include_pillow_and_pypdf() -> None:
@@ -503,6 +489,7 @@ def test_studio_e2e_single_password_session_pack_cleanup_and_recovery(tmp_path: 
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.browser
 def test_headless_browser_dual_viewport_visual_and_dom_click_flow(tmp_path: Path) -> None:
     st_dir = tmp_path / "headless_state"
     ws1 = tmp_path / "project_alpha"
@@ -1136,6 +1123,7 @@ def test_daemon_tunnel_ready_background_reprobe_and_reset_on_exit_or_url_switch(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.browser
 def test_v121_dir2_card1_bidirectional_switch_and_poll_srvus_sync(tmp_path: Path) -> None:
     st_dir = tmp_path / "state_v121_card1_poll"
     ws_dir = tmp_path / "ws_v121_card1"

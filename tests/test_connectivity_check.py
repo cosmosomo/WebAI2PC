@@ -664,6 +664,7 @@ def test_studio_connectivity_api_auth_and_cli_doctor_probe(
         assert cli_doc["connectivity_check"]["overall_status"] == "ok"
 
 
+@pytest.mark.browser
 @pytest.mark.skipif(not find_system_chromium_binary(), reason="Headless Chromium/Edge not available on this host")
 def test_studio_headless_ui_conn_check_panel_bilingual_and_contrast(
     tmp_path: Path,
