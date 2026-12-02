@@ -523,6 +523,7 @@ def build_core_tools(
     proc_mgr: Optional[ProcessManager] = None,
     policy_getter: Optional[Callable[[], Dict[str, Any]]] = None,
     *,
+    status_policy_getter: Optional[Callable[[], Dict[str, Any]]] = None,
     policy: Optional[Any] = None,
     toolset_profile: str = "",
     enforce_unread_overwrite: bool = True,
@@ -532,6 +533,21 @@ def build_core_tools(
     g = guard if guard is not None else WorkspaceGuard(restrict_to_workspace=False, tier="L3")
     pm = proc_mgr if proc_mgr is not None else ProcessManager(guard=g)
     norm_prof = normalize_core_toolset_profile(toolset_profile) if toolset_profile else ""
+
+    def _merge_policy_dict(base_pol: Dict[str, Any], dyn: Any) -> Dict[str, Any]:
+        if isinstance(dyn, dict):
+            base_pol.update(dyn)
+            if "mindboard_policy" in dyn and isinstance(dyn["mindboard_policy"], dict):
+                base_pol["mindboard_policy"] = normalize_mindboard_policy_dict(dyn["mindboard_policy"])
+            if "project_rules_mode" in dyn and dyn["project_rules_mode"] is not None:
+                norm_d = normalize_project_rules_mode(dyn["project_rules_mode"])
+                base_pol["project_rules_mode"] = norm_d
+                base_pol["auto_inject_project_rules"] = norm_d == "auto"
+            elif "auto_inject_project_rules" in dyn and "project_rules_mode" not in dyn:
+                norm_b = "auto" if bool(dyn["auto_inject_project_rules"]) else "off"
+                base_pol["project_rules_mode"] = norm_b
+                base_pol["auto_inject_project_rules"] = norm_b == "auto"
+        return base_pol
 
     def _effective_policy() -> Dict[str, Any]:
         env_rm_pol = resolve_env_project_rules_mode()
@@ -586,22 +602,19 @@ def build_core_tools(
             base_pol["mindboard_policy"] = resolve_effective_mindboard_policy(None)
         if policy_getter is not None:
             try:
-                dyn = policy_getter() or {}
-                if isinstance(dyn, dict):
-                    base_pol.update(dyn)
-                    if "mindboard_policy" in dyn and isinstance(dyn["mindboard_policy"], dict):
-                        base_pol["mindboard_policy"] = normalize_mindboard_policy_dict(dyn["mindboard_policy"])
-                    if "project_rules_mode" in dyn and dyn["project_rules_mode"] is not None:
-                        norm_d = normalize_project_rules_mode(dyn["project_rules_mode"])
-                        base_pol["project_rules_mode"] = norm_d
-                        base_pol["auto_inject_project_rules"] = norm_d == "auto"
-                    elif "auto_inject_project_rules" in dyn and "project_rules_mode" not in dyn:
-                        norm_b = "auto" if bool(dyn["auto_inject_project_rules"]) else "off"
-                        base_pol["project_rules_mode"] = norm_b
-                        base_pol["auto_inject_project_rules"] = norm_b == "auto"
+                _merge_policy_dict(base_pol, policy_getter() or {})
             except Exception:
                 pass
         return base_pol
+
+    def _effective_status_policy() -> Dict[str, Any]:
+        pol_s = _effective_policy()
+        if status_policy_getter is not None:
+            try:
+                _merge_policy_dict(pol_s, status_policy_getter() or {})
+            except Exception:
+                pass
+        return pol_s
 
     pol_for_skills: Any = (
         policy
@@ -717,7 +730,7 @@ def build_core_tools(
         except Exception:
             pass
 
-        eff_pol_dict = _effective_policy()
+        eff_pol_dict = _effective_status_policy()
         eff_tier_short = normalize_tier(str(eff_pol_dict.get("tier") or g.tier))
         pol_obj_live = policy if policy is not None else (getattr(g, "policy", None) or getattr(pm, "policy", None))
         tier_allows_edit = (
@@ -743,7 +756,7 @@ def build_core_tools(
             open_blocked_reason=blocked_reason,
             proc_mgr=pm,
             guard=g,
-            policy_getter=_effective_policy,
+            policy_getter=lambda: eff_pol_dict,
         )
         if is_ro_ctx and isinstance(res_out, dict) and res_out.get("target_url") and not res_out.get("opened_in_browser"):
             target_u = str(res_out["target_url"])
@@ -752,6 +765,9 @@ def build_core_tools(
                 f"当前处于只读模式，未自动打开宿主机浏览器；请复制或点击链接自行打开：{target_u}",
             )
         if isinstance(res_out, dict):
+            for sk_key in ("workspace_skills", "workspace_skill_count", "managed_skill_count"):
+                if sk_key in eff_pol_dict and sk_key not in res_out:
+                    res_out[sk_key] = eff_pol_dict[sk_key]
             st_root_u, eff_pref_u = _resolve_update_state_and_prefix(eff_pol_dict)
             last_upd = _read_last_update_summary(st_root_u, eff_pref_u)
             if last_upd is not None:
