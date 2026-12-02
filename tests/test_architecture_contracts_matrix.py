@@ -1179,24 +1179,8 @@ def ooxml_zip_bomb_artifacts(tmp_path_factory: pytest.TempPathFactory) -> Dict[s
         pytest.param("fs.read_file", id="fs-read-file"),
         pytest.param("fs.edit_docx_text_stdlib", id="fs-edit-docx"),
         pytest.param("fs.edit_xlsx_cells", id="fs-edit-xlsx"),
-        pytest.param(
-            "multimodal.inspect_office_zip_metadata",
-            id="multimodal-inspect-metadata",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="Bug-6: multimodal.inspect_office_zip_metadata bypasses OfficeZipBombError validation (closes in Wave 1 D1)",
-            ),
-        ),
-        pytest.param(
-            "multimodal.extract_office_embedded_media_blocks",
-            id="multimodal-extract-media",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=AssertionError,
-                reason="Bug-6: multimodal.extract_office_embedded_media_blocks bypasses OfficeZipBombError validation (closes in Wave 1 D1)",
-            ),
-        ),
+        pytest.param("multimodal.inspect_office_zip_metadata", id="multimodal-inspect-metadata"),
+        pytest.param("multimodal.extract_office_embedded_media_blocks", id="multimodal-extract-media"),
     ],
 )
 def test_contract4_ooxml_zip_bomb_blocked_across_all_parsers(
@@ -1390,11 +1374,6 @@ def test_contract6_mindboard_unopenable_db_degrades_for_session_security_apis(tm
     assert any(s["session_id"] == sid for s in overview["sessions"])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=sqlite3.OperationalError,
-    reason="D2: run_think and run_blackboard lack shared-memory SQLite fallback on unopenable db_path (closes in Wave 1 D2)",
-)
 def test_contract6_mindboard_unopenable_db_degrades_for_think_and_blackboard(tmp_path: Path) -> None:
     unopenable_db = tmp_path / "think_db_blocker_dir"
     unopenable_db.mkdir()
@@ -1411,11 +1390,6 @@ def test_contract6_mindboard_unopenable_db_degrades_for_think_and_blackboard(tmp
     assert board_res.get("ok") is True
 
 
-@pytest.mark.xfail(
-    strict=True,
-    raises=AssertionError,
-    reason="Codex-12: ordinary tool policy callback triggers scan_local_skills on every call (closes in Wave 3)",
-)
 def test_contract6_high_freq_code_intel_outline_triggers_zero_skill_directory_scans(
     shared_control_plane_env: Dict[str, Any],
 ) -> None:
