@@ -449,7 +449,11 @@ class JsonRpcLiteServer:
             res_body: Dict[str, Any] = {
                 "protocolVersion": chosen_ver,
                 "capabilities": {"tools": {"listChanged": False}},
-                "serverInfo": {"name": self.server_name, "version": self.server_version},
+                "serverInfo": {
+                    "name": self.server_name,
+                    "title": self.server_name,
+                    "version": self.server_version,
+                },
             }
             if self.instructions_fn is not None:
                 instr = self.instructions_fn(eff_ro)

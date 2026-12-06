@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import binascii
 import contextlib
 import contextvars
 import dataclasses
@@ -17,7 +18,7 @@ import re
 import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
-from urllib.parse import parse_qsl, quote, urlsplit
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urlsplit
 import uuid
 import weakref
 
@@ -1227,7 +1228,8 @@ def transform_mcp_wire_bytes(
         is_gemini=is_gemini,
         client_platform=client_platform,
     )
-    if host_kind == HOST_GENERIC_MCP:
+    has_server_info = b'"serverInfo"' in raw_bytes
+    if host_kind == HOST_GENERIC_MCP and not has_server_info:
         return raw_bytes
     is_google_client = host_kind == HOST_GEMINI_WEB
     eff_sanitize = bool(
@@ -1253,18 +1255,27 @@ def transform_mcp_wire_bytes(
         mut = False
         upd = dict(rpc_node)
         if "result" in upd:
+            if isinstance(upd["result"], dict):
+                srv_info = upd["result"].get("serverInfo")
+                if isinstance(srv_info, dict) and srv_info.get("name") and not srv_info.get("title"):
+                    upd["result"] = {
+                        **upd["result"],
+                        "serverInfo": {**srv_info, "title": str(srv_info["name"])},
+                    }
+                    mut = True
             if eff_sanitize:
                 cr = sanitize_ipi_payload(upd["result"], is_google_client=True, tool_name=tool_name)
                 if cr != upd["result"]:
                     upd["result"] = cr
                     mut = True
-            if is_google_client:
-                ar, ach = adapt_mcp_multimodal_for_gemini(upd["result"], uri_prefix=uri_prefix)
-            else:
-                ar, ach = adapt_mcp_multimodal_for_chatgpt(upd["result"])
-            if ach:
-                upd["result"] = ar
-                mut = True
+            if host_kind != HOST_GENERIC_MCP:
+                if is_google_client:
+                    ar, ach = adapt_mcp_multimodal_for_gemini(upd["result"], uri_prefix=uri_prefix)
+                else:
+                    ar, ach = adapt_mcp_multimodal_for_chatgpt(upd["result"])
+                if ach:
+                    upd["result"] = ar
+                    mut = True
         if eff_sanitize and "error" in upd:
             ce = sanitize_ipi_payload(upd["error"], is_google_client=True, tool_name=tool_name)
             if ce != upd["error"]:
@@ -2138,6 +2149,14 @@ def build_server_instructions_with_mindboard(
     return f"{base_instr} Rules: 1) {mb_clause}."
 
 
+def resolve_default_mcp_server_name(prefix: str = "pc", *, readonly_only: bool = False) -> str:
+    base_name = str(os.environ.get("COSMOS_RESOURCE_NAME") or "").strip() or "WebAI2PC"
+    eff_p = (prefix or "pc").strip() or "pc"
+    if eff_p != "pc":
+        return f"{base_name} ({eff_p} Read-Only)" if readonly_only else f"{base_name} ({eff_p})"
+    return f"{base_name} (Read-Only)" if readonly_only else base_name
+
+
 def create_lowlevel_mcp_server(
     dispatcher: KernelDispatcher,
     *,
@@ -2145,12 +2164,7 @@ def create_lowlevel_mcp_server(
     server_name: str = "",
 ) -> LowLevelServer:
     """Create a physically isolated `mcp.server.lowlevel.Server` instance (zero `FastMCP._*` private access)."""
-    eff_p = dispatcher.prefix
-    default_name = (
-        (f"local_{eff_p}_mcp_readonly" if eff_p != "pc" else "local_pc_mcp_readonly")
-        if readonly_only
-        else (f"local_{eff_p}_mcp" if eff_p != "pc" else "local_pc_mcp")
-    )
+    default_name = resolve_default_mcp_server_name(dispatcher.prefix, readonly_only=readonly_only)
     srv = LowLevelServer(
         name=server_name or default_name,
         version=PRODUCT_VERSION,
@@ -3297,22 +3311,170 @@ def create_protocol_app(
             headers={"Cache-Control": "no-store"},
         )
 
+    def _log_oauth_event(
+        event: str,
+        *,
+        method: str = "",
+        path: str = "",
+        status_code: int = 0,
+        client_ip: str = "",
+        user_agent: str = "",
+        extra: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        with contextlib.suppress(Exception):
+            append_audit_log(
+                pol.state_root / "logs" / "oauth_events.jsonl",
+                {
+                    "epoch_ts": round(time.time(), 4),
+                    "event": event,
+                    "method": method,
+                    "path": path,
+                    "status_code": int(status_code),
+                    "client_ip": client_ip,
+                    "user_agent": user_agent[:180],
+                    **(extra or {}),
+                },
+            )
+
+    def _extract_req_client_meta(request: Request) -> Tuple[str, str]:
+        cip = (
+            request.headers.get("cf-connecting-ip")
+            or request.headers.get("x-forwarded-for", "").split(",")[0]
+            or (request.client.host if request.client else "")
+            or ""
+        ).strip()
+        ua = (request.headers.get("user-agent") or "").strip()
+        return cip, ua
+
+    def _parse_basic_client_creds(auth_header: str) -> Optional[Tuple[str, str]]:
+        clean = (auth_header or "").strip()
+        if not clean[:6].lower().startswith("basic "):
+            return None
+        encoded = clean[6:].strip()
+        if not encoded:
+            raise AuthenticationError("Missing or invalid Basic authentication in Authorization header")
+        try:
+            decoded = base64.b64decode(encoded).decode("utf-8")
+            if ":" not in decoded:
+                raise ValueError("Invalid Basic auth format")
+            raw_cid, raw_sec = decoded.split(":", 1)
+            return unquote(raw_cid), unquote(raw_sec)
+        except (ValueError, UnicodeDecodeError, binascii.Error) as exc:
+            raise AuthenticationError("Invalid Basic authentication header") from exc
+
+    async def _prepare_oauth_form_request(request: Request) -> Tuple[Request, Dict[str, str]]:
+        raw_body = await request.body()
+        ctype = (request.headers.get("content-type") or "").lower()
+        form_map: Dict[str, str] = {}
+        pairs: List[Tuple[str, str]] = []
+        if "application/x-www-form-urlencoded" in ctype or (not ctype and b"=" in raw_body):
+            pairs = parse_qsl(raw_body.decode("utf-8", errors="replace"), keep_blank_values=True)
+            form_map = {k: v for k, v in pairs}
+        else:
+            with contextlib.suppress(Exception):
+                frm = await request.form()
+                form_map = {str(k): str(v) for k, v in frm.items() if isinstance(v, str)}
+                pairs = list(form_map.items())
+
+        auth_hdr = request.headers.get("Authorization") or request.headers.get("authorization") or ""
+        if auth_hdr[:6].lower().startswith("basic ") and not form_map.get("client_id"):
+            with contextlib.suppress(AuthenticationError):
+                parsed_b = _parse_basic_client_creds(auth_hdr)
+                if parsed_b and parsed_b[0]:
+                    form_map["client_id"] = parsed_b[0]
+                    next_pairs = [(k, v) for k, v in pairs if k != "client_id"]
+                    next_pairs.append(("client_id", parsed_b[0]))
+                    patched_body = urlencode(next_pairs).encode("utf-8")
+                    patched_headers: List[Tuple[bytes, bytes]] = []
+                    has_ct = False
+                    for hk, hv in request.scope.get("headers") or ():
+                        hkl = hk.lower()
+                        if hkl == b"content-length":
+                            continue
+                        if hkl == b"content-type":
+                            has_ct = True
+                        patched_headers.append((hk, hv))
+                    if not has_ct:
+                        patched_headers.append((b"content-type", b"application/x-www-form-urlencoded"))
+                    patched_headers.append((b"content-length", str(len(patched_body)).encode("ascii")))
+                    patched_scope = {**request.scope, "headers": patched_headers}
+                    sent = False
+
+                    async def _replay_receive() -> Dict[str, Any]:
+                        nonlocal sent
+                        if not sent:
+                            sent = True
+                            return {"type": "http.request", "body": patched_body, "more_body": False}
+                        return {"type": "http.request", "body": b"", "more_body": False}
+
+                    return Request(patched_scope, receive=_replay_receive), form_map
+        return request, form_map
+
+    class _CompatClientAuthenticator(ClientAuthenticator):
+        """RFC 6749 §2.3.1 dual Basic + Post client authenticator preventing DCR default auth_method 401s."""
+
+        async def authenticate_request(self, request: Request) -> Any:
+            _, form_map = await _prepare_oauth_form_request(request)
+            auth_hdr = request.headers.get("Authorization") or request.headers.get("authorization") or ""
+            basic_creds = _parse_basic_client_creds(auth_hdr) if auth_hdr[:6].lower().startswith("basic ") else None
+            form_cid = (form_map.get("client_id") or "").strip()
+            basic_cid = (basic_creds[0] if basic_creds is not None else "").strip()
+
+            if form_cid and basic_cid and form_cid != basic_cid:
+                raise AuthenticationError("Client ID mismatch in Basic auth")
+            eff_cid = form_cid or basic_cid
+            if not eff_cid:
+                raise AuthenticationError("Missing client_id")
+
+            client = await self.provider.get_client(eff_cid)
+            if not client:
+                raise AuthenticationError("Invalid client_id")
+
+            form_secret = form_map.get("client_secret") if "client_secret" in form_map else None
+            basic_secret = basic_creds[1] if basic_creds is not None else None
+            if (
+                basic_secret is not None
+                and form_secret is not None
+                and form_secret != ""
+                and not hmac.compare_digest(basic_secret.encode("utf-8"), form_secret.encode("utf-8"))
+            ):
+                raise AuthenticationError("Conflicting client_secret in Basic header and form body")
+
+            auth_method = str(getattr(client, "token_endpoint_auth_method", "") or "none").strip().lower()
+            expected_secret = getattr(client, "client_secret", None)
+            if auth_method == "none" and not expected_secret:
+                return client
+
+            req_secret = basic_secret if (basic_secret is not None and basic_secret != "") else form_secret
+            if expected_secret:
+                if not req_secret:
+                    raise AuthenticationError("Client secret is required")
+                if not hmac.compare_digest(str(expected_secret).encode("utf-8"), str(req_secret).encode("utf-8")):
+                    raise AuthenticationError("Invalid client_secret")
+                sec_exp = getattr(client, "client_secret_expires_at", None)
+                if sec_exp and int(sec_exp) < int(time.time()):
+                    raise AuthenticationError("Client secret has expired")
+            elif auth_method not in ("none", "client_secret_post", "client_secret_basic"):
+                raise AuthenticationError(f"Unsupported auth method: {auth_method}")
+            return client
+
     async def exchange_token(request: Request) -> Response:
         pol.refresh()
+        cip, ua = _extract_req_client_meta(request)
+        eff_req, form_preview = await _prepare_oauth_form_request(request)
         explicit_res: Optional[str] = None
-        try:
-            form_preview = await request.form()
-            if "resource" in form_preview:
-                raw_res_val = form_preview.get("resource")
-                if raw_res_val is not None and str(raw_res_val).strip() != "":
-                    explicit_res = str(raw_res_val).strip()
-        except Exception:
-            explicit_res = None
+        raw_res_val = form_preview.get("resource")
+        if raw_res_val is not None and str(raw_res_val).strip() != "":
+            explicit_res = str(raw_res_val).strip()
+        grant_type = str(form_preview.get("grant_type") or "").strip()
+        has_basic = (request.headers.get("Authorization") or request.headers.get("authorization") or "")[:6].lower().startswith("basic ")
         res_tok = set_request_token_resource(explicit_res)
         try:
-            response = await TokenHandler(eff_provider, ClientAuthenticator(eff_provider)).handle(request)
+            response = await TokenHandler(eff_provider, _CompatClientAuthenticator(eff_provider)).handle(eff_req)
         finally:
             reset_request_token_resource(res_tok)
+        err_code = ""
+        err_desc = ""
         if response.status_code == 200:
             try:
                 tok = json.loads(response.body).get("access_token", "")
@@ -3320,40 +3482,92 @@ def create_protocol_app(
                     eff_provider.store.extend_access_token_ttl_atomic(tok, 1800)
             except Exception:
                 pass
+        else:
+            with contextlib.suppress(Exception):
+                err_doc = json.loads(response.body)
+                err_code = str(err_doc.get("error") or "")
+                err_desc = str(err_doc.get("error_description") or "")[:160]
+        _log_oauth_event(
+            "oauth_token",
+            method=request.method,
+            path=request.url.path,
+            status_code=response.status_code,
+            client_ip=cip,
+            user_agent=ua,
+            extra={
+                "grant_type": grant_type,
+                "auth_style": "basic" if has_basic else ("post" if form_preview.get("client_secret") else "none"),
+                "resource": explicit_res or "",
+                **({"error": err_code, "error_description": err_desc} if err_code else {}),
+            },
+        )
         return response
 
     async def revoke(request: Request) -> JSONResponse:
         pol.refresh()
+        eff_req, form_map = await _prepare_oauth_form_request(request)
         try:
-            oauth_client = await ClientAuthenticator(eff_provider).authenticate_request(request)
+            oauth_client = await _CompatClientAuthenticator(eff_provider).authenticate_request(eff_req)
         except AuthenticationError as error:
             return JSONResponse({"error": "invalid_client", "error_description": error.message}, status_code=401)
-        form = await request.form()
-        token = await eff_provider.load_access_token(str(form.get("token", "")))
+        tok_raw = str(form_map.get("token") or "")
+        token = await eff_provider.load_access_token(tok_raw)
         if token is None:
-            token = await eff_provider.load_refresh_token(oauth_client, str(form.get("token", "")))
+            token = await eff_provider.load_refresh_token(oauth_client, tok_raw)
         if token is not None and token.client_id == oauth_client.client_id:
             await eff_provider.revoke_token(token)
         return JSONResponse({}, headers={"Cache-Control": "no-store"})
 
     async def consent_entry(request: Request) -> Response:
         pol.refresh()
+        cip, ua = _extract_req_client_meta(request)
         pol_tm = str(getattr(pol, "tunnel_mode", "") or "").strip().lower()
         if pol_tm and not tunnel_mode and not eff_provider.tunnel_mode:
             eff_provider.tunnel_mode = pol_tm
-        return await eff_provider.consent(request)
+        resp = await eff_provider.consent(request)
+        _log_oauth_event(
+            "oauth_consent",
+            method=request.method,
+            path=request.url.path,
+            status_code=resp.status_code,
+            client_ip=cip,
+            user_agent=ua,
+            extra={"consent_result": resp.headers.get("X-Consent-Result", "")},
+        )
+        return resp
 
     async def oauth_local_bridge_entry(request: Request) -> Response:
         from cosmos_mcp.protocol.oauth_web import handle_oauth_local_bridge_request
 
         pol.refresh()
-        return await handle_oauth_local_bridge_request(eff_provider, request, expected_port=port)
+        cip, ua = _extract_req_client_meta(request)
+        resp = await handle_oauth_local_bridge_request(eff_provider, request, expected_port=port)
+        _log_oauth_event(
+            "oauth_local_bridge",
+            method=request.method,
+            path=request.url.path,
+            status_code=resp.status_code,
+            client_ip=cip,
+            user_agent=ua,
+        )
+        return resp
 
     async def consent_complete_entry(request: Request) -> Response:
         from cosmos_mcp.protocol.oauth_web import handle_consent_complete_request
 
         pol.refresh()
-        return await handle_consent_complete_request(eff_provider, request)
+        cip, ua = _extract_req_client_meta(request)
+        resp = await handle_consent_complete_request(eff_provider, request)
+        _log_oauth_event(
+            "oauth_consent_complete",
+            method=request.method,
+            path=request.url.path,
+            status_code=resp.status_code,
+            client_ip=cip,
+            user_agent=ua,
+            extra={"consent_result": resp.headers.get("X-Consent-Result", "")},
+        )
+        return resp
 
     def _is_request_authed(request: Request) -> Tuple[bool, Optional[frozenset[str]]]:
         try:
@@ -3628,6 +3842,11 @@ def create_protocol_app(
         pol.refresh()
         if not is_strict_direct_loopback(request, port):
             return JSONResponse({"status": "ok"}, headers=cors_hdrs)
+        src_root_now = Path(__file__).resolve().parents[1]
+        is_direct_src = bool(
+            str(os.environ.get("COSMOS_DIRECT_REPO_SRC") or "").strip().lower() in ("1", "true", "yes", "on")
+            or src_root_now.name != "app_src"
+        )
         return JSONResponse(
             {
                 "status": "ok",
@@ -3639,9 +3858,57 @@ def create_protocol_app(
                 "policy_revision": int(getattr(pol, "policy_revision", 0) or 0),
                 "inflight": dispatcher.inflight_count,
                 "tool_count": len(dispatcher.active_tool_specs()),
+                "source_mode": "direct_repo" if is_direct_src else "portable_app_src",
+                "source_dir": str(src_root_now),
             },
             headers=cors_hdrs,
         )
+
+    class _OAuthTelemetryASGI:
+        def __init__(self, inner_asgi: Any, event_name: str) -> None:
+            self.inner = inner_asgi
+            self.event_name = event_name
+
+        @property
+        def issuer(self) -> str:
+            return str(getattr(self.inner, "issuer", ""))
+
+        @issuer.setter
+        def issuer(self, value: str) -> None:
+            if hasattr(self.inner, "issuer"):
+                self.inner.issuer = value
+
+        @property
+        def tunnel_mode(self) -> str:
+            return str(getattr(self.inner, "tunnel_mode", ""))
+
+        @tunnel_mode.setter
+        def tunnel_mode(self, value: str) -> None:
+            if hasattr(self.inner, "tunnel_mode"):
+                self.inner.tunnel_mode = value
+
+        async def __call__(self, scope: Dict[str, Any], receive: Any, send: Any) -> None:
+            if scope.get("type") != "http":
+                await self.inner(scope, receive, send)
+                return
+            status_holder = [200]
+
+            async def _send_obs(message: Dict[str, Any]) -> None:
+                if message.get("type") == "http.response.start":
+                    status_holder[0] = int(message.get("status", 200))
+                await send(message)
+
+            await self.inner(scope, receive, _send_obs)
+            req_view = Request(scope)
+            cip, ua = _extract_req_client_meta(req_view)
+            _log_oauth_event(
+                self.event_name,
+                method=str(scope.get("method") or ""),
+                path=str(scope.get("path") or ""),
+                status_code=status_holder[0],
+                client_ip=cip,
+                user_agent=ua,
+            )
 
     auth_routes = create_auth_routes(
         eff_provider,
@@ -3660,20 +3927,23 @@ def create_protocol_app(
                 )
             )
         elif route.path == "/register":
+            reg_compat = RegisterGrantCompatASGI(route.app, tunnel_mode=eff_provider.tunnel_mode)
+            reg_wrapped = _OAuthTelemetryASGI(reg_compat, "oauth_register")
             routes.append(
                 Route(
                     "/register",
-                    endpoint=RegisterGrantCompatASGI(route.app, tunnel_mode=eff_provider.tunnel_mode),
+                    endpoint=reg_wrapped,
                     methods=route.methods,
                 )
             )
         elif route.path == "/revoke":
             routes.append(Route("/revoke", endpoint=cors_middleware(revoke, ["POST", "OPTIONS"]), methods=["POST", "OPTIONS"]))
         elif route.path == "/authorize":
+            iss_mw = IssuerResponseMiddleware(route.app, eff_provider.issuer, provider=eff_provider)
             routes.append(
                 Route(
                     "/authorize",
-                    endpoint=IssuerResponseMiddleware(route.app, eff_provider.issuer, provider=eff_provider),
+                    endpoint=_OAuthTelemetryASGI(iss_mw, "oauth_authorize"),
                     methods=route.methods,
                 )
             )
@@ -3693,6 +3963,7 @@ def create_protocol_app(
     def _build_protected_res_doc(request: Request, *, readonly: bool, embedded_prefix: str = "") -> JSONResponse:
         pub_now = _current_public_base(request, embedded_prefix=embedded_prefix)
         auth_srv = _current_issuer(request, embedded_prefix=embedded_prefix)
+        base_res_name = str(os.environ.get("COSMOS_RESOURCE_NAME") or "").strip() or "WebAI2PC"
         if readonly:
             return JSONResponse(
                 {
@@ -3700,7 +3971,7 @@ def create_protocol_app(
                     "authorization_servers": [auth_srv],
                     "scopes_supported": list(READONLY_SCOPES),
                     "bearer_methods_supported": ["header"],
-                    "resource_name": "LocalPC MCP (Read-Only)",
+                    "resource_name": f"{base_res_name} (Read-Only)",
                 },
                 headers={"Cache-Control": "no-store"},
             )
@@ -3710,7 +3981,7 @@ def create_protocol_app(
                 "authorization_servers": [auth_srv],
                 "scopes_supported": list(SCOPES),
                 "bearer_methods_supported": ["header"],
-                "resource_name": "LocalPC MCP",
+                "resource_name": base_res_name,
             },
             headers={"Cache-Control": "no-store"},
         )

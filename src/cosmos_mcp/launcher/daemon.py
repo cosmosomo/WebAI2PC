@@ -60,6 +60,7 @@ from cosmos_mcp.launcher.bootstrap import (
     read_package_init_version,
     resolve_persisted_src_dir,
     resolve_windowless_python,
+    resolve_direct_repo_src,
     sync_portable_app_src,
 )
 from cosmos_mcp.launcher.tray import WindowsSystemTrayController
@@ -689,9 +690,24 @@ def sync_repo_src_to_app_src(state_root: Path, *, explicit_restart: bool = False
     if repo_src is None:
         return None
     rec_p = repo_source_record_path(st_root)
+    existing_direct = False
+    if rec_p.is_file():
+        with contextlib.suppress(Exception):
+            prev_doc = json.loads(rec_p.read_text(encoding="utf-8-sig"))
+            if isinstance(prev_doc, dict):
+                existing_direct = bool(prev_doc.get("direct_repo_mode"))
+    direct_src = resolve_direct_repo_src(st_root)
+    if direct_src is not None:
+        existing_direct = True
+        repo_src = direct_src
     with contextlib.suppress(Exception):
         rec_p.parent.mkdir(parents=True, exist_ok=True)
-        atomic_write_json(rec_p, {"repo_src": str(repo_src), "updated_at": round(time.time(), 3)})
+        rec_payload: Dict[str, Any] = {"repo_src": str(repo_src), "updated_at": round(time.time(), 3)}
+        if existing_direct:
+            rec_payload["direct_repo_mode"] = True
+        atomic_write_json(rec_p, rec_payload)
+    if existing_direct:
+        return repo_src
 
     force_sync = False
     if explicit_restart:
@@ -4982,6 +4998,11 @@ class StandaloneSupervisorLoop:
             env["PYTHONPATH"] = f"{persisted_src}{os.pathsep}{existing_pp}" if existing_pp else str(persisted_src)
 
         loaded_cfg = self._read_cfg_doc()
+        custom_res_name = str(loaded_cfg.get("resource_name") or "").strip()
+        if custom_res_name and not env.get("COSMOS_RESOURCE_NAME"):
+            env["COSMOS_RESOURCE_NAME"] = custom_res_name
+        if resolve_direct_repo_src(self.state_root) is not None:
+            env["COSMOS_DIRECT_REPO_SRC"] = "1"
         cfg_tunnel_mode = str(loaded_cfg.get("tunnel_mode") or "").strip().lower()
         eff_tunnel_mode = cfg_tunnel_mode or self.mode or "local"
         eff_tp = _norm_prefix(str(loaded_cfg.get("tool_prefix") or self.tool_prefix or self.prefix))

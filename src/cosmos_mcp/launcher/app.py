@@ -1998,12 +1998,13 @@ def create_jsonrpc_lite_server(
     dispatcher = KernelDispatcher(policy)
     _mount_l1_capabilities(dispatcher, policy, guard, proc_mgr, mcp_port=port, mcp_public_url=f"http://{host}:{port}")
     srv_tp = getattr(policy, "tool_prefix", policy.eff_prefix)
+    base_lite_name = str(os.environ.get("COSMOS_RESOURCE_NAME") or "").strip() or "WebAI2PC"
     return JsonRpcLiteServer(
         dispatcher,
         host=host,
         port=port,
         auth_secret=str(creds["local_api_token"]),
-        server_name=f"cosmos_{srv_tp}_mcp" if srv_tp != "pc" else "cosmos_mcp",
+        server_name=f"{base_lite_name} ({srv_tp})" if srv_tp != "pc" else base_lite_name,
         server_version=PRODUCT_VERSION,
         instructions_fn=lambda ro: build_server_instructions(dispatcher, policy, readonly_only=ro),
     )

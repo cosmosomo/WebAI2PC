@@ -4412,6 +4412,7 @@ class OAuthProvider:
     def is_token_resource_valid_for_current_request(self, tok_res: Optional[str]) -> bool:
         if not tok_res:
             return False
+        self.get_effective_trusted_gateways()
         norm_tok = str(tok_res).strip().rstrip("/")
         if norm_tok in (PAT_FULL_RESOURCE, PAT_READONLY_RESOURCE):
             req_gw = _REQUEST_GATEWAY_VAR.get()
@@ -4449,6 +4450,7 @@ class OAuthProvider:
         force_readonly: bool = False,
     ) -> Optional[str]:
         """Validate explicit `POST /token` `resource` (RFC 8707): allowlist, zero cross-gateway switch, zero readonly->full escalation."""
+        self.get_effective_trusted_gateways()
         raw_req_res = _REQUEST_TOKEN_RESOURCE_VAR.get()
         if raw_req_res is None:
             if not bound_resource:

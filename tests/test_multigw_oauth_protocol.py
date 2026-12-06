@@ -941,3 +941,357 @@ def test_vps_hub_offline_pc_node_list_dir_dot_returns_err_node_offline(tmp_path:
             app.state.watchdog.stop()
 
     asyncio.run(_run())
+
+
+def test_mcp_initialize_server_info_defaults_to_webai2pc(tmp_path: Path, monkeypatch: Any) -> None:
+    """MCP `initialize` and OAuth protected-resource metadata MUST default display/server name to `WebAI2PC` (never `local_pc_mcp`)."""
+    monkeypatch.delenv("COSMOS_RESOURCE_NAME", raising=False)
+    state_root = tmp_path / "state_brand"
+    ws_dir = tmp_path / "ws_brand"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    port = 18799
+    base_url = "https://brand.workers.dev"
+    _write_multigw_service_cfg(
+        state_root,
+        port=port,
+        workspace=ws_dir,
+        gateways={
+            "instant": {"enabled": False, "submode": "public_gateway", "public_url": ""},
+            "workers_dev": {"enabled": True, "submode": "workers_dev", "public_url": base_url},
+            "self_hosted": {"enabled": False, "submode": "vps_hub", "public_url": ""},
+        },
+        selected_gateway="workers_dev",
+        tunnel_mode="workers_dev",
+        public_base=base_url,
+    )
+    app = create_standalone_app(
+        state_dir=str(state_root),
+        port=port,
+        workspace=str(ws_dir),
+        tunnel_mode="workers_dev",
+    )
+    gw_hdrs = _tunnel_relay_headers(port, "brand.workers.dev")
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-test"
+    try:
+        with TestClient(app, base_url=base_url) as browser:
+            local_loop = TestClient(app, base_url=f"http://127.0.0.1:{port}", client=("127.0.0.1", 51234))
+            pr_main = browser.get("/.well-known/oauth-protected-resource", headers=gw_hdrs).json()
+            pr_ro = browser.get("/.well-known/oauth-protected-resource/mcp/readonly", headers=gw_hdrs).json()
+            assert pr_main["resource_name"] == "WebAI2PC"
+            assert pr_ro["resource_name"] == "WebAI2PC (Read-Only)"
+
+            def _mint_via_bridge(res_url: str, grant_scope: str) -> str:
+                verifier, challenge = _pkce_pair()
+                r_reg = browser.post(
+                    "/register",
+                    headers=gw_hdrs,
+                    json={
+                        "client_name": "Google-Gemini",
+                        "redirect_uris": [redirect_uri],
+                        "grant_types": ["authorization_code", "refresh_token"],
+                        "response_types": ["code"],
+                        "token_endpoint_auth_method": "client_secret_post",
+                    },
+                )
+                assert r_reg.status_code in (200, 201), r_reg.text
+                reg_doc = r_reg.json()
+                cid = reg_doc["client_id"]
+                csec = reg_doc["client_secret"]
+                r_auth = browser.get(
+                    "/authorize",
+                    headers=gw_hdrs,
+                    params={
+                        "response_type": "code",
+                        "client_id": cid,
+                        "redirect_uri": redirect_uri,
+                        "code_challenge": challenge,
+                        "code_challenge_method": "S256",
+                        "state": "st_" + secrets.token_hex(6),
+                        "resource": res_url,
+                    },
+                    follow_redirects=False,
+                )
+                ticket = parse_qs(urlsplit(r_auth.headers["location"]).query)["ticket"][0]
+                r_cg = browser.get(f"/consent?ticket={ticket}", headers={**gw_hdrs, "Accept": "text/html"})
+                csrf = _extract_csrf_from_html(r_cg.text)
+                r_cp = browser.post(
+                    "/consent",
+                    headers={
+                        **gw_hdrs,
+                        "Accept": "text/html",
+                        "Origin": base_url,
+                        "Referer": f"{base_url}/consent?ticket={ticket}",
+                    },
+                    data={
+                        "ticket": ticket,
+                        "csrf": csrf,
+                        "auth_mode": "local_bridge",
+                        "grant_scope": grant_scope,
+                        "session_ttl": "30d",
+                    },
+                    follow_redirects=False,
+                )
+                nonce = parse_qs(urlsplit(r_cp.headers["location"]).query)["nonce"][0]
+                r_lb = local_loop.get(
+                    "/oauth/local-bridge",
+                    params={"ticket": ticket, "nonce": nonce},
+                    headers={"Host": f"127.0.0.1:{port}", "Accept": "text/html"},
+                    follow_redirects=False,
+                )
+                proof = parse_qs(urlsplit(r_lb.headers["location"]).query)["proof"][0]
+                r_done = browser.get(
+                    "/consent/complete",
+                    params={"ticket": ticket, "proof": proof},
+                    headers={**gw_hdrs, "Accept": "text/html"},
+                    follow_redirects=False,
+                )
+                code = parse_qs(urlsplit(r_done.headers["location"]).query)["code"][0]
+                r_tok = browser.post(
+                    "/token",
+                    headers=gw_hdrs,
+                    data={
+                        "grant_type": "authorization_code",
+                        "code": code,
+                        "redirect_uri": redirect_uri,
+                        "client_id": cid,
+                        "client_secret": csec,
+                        "code_verifier": verifier,
+                        "resource": res_url,
+                    },
+                )
+                assert r_tok.status_code == 200, r_tok.text
+                return str(r_tok.json()["access_token"])
+
+            tok_main = _mint_via_bridge(f"{base_url}/mcp", "default")
+            tok_ro = _mint_via_bridge(f"{base_url}/mcp/readonly", "readonly")
+
+            init_payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {},
+                    "clientInfo": {"name": "Google-Gemini", "version": "1.0"},
+                },
+            }
+            for ua in ("Google-Agent", "Generic-MCP/1.0"):
+                r_init = browser.post(
+                    "/mcp",
+                    json=init_payload,
+                    headers={
+                        **gw_hdrs,
+                        "Authorization": f"Bearer {tok_main}",
+                        "Accept": "application/json, text/event-stream",
+                        "User-Agent": ua,
+                    },
+                )
+                assert r_init.status_code == 200, r_init.text
+                srv_info = r_init.json()["result"]["serverInfo"]
+                assert srv_info["name"] == "WebAI2PC"
+                assert srv_info["title"] == "WebAI2PC"
+
+            r_init_ro = browser.post(
+                "/mcp/readonly",
+                json=init_payload,
+                headers={
+                    **gw_hdrs,
+                    "Authorization": f"Bearer {tok_ro}",
+                    "Accept": "application/json, text/event-stream",
+                    "User-Agent": "Google-Agent",
+                },
+            )
+            assert r_init_ro.status_code == 200, r_init_ro.text
+            srv_info_ro = r_init_ro.json()["result"]["serverInfo"]
+            assert srv_info_ro["name"] == "WebAI2PC (Read-Only)"
+            assert srv_info_ro["title"] == "WebAI2PC (Read-Only)"
+    finally:
+        app.state.watchdog.stop()
+
+
+def test_consent_ticket_single_use_replay_blocked_and_ipv6_csp_and_basic_auth(tmp_path: Path) -> None:
+    """Verify IPv6 `[::1]` CSP, `consent_sess` + CSRF cookie cleanup on completion, Basic/Post dual auth, and strict replay rejection."""
+    import base64
+
+    state_root = tmp_path / "state_replay_guard"
+    ws_dir = tmp_path / "ws_replay_guard"
+    ws_dir.mkdir(parents=True, exist_ok=True)
+    port = 18802
+    base_url = "https://replay-guard.workers.dev"
+    _write_multigw_service_cfg(
+        state_root,
+        port=port,
+        workspace=ws_dir,
+        gateways={
+            "instant": {"enabled": False, "submode": "public_gateway", "public_url": ""},
+            "workers_dev": {"enabled": True, "submode": "workers_dev", "public_url": base_url},
+            "self_hosted": {"enabled": False, "submode": "vps_hub", "public_url": ""},
+        },
+        selected_gateway="workers_dev",
+        tunnel_mode="workers_dev",
+        public_base=base_url,
+    )
+    app = create_standalone_app(
+        state_dir=str(state_root),
+        port=port,
+        workspace=str(ws_dir),
+        tunnel_mode="workers_dev",
+    )
+    gw_hdrs = _tunnel_relay_headers(port, "replay-guard.workers.dev")
+    redirect_uri = "https://oauth-redirect.googleusercontent.com/r/user_bound_custom-mcp-replay"
+    try:
+        with TestClient(app, base_url=base_url) as browser:
+            ipv6_loop = TestClient(app, base_url=f"http://localhost:{port}", client=("::1", 52345))
+            verifier, challenge = _pkce_pair()
+            r_reg = browser.post(
+                "/register",
+                headers=gw_hdrs,
+                json={
+                    "client_name": "Google-Gemini",
+                    "redirect_uris": [redirect_uri],
+                    "grant_types": ["authorization_code", "refresh_token"],
+                    "response_types": ["code"],
+                    "token_endpoint_auth_method": "client_secret_post",
+                },
+            )
+            assert r_reg.status_code in (200, 201), r_reg.text
+            reg_doc = r_reg.json()
+            cid = reg_doc["client_id"]
+            csec = reg_doc["client_secret"]
+
+            r_auth = browser.get(
+                "/authorize",
+                headers=gw_hdrs,
+                params={
+                    "response_type": "code",
+                    "client_id": cid,
+                    "redirect_uri": redirect_uri,
+                    "code_challenge": challenge,
+                    "code_challenge_method": "S256",
+                    "state": "st_replay_check",
+                    "resource": f"{base_url}/mcp",
+                },
+                follow_redirects=False,
+            )
+            ticket = parse_qs(urlsplit(r_auth.headers["location"]).query)["ticket"][0]
+            r_cg = browser.get(f"/consent?ticket={ticket}", headers={**gw_hdrs, "Accept": "text/html"})
+            assert r_cg.status_code == 200
+            csp_hdr = r_cg.headers.get("content-security-policy", "")
+            assert "http://[::1]:*" in csp_hdr, f"IPv6 loopback missing from CSP: {csp_hdr}"
+            csrf = _extract_csrf_from_html(r_cg.text)
+
+            prov = app.state.provider
+            assert prov.store.get("consent", ticket) is not None
+            assert prov.store.get("consent_sess", f"consent_sess:{ticket}") is not None
+            assert prov.store.get("consent_sess", ticket) is not None
+
+            r_cp = browser.post(
+                "/consent",
+                headers={
+                    **gw_hdrs,
+                    "Accept": "text/html",
+                    "Origin": base_url,
+                    "Referer": f"{base_url}/consent?ticket={ticket}",
+                },
+                data={
+                    "ticket": ticket,
+                    "csrf": csrf,
+                    "auth_mode": "local_bridge",
+                    "grant_scope": "default",
+                    "session_ttl": "30d",
+                },
+                follow_redirects=False,
+            )
+            assert r_cp.status_code == 302
+            nonce = parse_qs(urlsplit(r_cp.headers["location"]).query)["nonce"][0]
+            # During two-hop bridge, consent_sess MUST still exist until /consent/complete finishes
+            assert prov.store.get("consent_sess", ticket) is not None
+
+            r_lb = ipv6_loop.get(
+                "/oauth/local-bridge",
+                params={"ticket": ticket, "nonce": nonce},
+                headers={"Host": f"[::1]:{port}", "Accept": "text/html"},
+                follow_redirects=False,
+            )
+            assert r_lb.status_code == 302, r_lb.text
+            proof = parse_qs(urlsplit(r_lb.headers["location"]).query)["proof"][0]
+
+            # Bad sample 1: Replaying /oauth/local-bridge nonce MUST fail 403
+            r_lb_replay = ipv6_loop.get(
+                "/oauth/local-bridge",
+                params={"ticket": ticket, "nonce": nonce},
+                headers={"Host": f"[::1]:{port}", "Accept": "text/html"},
+                follow_redirects=False,
+            )
+            assert r_lb_replay.status_code == 403
+
+            r_done = browser.get(
+                "/consent/complete",
+                params={"ticket": ticket, "proof": proof},
+                headers={**gw_hdrs, "Accept": "text/html"},
+                follow_redirects=False,
+            )
+            assert r_done.status_code == 302
+            code = parse_qs(urlsplit(r_done.headers["location"]).query)["code"][0]
+
+            # Ticket & consent_sess MUST be 100% single-use consumed immediately on completion, and CSRF cookie cleared
+            assert prov.store.get("consent", ticket) is None
+            assert prov.store.get("consent_sess", f"consent_sess:{ticket}") is None
+            assert prov.store.get("consent_sess", ticket) is None
+            set_cookies = "\n".join(r_done.headers.get_list("set-cookie"))
+            assert prov.consent_cookie(ticket) in set_cookies and "Max-Age=0" in set_cookies
+
+            # Bad sample 2: Foreign browser replaying /consent/complete with captured ticket+proof MUST be blocked 403
+            attacker = TestClient(app, base_url=base_url)
+            r_foreign = attacker.get(
+                "/consent/complete",
+                params={"ticket": ticket, "proof": proof},
+                headers={**gw_hdrs, "Accept": "text/html"},
+                follow_redirects=False,
+            )
+            assert r_foreign.status_code == 403
+
+            # Exchange authorization_code using RFC 6749 Basic header (even though DCR registered client_secret_post)
+            basic_b64 = base64.b64encode(f"{cid}:{csec}".encode("utf-8")).decode("ascii")
+            r_tok = browser.post(
+                "/token",
+                headers={**gw_hdrs, "Authorization": f"Basic {basic_b64}"},
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": verifier,
+                    "resource": f"{base_url}/mcp",
+                },
+            )
+            assert r_tok.status_code == 200, r_tok.text
+
+            # Bad sample 3: Replaying consumed authorization_code at /token MUST fail 400 invalid_grant
+            r_tok_replay = browser.post(
+                "/token",
+                headers={**gw_hdrs, "Authorization": f"Basic {basic_b64}"},
+                data={
+                    "grant_type": "authorization_code",
+                    "code": code,
+                    "redirect_uri": redirect_uri,
+                    "code_verifier": verifier,
+                    "resource": f"{base_url}/mcp",
+                },
+            )
+            assert r_tok_replay.status_code == 400
+            assert r_tok_replay.json().get("error") == "invalid_grant"
+
+            # Bad sample 4: Replaying /consent/complete or POST /consent after code consumption NEVER issues a new code
+            r_done_after = browser.get(
+                "/consent/complete",
+                params={"ticket": ticket, "proof": proof},
+                headers={**gw_hdrs, "Accept": "text/html"},
+                follow_redirects=False,
+            )
+            assert r_done_after.status_code == 200
+            assert "location" not in r_done_after.headers
+            assert (state_root / "logs" / "oauth_events.jsonl").is_file()
+    finally:
+        app.state.watchdog.stop()
+
+

@@ -36,6 +36,8 @@ EXCLUDED_DIR_NAMES: frozenset[str] = frozenset(
         "wheels",
         "python-embed",
         ".benchmarks",
+        ".dev-docs",
+        "_private",
     }
 )
 EXCLUDED_SUFFIXES: Tuple[str, ...] = (".pyc", ".pyo", ".pyd", ".bak")
@@ -266,6 +268,8 @@ _FORBIDDEN_TRACKED_DIRS: Tuple[str, ...] = (
     ".interface-design/",
     ".audit_screenshots/",
     ".benchmarks/",
+    ".dev-docs/",
+    "_private/",
 )
 _ALLOWED_PNG_TEXT_KEYS: frozenset[str] = frozenset(
     {

@@ -16,6 +16,8 @@ python-embed/
 .mypy_cache/
 .ruff_cache/
 .Audit_Screenshots/
+.dev-docs/
+_private/
 .DS_Store
 .env
 .env.*

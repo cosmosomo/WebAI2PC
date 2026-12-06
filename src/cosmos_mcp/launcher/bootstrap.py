@@ -251,18 +251,50 @@ def ensure_embed_pth_site_enabled(
     return updated
 
 
+def resolve_direct_repo_src(state_root: Optional[Path] = None) -> Optional[Path]:
+    """Return canonical upstream `src` directory when direct single-source mode is enabled for `state_root`."""
+    env_raw = (os.environ.get("COSMOS_DIRECT_REPO_SRC") or "").strip()
+    if env_raw:
+        if env_raw.lower() in ("1", "true", "yes", "on"):
+            env_repo = (os.environ.get("COSMOS_REPO_SRC") or "").strip()
+            cand = Path(env_repo).expanduser() if env_repo else find_repo_src_dir()
+            if cand is not None:
+                with contextlib.suppress(OSError):
+                    resolved = cand.resolve()
+                    if (resolved / "cosmos_mcp" / "__init__.py").is_file():
+                        return resolved
+        elif env_raw.lower() not in ("0", "false", "no", "off"):
+            with contextlib.suppress(OSError):
+                resolved = Path(env_raw).expanduser().resolve()
+                if (resolved / "cosmos_mcp" / "__init__.py").is_file():
+                    return resolved
+    if state_root is not None:
+        rec_fp = Path(state_root).expanduser() / "state" / "repo_source.json"
+        if rec_fp.is_file():
+            with contextlib.suppress(Exception):
+                doc = json.loads(rec_fp.read_text(encoding="utf-8-sig"))
+                if isinstance(doc, dict) and bool(doc.get("direct_repo_mode")) and doc.get("repo_src"):
+                    resolved = Path(str(doc["repo_src"])).expanduser().resolve()
+                    if (resolved / "cosmos_mcp" / "__init__.py").is_file():
+                        return resolved
+    return None
+
+
 def find_embedded_python_exe(
     repo_root: Optional[Path] = None,
     state_root: Optional[Path] = None,
 ) -> Optional[Path]:
     """Locate bundled `python-embed/python.exe` (or `python-embed/bin/python3`) if present.
 
-    When `repo_root` is omitted and `state_root` is provided, `<state_root>/python-embed` is checked first so
-    self-contained state runtimes take precedence over external repo paths.
+    When `repo_root` is omitted and `state_root` is provided, `<state_root>/python-embed` is checked first unless
+    `direct_repo_mode` pins `state_root` directly to the canonical repository root.
     """
     search_bases: List[Path] = []
     if repo_root is not None:
         search_bases.append(Path(repo_root))
+    direct_src = resolve_direct_repo_src(state_root) if state_root is not None else None
+    if direct_src is not None:
+        search_bases.append(direct_src.parent)
     if state_root is not None:
         search_bases.append(Path(state_root))
     detected_repo = find_repo_root()
@@ -778,6 +810,9 @@ def sync_portable_app_src(
 ) -> Optional[Path]:
     """Sync uninstalled `src/cosmos_mcp` (and `host_skills`) into `<state_root>/app_src` with anti-downgrade guard."""
     st_root = Path(state_root).expanduser().resolve()
+    direct_src = resolve_direct_repo_src(st_root)
+    if direct_src is not None:
+        return direct_src
     app_src = (st_root / "app_src").resolve()
     src_dir = (Path(source_src_dir).expanduser().resolve() if source_src_dir is not None else find_repo_src_dir())
 
@@ -913,8 +948,11 @@ def sync_portable_app_src(
 
 
 def resolve_persisted_src_dir(state_root: Optional[Path] = None) -> Optional[Path]:
-    """Return `<state_root>/app_src` (syncing if running from uninstalled checkout), falling back to `find_repo_src_dir()`."""
+    """Return direct canonical `repo_src` (when enabled) or `<state_root>/app_src`, falling back to `find_repo_src_dir()`."""
     if state_root is not None:
+        direct_src = resolve_direct_repo_src(state_root)
+        if direct_src is not None:
+            return direct_src
         synced = sync_portable_app_src(state_root)
         if synced is not None and (synced / "cosmos_mcp" / "__init__.py").is_file():
             return synced
