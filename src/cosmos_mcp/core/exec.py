@@ -21,6 +21,7 @@ from cosmos_mcp.core.multimodal import get_multimodal_capabilities
 from cosmos_mcp.core.proc import (
     DEFAULT_BG_MAX_TTL_SECONDS,
     ProcessManager,
+    compose_runtime_truth_fields,
     resolve_rich_python,
 )
 from cosmos_mcp.core.path_heal import heal_and_resolve_path
@@ -471,7 +472,18 @@ def get_status(
         }
         if disk is not None:
             merged["disk"] = disk
-        for k in ("device_label", "prefix", "tool_prefix", "toolset_profile"):
+        for k in (
+            "device_label",
+            "prefix",
+            "tool_prefix",
+            "toolset_profile",
+            "git_sha",
+            "code_fingerprint",
+            "loaded_from",
+            "started_iso",
+            "audit_sink_path",
+            "audit_status",
+        ):
             if pol_extra.get(k) is not None:
                 merged["tool_prefix" if k == "prefix" else k] = pol_extra[k]
         return merged
@@ -517,9 +529,26 @@ def get_status(
     }
     if disk is not None:
         out["disk"] = disk
-    for opt_k in ("device_label", "toolset_profile", "prompt_profile", "enabled_packs", "keep_awake", "active_tool_count", "version"):
+    truth_defaults = compose_runtime_truth_fields()
+    for opt_k in (
+        "device_label",
+        "toolset_profile",
+        "prompt_profile",
+        "enabled_packs",
+        "keep_awake",
+        "active_tool_count",
+        "version",
+        "git_sha",
+        "code_fingerprint",
+        "loaded_from",
+        "started_iso",
+        "audit_sink_path",
+        "audit_status",
+    ):
         if pol_extra.get(opt_k) is not None:
             out[opt_k] = pol_extra[opt_k]
+    for tk, tv in truth_defaults.items():
+        out.setdefault(tk, tv)
 
     clean_open = str(open_page or "").strip()
     clean_guide = str(guide or "").strip()

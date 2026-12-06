@@ -21,6 +21,7 @@ import base64
 import contextlib
 import ctypes
 from datetime import datetime, timezone
+import hashlib
 import json
 import logging
 import os
@@ -35,6 +36,7 @@ import threading
 import time
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
+from cosmos_mcp.core.contracts import AuditEvent
 from cosmos_mcp.core.guard import (
     CREATE_NO_WINDOW,
     DEFAULT_GUARD,
@@ -47,6 +49,7 @@ from cosmos_mcp.core.guard import (
     get_active_session_confinement,
     get_discovered_toolchain_dirs,
     get_stripped_host_path,
+    redact_sensitive_output,
 )
 from cosmos_mcp.core.net_power import SleepInhibitor
 from cosmos_mcp.core.os_proc_inspect import (
@@ -1985,6 +1988,407 @@ def append_audit_log(audit_path: Union[str, Path], entry: Dict[str, Any]) -> Non
         LOGGER.warning("audit log write failed: %s", exc)
 
 
+_PROCESS_STARTED_ISO: str = datetime.now(timezone.utc).isoformat()
+_RUNTIME_TRUTH_LOCK = threading.Lock()
+_RUNTIME_TRUTH_CACHE: Optional[Dict[str, str]] = None
+_FINGERPRINT_NORM_RE = re.compile(r"\b(?:0x[0-9a-fA-F]+|\d{3,}|call_\d+_[0-9a-f]+)\b")
+
+
+def _resolve_git_sha_pure_stdlib(start_dir: Path) -> str:
+    """Resolve current Git short SHA via pure filesystem reads (supports worktree `.git` files & packed-refs)."""
+    try:
+        for cand in (start_dir, *start_dir.parents):
+            dot_git = cand / ".git"
+            if dot_git.is_dir():
+                git_dir = dot_git
+                common_dir = dot_git
+            elif dot_git.is_file():
+                raw_ptr = dot_git.read_text(encoding="utf-8", errors="replace").strip()
+                if not raw_ptr.lower().startswith("gitdir:"):
+                    continue
+                ptr_s = raw_ptr.split(":", 1)[1].strip()
+                git_dir = (cand / ptr_s).resolve() if not Path(ptr_s).is_absolute() else Path(ptr_s).resolve()
+                commondir_fp = git_dir / "commondir"
+                if commondir_fp.is_file():
+                    cd_rel = commondir_fp.read_text(encoding="utf-8", errors="replace").strip()
+                    common_dir = (git_dir / cd_rel).resolve() if not Path(cd_rel).is_absolute() else Path(cd_rel).resolve()
+                else:
+                    common_dir = git_dir
+            else:
+                continue
+
+            head_fp = git_dir / "HEAD"
+            if not head_fp.is_file():
+                continue
+            head_txt = head_fp.read_text(encoding="utf-8", errors="replace").strip()
+            if head_txt.startswith("ref:"):
+                ref_rel = head_txt.split(":", 1)[1].strip()
+                for base_d in (git_dir, common_dir):
+                    ref_fp = base_d / ref_rel
+                    if ref_fp.is_file():
+                        sha = ref_fp.read_text(encoding="utf-8", errors="replace").strip()
+                        if len(sha) >= 7:
+                            return sha[:7]
+                packed_fp = common_dir / "packed-refs"
+                if packed_fp.is_file():
+                    for ln in packed_fp.read_text(encoding="utf-8", errors="replace").splitlines():
+                        s_ln = ln.strip()
+                        if not s_ln or s_ln.startswith(("#", "^")):
+                            continue
+                        parts = s_ln.split()
+                        if len(parts) >= 2 and parts[1] == ref_rel and len(parts[0]) >= 7:
+                            return parts[0][:7]
+            elif len(head_txt) >= 7 and re.fullmatch(r"[0-9a-fA-F]{7,40}", head_txt):
+                return head_txt[:7]
+            break
+    except Exception:
+        pass
+    env_ref = (os.environ.get("COSMOS_GIT_REF") or "").strip()
+    return env_ref or "unknown"
+
+
+def _compute_package_code_fingerprint(pkg_root: Path) -> str:
+    """Compute deterministic LF-normalized SHA-256 prefix (16 hex) over all `cosmos_mcp` `.py` sources."""
+    h = hashlib.sha256()
+    try:
+        py_files = sorted(p for p in pkg_root.rglob("*.py") if "__pycache__" not in p.parts and p.is_file())
+        for fp in py_files:
+            rel_posix = fp.relative_to(pkg_root).as_posix()
+            raw = fp.read_bytes().replace(b"\r\n", b"\n")
+            h.update(rel_posix.encode("utf-8"))
+            h.update(b"\x00")
+            h.update(raw)
+            h.update(b"\x00")
+        return h.hexdigest()[:16]
+    except Exception:
+        return "unknown"
+
+
+def get_runtime_truth_stamp(*, force_refresh: bool = False) -> Dict[str, str]:
+    """Return cached process-startup runtime truth stamp (`git_sha`, `code_fingerprint`, `loaded_from`, `started_iso`)."""
+    global _RUNTIME_TRUTH_CACHE
+    with _RUNTIME_TRUTH_LOCK:
+        if _RUNTIME_TRUTH_CACHE is not None and not force_refresh:
+            return dict(_RUNTIME_TRUTH_CACHE)
+        pkg_root = Path(__file__).resolve().parents[1]
+        stamp = {
+            "git_sha": _resolve_git_sha_pure_stdlib(pkg_root),
+            "code_fingerprint": _compute_package_code_fingerprint(pkg_root),
+            "loaded_from": str(pkg_root),
+            "started_iso": _PROCESS_STARTED_ISO,
+        }
+        _RUNTIME_TRUTH_CACHE = stamp
+        return dict(stamp)
+
+
+def append_rotating_jsonl(
+    target_path: Union[str, Path],
+    record: Dict[str, Any],
+    *,
+    max_bytes: int = MAX_AUDIT_LOG_BYTES,
+) -> Tuple[bool, str]:
+    """Atomically append one JSON line to `target_path` with size-based `.1` rotation; never raises."""
+    try:
+        p = Path(target_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        raw_line = json.dumps(record, ensure_ascii=False, default=str) + "\n"
+        line = raw_line.encode("utf-8", errors="replace").decode("utf-8")
+        cap = max(1024, int(max_bytes))
+        with _AUDIT_LOCK:
+            if p.exists():
+                with contextlib.suppress(OSError):
+                    if p.stat().st_size > cap:
+                        bak = p.with_name(p.name + ".1")
+                        p.replace(bak)
+            with p.open("a", encoding="utf-8") as fh:
+                fh.write(line)
+        return True, ""
+    except Exception as exc:
+        return False, f"{type(exc).__name__}: {exc}"
+
+
+def build_error_ledger_record(
+    *,
+    ts_iso: str,
+    epoch: float,
+    layer: str = "LOCAL_PC_MCP",
+    tool: str,
+    message: str,
+    code: str = "",
+    severity: str = "ERROR",
+    caller: str = "",
+    evidence: str = "",
+    source: str = "",
+    fault_kind: str = "",
+    retryable: Optional[bool] = None,
+    call_id: str = "",
+) -> Dict[str, Any]:
+    """Construct unified error ledger JSONL event readable by Studio diagnostics."""
+    clean_msg = redact_sensitive_output(str(message or "").strip())[:320]
+    clean_ev = redact_sensitive_output(str(evidence or "").strip())[:600]
+    eff_layer = (layer or "LOCAL_PC_MCP").strip().upper() or "LOCAL_PC_MCP"
+    eff_code = (code or "MCP_TOOL_ERROR").strip().upper()
+    eff_tool = (tool or "unknown").strip() or "unknown"
+    norm_msg = re.sub(r"\s+", " ", _FINGERPRINT_NORM_RE.sub("<N>", clean_msg))[:180]
+    sig = f"{eff_layer}|{eff_code}|{eff_tool}|{norm_msg}"
+    fp_hash = hashlib.sha1(sig.encode("utf-8", errors="replace")).hexdigest()[:12]
+    fp_id = f"fp_{fp_hash}"
+    dedup_seed = call_id or f"{ts_iso}|{eff_layer}|{eff_code}|{caller}|{eff_tool}|{clean_msg[:120]}"
+    dedup_key = hashlib.sha1(dedup_seed.encode("utf-8", errors="replace")).hexdigest()[:16]
+    human_needed = bool(
+        fault_kind == "precondition_locked"
+        and ("HUMAN" in eff_code or "HUMAN" in clean_msg.upper() or "PRESET" in eff_code)
+    )
+    eff_sev = "HUMAN_ACTION_NEEDED" if human_needed else (severity or "ERROR").upper()
+    rec: Dict[str, Any] = {
+        "event_id": f"err_{int(epoch * 1000)}_{dedup_key[:6]}",
+        "dedup_key": dedup_key,
+        "ts": ts_iso,
+        "epoch": round(float(epoch), 3),
+        "layer": eff_layer,
+        "severity": eff_sev,
+        "code": eff_code,
+        "alias": caller or "-",
+        "caller": caller or "",
+        "tool": eff_tool,
+        "fingerprint": fp_id,
+        "signature": sig,
+        "message": clean_msg,
+        "error": clean_msg,
+        "evidence": clean_ev,
+        "count": 1,
+        "human_action_required": human_needed,
+        "source": source or eff_layer.lower(),
+    }
+    if fault_kind:
+        rec["fault_kind"] = fault_kind
+    if retryable is not None:
+        rec["retryable"] = bool(retryable)
+    return rec
+
+
+class DiskAuditSink:
+    """Exception-safe, size-rotating JSONL audit & live error-ledger callback for `KernelDispatcher`."""
+
+    def __init__(
+        self,
+        audit_path: Union[str, Path],
+        *,
+        error_ledger_path: Optional[Union[str, Path]] = None,
+        mirror_audit_path: Optional[Union[str, Path]] = None,
+        node_layer: str = "pc",
+        error_layer: str = "LOCAL_PC_MCP",
+        max_bytes: int = MAX_AUDIT_LOG_BYTES,
+    ) -> None:
+        self.audit_path: Path = Path(audit_path).resolve()
+        self.error_ledger_path: Optional[Path] = Path(error_ledger_path).resolve() if error_ledger_path else None
+        cand_mirror = Path(mirror_audit_path).resolve() if mirror_audit_path else None
+        self.mirror_audit_path: Optional[Path] = (
+            cand_mirror if (cand_mirror is not None and cand_mirror != self.audit_path) else None
+        )
+        self.node_layer = (node_layer or "pc").strip() or "pc"
+        self.error_layer = (error_layer or "LOCAL_PC_MCP").strip().upper() or "LOCAL_PC_MCP"
+        self.max_bytes = max(1024, int(max_bytes))
+        self._stats_lock = threading.Lock()
+        self.write_ok_count: int = 0
+        self.write_fail_count: int = 0
+        self.error_event_count: int = 0
+        self.last_write_iso: Optional[str] = None
+        self.last_write_ok: Optional[bool] = None
+        self.last_write_error: str = ""
+        with contextlib.suppress(OSError):
+            if self.audit_path.is_file():
+                st = self.audit_path.stat()
+                self.last_write_iso = datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat()
+                self.last_write_ok = True
+
+    def __call__(self, event: AuditEvent) -> None:
+        try:
+            ts_dt = datetime.fromtimestamp(float(event.ts), tz=timezone.utc) if event.ts else datetime.now(timezone.utc)
+            ts_iso = ts_dt.isoformat()
+            epoch_val = round(float(event.ts or time.time()), 3)
+            if event.ok:
+                status_s = "ok"
+            elif getattr(event, "timed_out", False):
+                status_s = "timeout"
+            elif event.blocked_reason or getattr(event, "fault_kind", "") in ("sandbox_denied", "precondition_locked"):
+                status_s = "blocked"
+            else:
+                status_s = "error"
+
+            tgt_path = str(getattr(event, "target_path", "") or "")
+            cmd_prev = str(getattr(event, "command_preview", "") or "")
+            bytes_cnt = int(getattr(event, "bytes_count", 0) or 0)
+            exit_c = getattr(event, "exit_code", None)
+            t_out = bool(getattr(event, "timed_out", False))
+            err_code = str(getattr(event, "error_code", "") or "")
+            fk_val = str(getattr(event, "fault_kind", "") or "")
+            ret_val = getattr(event, "retryable", None)
+
+            audit_rec: Dict[str, Any] = {
+                "ts": ts_iso,
+                "epoch": epoch_val,
+                "epoch_ts": epoch_val,
+                "layer": self.node_layer,
+                "event": "mcp_end",
+                "call_id": event.call_id,
+                "caller": event.caller,
+                "tool": event.resolved_tool or event.tool,
+                "requested_tool": event.tool,
+                "resolved_tool": event.resolved_tool,
+                "base_name": event.base_name,
+                "safety_band": event.safety_band,
+                "tier": event.tier,
+                "ok": bool(event.ok),
+                "status": status_s,
+                "duration_ms": event.duration_ms,
+                "target_path": tgt_path,
+            }
+            if tgt_path:
+                audit_rec["path"] = tgt_path
+            if cmd_prev:
+                audit_rec["command"] = redact_sensitive_output(cmd_prev)[:240]
+            if bytes_cnt > 0:
+                audit_rec["bytes"] = bytes_cnt
+            if exit_c is not None:
+                audit_rec["exit_code"] = int(exit_c)
+            if t_out:
+                audit_rec["timed_out"] = True
+            if event.error:
+                audit_rec["error"] = redact_sensitive_output(event.error)[:400]
+            if event.blocked_reason:
+                audit_rec["blocked_reason"] = event.blocked_reason
+            if err_code:
+                audit_rec["error_code"] = err_code
+            if fk_val:
+                audit_rec["fault_kind"] = fk_val
+            if ret_val is not None:
+                audit_rec["retryable"] = bool(ret_val)
+
+            ok_w, err_w = append_rotating_jsonl(self.audit_path, audit_rec, max_bytes=self.max_bytes)
+            if self.mirror_audit_path is not None:
+                append_rotating_jsonl(self.mirror_audit_path, audit_rec, max_bytes=self.max_bytes)
+
+            err_written = False
+            if not event.ok and self.error_ledger_path is not None:
+                eff_code = (
+                    err_code
+                    or (f"GUARD_{event.blocked_reason.upper()}" if event.blocked_reason else "")
+                    or ("MCP_TOOL_TIMEOUT" if t_out else f"MCP_TOOL_{status_s.upper()}")
+                )
+                sev = "WARN" if status_s == "blocked" else "ERROR"
+                msg_body = event.error or f"{event.resolved_tool or event.tool} failed ({status_s})"
+                ev_detail = f"caller={event.caller or '-'} | path={tgt_path or '-'} | cmd={cmd_prev[:160]} | err={event.error[:240]}"
+                err_rec = build_error_ledger_record(
+                    ts_iso=ts_iso,
+                    epoch=epoch_val,
+                    layer=self.error_layer,
+                    tool=event.resolved_tool or event.tool,
+                    message=msg_body,
+                    code=eff_code,
+                    severity=sev,
+                    caller=event.caller,
+                    evidence=ev_detail,
+                    source=str(self.audit_path.name),
+                    fault_kind=fk_val,
+                    retryable=ret_val,
+                    call_id=event.call_id,
+                )
+                ok_e, _ = append_rotating_jsonl(self.error_ledger_path, err_rec, max_bytes=self.max_bytes)
+                err_written = ok_e
+
+            with self._stats_lock:
+                if ok_w:
+                    self.write_ok_count += 1
+                    self.last_write_iso = ts_iso
+                    self.last_write_ok = True
+                    self.last_write_error = ""
+                else:
+                    self.write_fail_count += 1
+                    self.last_write_ok = False
+                    self.last_write_error = err_w
+                if err_written:
+                    self.error_event_count += 1
+        except Exception as exc:
+            with self._stats_lock:
+                self.write_fail_count += 1
+                self.last_write_ok = False
+                self.last_write_error = f"{type(exc).__name__}: {exc}"
+
+    def status_snapshot(self) -> Dict[str, Any]:
+        with self._stats_lock:
+            ok_cnt = self.write_ok_count
+            fail_cnt = self.write_fail_count
+            err_cnt = self.error_event_count
+            last_iso = self.last_write_iso
+            last_ok = self.last_write_ok
+            last_err = self.last_write_error
+        file_exists = False
+        with contextlib.suppress(OSError):
+            file_exists = self.audit_path.is_file()
+        snap: Dict[str, Any] = {
+            "active": True,
+            "sink_path": str(self.audit_path),
+            "error_sink_path": str(self.error_ledger_path) if self.error_ledger_path is not None else "",
+            "file_exists": file_exists,
+            "write_ok_count": ok_cnt,
+            "write_fail_count": fail_cnt,
+            "error_event_count": err_cnt,
+            "last_write_iso": last_iso,
+            "last_write_ok": last_ok,
+        }
+        if last_err:
+            snap["last_write_error"] = last_err
+        return snap
+
+
+def compose_runtime_truth_fields(
+    audit_sink: Optional[Any] = None,
+    *,
+    fallback_audit_path: Optional[Union[str, Path]] = None,
+    fallback_last_write_iso: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Build backward-compatible runtime self-attestation dict for `/healthz` and `get_status`."""
+    stamp = get_runtime_truth_stamp()
+    snap_fn = getattr(audit_sink, "status_snapshot", None) if audit_sink is not None else None
+    if callable(snap_fn):
+        aud_snap = snap_fn()
+        sink_p = str(aud_snap.get("sink_path") or "")
+    elif fallback_audit_path is not None:
+        fp = Path(fallback_audit_path)
+        f_exists = False
+        mtime_iso = fallback_last_write_iso
+        with contextlib.suppress(OSError):
+            f_exists = fp.is_file()
+            if f_exists and not mtime_iso:
+                mtime_iso = datetime.fromtimestamp(fp.stat().st_mtime, tz=timezone.utc).isoformat()
+        sink_p = str(fp)
+        aud_snap = {
+            "active": True,
+            "sink_path": sink_p,
+            "file_exists": f_exists,
+            "last_write_iso": mtime_iso,
+            "last_write_ok": True if f_exists else None,
+        }
+    else:
+        sink_p = ""
+        aud_snap = {
+            "active": False,
+            "sink_path": "",
+            "file_exists": False,
+            "last_write_iso": None,
+            "last_write_ok": None,
+        }
+    return {
+        "git_sha": stamp["git_sha"],
+        "code_fingerprint": stamp["code_fingerprint"],
+        "loaded_from": stamp["loaded_from"],
+        "started_iso": stamp["started_iso"],
+        "audit_sink_path": sink_p,
+        "audit_status": aud_snap,
+    }
+
+
 class ProcessManager:
     """
     Stateful L0 process and background job manager backed by `<state_root>/state/bg_jobs.json`.
@@ -2803,9 +3207,9 @@ class ProcessManager:
             enable_sandbox_hook=enable_sandbox_hook,
         )
         res["python_exe"] = py_bin or f"conda:{(conda_env or '').strip()}"
+        stderr_s = str(res.get("stderr") or "")
         conf_post = get_active_session_confinement()
-        if not res.get("ok") and conf_post is not None:
-            stderr_s = str(res.get("stderr") or "")
+        if (not res.get("ok") or int(res.get("exit_code") or 0) != 0) and conf_post is not None:
             if "[COSMOS L3 SANDBOX]" in stderr_s or "ERR_READONLY_WORKSPACE" in stderr_s or "ERR_WORKSPACE_BOUNDARY" in stderr_s:
                 post_mt = str(conf_post.get("max_tier") or "inherit").strip().lower()
                 if post_mt == "readonly":
@@ -2814,10 +3218,15 @@ class ProcessManager:
                 else:
                     tag = f"[SESSION DIRECTORY LOCK] ({ERR_SESSION_DIRECTORY_LOCKED})"
                     res["error_code"] = ERR_SESSION_DIRECTORY_LOCKED
+                res["ok"] = False
                 res["blocked_by_guardrail"] = True
                 if tag not in stderr_s:
                     res["stderr"] = f"{tag}: {stderr_s}".strip()
                 res["error"] = res["stderr"]
+        elif (not res.get("ok") or int(res.get("exit_code") or 0) != 0) and "[COSMOS L3 SANDBOX]" in stderr_s:
+            res["ok"] = False
+            res["blocked_by_guardrail"] = True
+            res["error"] = stderr_s.strip()
         return res
 
     async def execute(
@@ -2897,6 +3306,10 @@ class ProcessManager:
         rc = int(result.get("exit_code") or 0)
         duration_ms = int(result.get("duration_ms") or 0)
         err_out = str(result.get("stderr") or "")
+        if rc != 0 and "[COSMOS L3 SANDBOX]" in err_out:
+            result["ok"] = False
+            result["blocked_by_guardrail"] = True
+            result["error"] = err_out.strip()
 
         if shell_kind == "pwsh" and rc != 0 and duration_ms < 4000 and '\\"' in command:
             m = _PY_DASH_C_RE.match(command)

@@ -411,6 +411,16 @@ def render_skill_markdown(
         )
 
     optional_zh_lines: List[str] = []
+    if "think" in by_name:
+        th_sp = by_name["think"]
+        optional_zh_lines.append(
+            f"- 协作名片与多本推理本：`{p}think`{_format_action_clause_zh(th_sp, tier_allow_edit=tier_allow_edit)}（首次传 `session_id=\"new\"` 签发短 ID；本地文件是唯一正文/代码载体，命名 `pad` 推理本仅记录经真源核实有把握的推理过程与接口契约，禁存待落盘草稿；可通过 `target_id` 只读查阅同伴共享推理本）。"
+        )
+    if "blackboard" in by_name:
+        bb_sp = by_name["blackboard"]
+        optional_zh_lines.append(
+            f"- 跨会话正交黑板与版本会签：`{p}blackboard`{_format_action_clause_zh(bb_sp, tier_allow_edit=tier_allow_edit)}（支持公聊与私聊正交分流、`since_seq` 增量轮询、`wait_seconds` 异步长轮询及 `signoff_target` CAS 版本会签）。"
+        )
     if "workspace_memory" in by_name:
         wm = by_name["workspace_memory"]
         optional_zh_lines.append(
@@ -486,6 +496,16 @@ def render_skill_markdown(
         en_sections.extend(["", "### 4. Read-Only Enforcement", "- Non-read-only operations are strictly blocked in the current tier/endpoint."])
 
     optional_en_lines: List[str] = []
+    if "think" in by_name:
+        th_sp = by_name["think"]
+        optional_en_lines.append(
+            f"- Session card & verified reasoning pads: `{p}think`{_format_action_clause_en(th_sp, tier_allow_edit=tier_allow_edit)} (pass `session_id=\"new\"` to mint a short ID; local files are the sole carrier for document/code bodies — use named `pad` reasoning notebooks strictly for source-verified deductions & contracts, never pending body drafts; read a peer's shared pad via `target_id`)."
+        )
+    if "blackboard" in by_name:
+        bb_sp = by_name["blackboard"]
+        optional_en_lines.append(
+            f"- Cross-session blackboard & CAS signoff: `{p}blackboard`{_format_action_clause_en(bb_sp, tier_allow_edit=tier_allow_edit)} (orthogonal `public`/`direct` channels, `since_seq`/`before_seq` pagination, `wait_seconds`, and `(session_id, pad, rev)` CAS `signoff`)."
+        )
     if "workspace_memory" in by_name:
         wm = by_name["workspace_memory"]
         optional_en_lines.append(

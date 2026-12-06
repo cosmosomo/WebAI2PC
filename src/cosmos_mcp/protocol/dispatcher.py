@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
+import contextlib
 import contextvars
 import inspect
 import json
@@ -41,6 +42,7 @@ from cosmos_mcp.core.contracts import (
 from cosmos_mcp.core.fs_tx import check_office_or_os_file_lock
 from cosmos_mcp.core.guard import expand_env_and_tilde, redact_sensitive_output, strip_file_uri
 from cosmos_mcp.core.path_heal import heal_and_resolve_path, is_link_or_junction
+from cosmos_mcp.core.proc import compose_runtime_truth_fields
 from cosmos_mcp.protocol.ergonomics import (
     apply_dynamic_session_id_schema,
     apply_fallback_session_cwd_anchor,
@@ -176,6 +178,235 @@ DEFAULT_PARAM_ALIASES: Dict[str, Dict[str, str]] = {
 }
 
 _ZW_CHAR = "\u200c"
+
+FAULT_KINDS: Tuple[str, ...] = (
+    "caller_arg_error",
+    "precondition_locked",
+    "sandbox_denied",
+    "target_not_found",
+    "node_unreachable",
+    "internal_error",
+)
+
+_PRECONDITION_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "ERR_HUMAN_MODE_LOCKED",
+        "ERR_HUMAN_ACTIVE_YIELD",
+        "ERR_GUI_IDLE_LOCKED",
+        "ERR_SCREEN_LOCKED_OR_BLACK_FRAME",
+        "ERR_UNSAVED_DOCUMENT_PROTECTED",
+        "ERR_SESSION_DIRECTORY_LOCKED",
+        "ERR_SESSION_READONLY_LOCKED",
+        "ERR_SESSION_SHELL_DISABLED",
+        "ERR_SESSION_ID_REQUIRED",
+    }
+)
+
+_SANDBOX_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "ERR_TIER_DENIED",
+        "ERR_READONLY_ACTION_BLOCKED",
+        "ERR_TOOL_DISABLED",
+        "ERR_TOOL_DISABLED_BY_STUDIO",
+        "ERR_SSRF_BLOCKED",
+        "ERR_L3_WINDOW_SCOPE_BLOCKED",
+        "ERR_READONLY_WORKSPACE",
+        "ERR_WORKSPACE_BOUNDARY",
+        "ERR_REDACTED_PLACEHOLDER_WRITEBACK",
+    }
+)
+
+_CALLER_ARG_ERROR_CODES: frozenset[str] = frozenset(
+    {
+        "ERR_INVALID_ARGUMENT_TYPE",
+        "INVALID_PARAMETER",
+        "ERR_NOT_TEXT_SOURCE_FILE",
+        "ERR_FILE_TOO_LARGE_FOR_OUTLINE",
+    }
+)
+
+_TARGET_NOT_FOUND_CODES: frozenset[str] = frozenset(
+    {
+        "ERR_FILE_NOT_FOUND",
+        "ERR_PATH_NOT_FOUND",
+        "ERR_TARGET_NOT_FOUND",
+        "ERR_SYMBOL_NOT_FOUND",
+    }
+)
+
+_NODE_UNREACHABLE_CODES: frozenset[str] = frozenset(
+    {
+        "ERR_NODE_UNREACHABLE",
+        "ERR_NODE_OFFLINE",
+        "ERR_UPSTREAM_UNAVAILABLE",
+        "ERR_STREAM_INTERRUPTED",
+    }
+)
+
+_NODE_UNREACHABLE_RE = re.compile(
+    r"(?i)(?:offline_or_interrupted|connection\s+refused|"
+    r"tunnel.*unreachable|暂不可达|upstream\s+stream\s+disconnected|"
+    r"connecttimeout|connecterror|worker_unavailable)"
+)
+_PRECONDITION_LOCKED_RE = re.compile(
+    r"(?i)(?:err_human_mode_locked|human_mode_locked|err_session_directory_locked|"
+    r"err_session_readonly_locked|err_session_shell_disabled|session_id[_\s]+required|"
+    r"preset\s+session\s+required|unread[-_\s]overwrite|overwrite_unread|"
+    r"shrink\s+guard|allow_shrink|expected_sha256|expected_offset|"
+    r"file\s+changed;\s*read\s+it\s+again|already\s+exists\s+and\s+overwrite=false|"
+    r"locked\s+by\s+another\s+process|being\s+used\s+by\s+another\s+process|"
+    r"winerror\s+32\b|winerror\s+33\b)"
+)
+_SANDBOX_DENIED_RE = re.compile(
+    r"(?i)(?:outside\b.*workspace|stay\s+inside\s+the\s+dedicated\s+workspace|"
+    r"refusing\s+symlink|pipelock|ssrf\s+guard|sensitive.*path.*isolated|"
+    r"batch_probe\s+is\s+strictly\s+read-only|disabled\s+in\s+(?:read-only\s+)?tier|"
+    r"forbidden\s+on\s+`/mcp/readonly`|oauth\s+scope\s+blocked|"
+    r"disabled\s+in\s+`disabled_tools`|peripheral\s+pack\b.*not\s+enabled|"
+    r"\[guard\b|\[cosmos\s+(?:guard|l3\s+sandbox)\b|\[localpc\s+(?:guard|permission|ssrf|pack|toolfilter)\b)"
+)
+_CALLER_ARG_RE = re.compile(
+    r"(?i)(?:unknown\s+tool\b|invalid\s+argument\b|is\s+required\b|unsupported\s+action\b|"
+    r"must\s+be\s+'after'\s+or\s+'before'|expected\s+a\s+file\s+path.*got\s+directory|"
+    r"expected\s+a\s+directory.*got\s+file|old_text.*not\s+found|could\s+not\s+match.*old_text|"
+    r"ambiguous\s+match|multiple\s+matches|introduced\s+a?\s*syntax\s+error|exceeds\s+\d+\s*mib|"
+    r"invalid\s+(?:source\s+)?symbol|invalid\s+`new_name`|identical\s+to\s+current\s+symbol|"
+    r"provide\s+`symbol`)"
+)
+_TARGET_NOT_FOUND_RE = re.compile(
+    r"(?i)(?:filenotfounderror|no\s+such\s+file\s+or\s+directory|file\s+not\s+found|"
+    r"directory\s+not\s+found|path\s+not\s+found|project\s+path\s+not\s+found|"
+    r"does\s+not\s+exist|target\s+window\s+not\s+found|unknown\s+job_id|"
+    r"symbol\s+`[^`]+`\s+not\s+found\s+in\b)"
+)
+
+
+def extract_primary_tool_dict(result: Any) -> Optional[Dict[str, Any]]:
+    """Extract primary JSON metadata dict from a dict result or multimodal content-block list."""
+    if isinstance(result, dict):
+        return result
+    if isinstance(result, list):
+        for blk in result:
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                raw_t = blk["text"].strip()
+                if raw_t.startswith("{"):
+                    with contextlib.suppress(Exception):
+                        parsed = json.loads(raw_t)
+                        if isinstance(parsed, dict):
+                            return parsed
+    return None
+
+
+def classify_tool_fault(
+    payload: Optional[Dict[str, Any]],
+    *,
+    caught_exc: Optional[BaseException] = None,
+) -> Tuple[str, bool]:
+    """Deterministically classify a failed tool payload into `(fault_kind, retryable)`."""
+    d = payload if isinstance(payload, dict) else {}
+    existing_fk = str(d.get("fault_kind") or "").strip()
+    if existing_fk in FAULT_KINDS and isinstance(d.get("retryable"), bool):
+        return existing_fk, bool(d["retryable"])
+
+    err_code = str(d.get("error_code") or d.get("tier_error_code") or "").strip().upper()
+    status_s = str(d.get("status") or "").strip().lower()
+    err_msg = str(d.get("error") or d.get("message") or d.get("stderr") or "").strip()
+
+    if (
+        status_s in ("offline_or_interrupted", "response_interrupted_verify_before_retry", "upstream_backend_auth_error")
+        or err_code in _NODE_UNREACHABLE_CODES
+        or _NODE_UNREACHABLE_RE.search(err_msg)
+    ):
+        can_retry = not bool(d.get("retry_suppressed")) and status_s not in (
+            "offline_or_interrupted",
+            "response_interrupted_verify_before_retry",
+            "upstream_backend_auth_error",
+        )
+        return "node_unreachable", can_retry
+
+    is_os_sharing_lock = isinstance(caught_exc, OSError) and (
+        getattr(caught_exc, "winerror", None) in (32, 33)
+        or getattr(caught_exc, "errno", None) in (16,)
+    )
+    if (
+        err_code in _PRECONDITION_ERROR_CODES
+        or bool(d.get("optimistic_lock_conflict"))
+        or bool(d.get("blocked_by_disallow_overwrite"))
+        or bool(d.get("overwrite_blocked"))
+        or bool(d.get("mvcc_peer_conflict"))
+        or bool(d.get("unread_overwrite_blocked"))
+        or bool(d.get("preset_only"))
+        or bool(d.get("blocked_by_shrink_guard"))
+        or bool(d.get("blocked_by_unread_guard"))
+        or is_os_sharing_lock
+        or _PRECONDITION_LOCKED_RE.search(err_msg)
+    ):
+        return "precondition_locked", (err_code == "ERR_HUMAN_ACTIVE_YIELD")
+
+    if (
+        err_code in _SANDBOX_ERROR_CODES
+        or bool(d.get("blocked_by_guardrail"))
+        or bool(d.get("blocked_by_permission_tier"))
+        or bool(d.get("blocked_by_readonly_endpoint"))
+        or bool(d.get("blocked_by_readonly_action"))
+        or bool(d.get("blocked_by_oauth_scope"))
+        or bool(d.get("blocked_by_tool_filter"))
+        or isinstance(caught_exc, PermissionError)
+        or _SANDBOX_DENIED_RE.search(err_msg)
+    ):
+        return "sandbox_denied", False
+
+    if (
+        bool(d.get("unknown_tool"))
+        or bool(d.get("auto_rolled_back"))
+        or err_code in _CALLER_ARG_ERROR_CODES
+        or _CALLER_ARG_RE.search(err_msg)
+    ):
+        return "caller_arg_error", False
+
+    if (
+        isinstance(caught_exc, FileNotFoundError)
+        or err_code in _TARGET_NOT_FOUND_CODES
+        or _TARGET_NOT_FOUND_RE.search(err_msg)
+    ):
+        return "target_not_found", False
+
+    if isinstance(caught_exc, (ValueError, KeyError, TypeError)):
+        return "caller_arg_error", False
+
+    if bool(d.get("timed_out")):
+        return "internal_error", True
+
+    return "internal_error", False
+
+
+def attach_fault_triage(
+    result: Any,
+    *,
+    caught_exc: Optional[BaseException] = None,
+) -> Tuple[Any, str, bool]:
+    """Attach `fault_kind` and `retryable` to an error dict or primary JSON content block without breaking contracts."""
+    prim = extract_primary_tool_dict(result)
+    fk, retryable = classify_tool_fault(prim, caught_exc=caught_exc)
+    if isinstance(result, dict):
+        eff_fk = str(result.get("fault_kind") or fk)
+        eff_ret = result["retryable"] if isinstance(result.get("retryable"), bool) else retryable
+        return {**result, "fault_kind": eff_fk, "retryable": bool(eff_ret)}, eff_fk, bool(eff_ret)
+    if isinstance(result, list):
+        for idx, blk in enumerate(result):
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                raw_t = blk["text"].strip()
+                if raw_t.startswith("{"):
+                    with contextlib.suppress(Exception):
+                        parsed = json.loads(raw_t)
+                        if isinstance(parsed, dict) and ("ok" in parsed or "error" in parsed):
+                            eff_fk = str(parsed.get("fault_kind") or fk)
+                            eff_ret = parsed["retryable"] if isinstance(parsed.get("retryable"), bool) else retryable
+                            upd_doc = {**parsed, "fault_kind": eff_fk, "retryable": bool(eff_ret)}
+                            upd_list = list(result)
+                            upd_list[idx] = {**blk, "text": json.dumps(upd_doc, ensure_ascii=False)}
+                            return upd_list, eff_fk, bool(eff_ret)
+    return result, fk, retryable
 
 _FILE_EDIT_UNSANITIZE_TOOLS: frozenset[str] = frozenset(
     {
@@ -394,6 +625,7 @@ class KernelDispatcher:
         self._hooks: List[ExecutionHook] = []
         self._max_audit_slots = max(1, min(64, int(max_audit_slots)))
         self._audit_slots: Dict[str, AuditCallback] = {}
+        self._primary_audit_sink: Optional[Any] = None
         self._recent_audit: Deque[AuditEvent] = deque(maxlen=max(10, int(max_recent_events)))
         self._seen_epochs: Dict[str, Tuple[int, int]] = {}
         self._inflight_count = 0
@@ -616,17 +848,33 @@ class KernelDispatcher:
             self._audit_slots[clean_id] = callback
         return clean_id
 
+    def attach_disk_audit_sink(self, sink: Any, slot_id: str = "persist_audit_jsonl") -> str:
+        """Bind a primary `DiskAuditSink` and register it into `_audit_slots`."""
+        with self._lock:
+            self._primary_audit_sink = sink
+        return self.register_audit_callback(slot_id, sink)
+
+    def runtime_truth_fields(self) -> Dict[str, Any]:
+        """Return runtime self-attestation fields (`git_sha`, `code_fingerprint`, `loaded_from`, `started_iso`, `audit_sink_path`, `audit_status`)."""
+        with self._lock:
+            sink = self._primary_audit_sink
+        return compose_runtime_truth_fields(sink)
+
     def unregister_audit_callback(self, slot_id: str) -> bool:
         with self._lock:
-            return self._audit_slots.pop(slot_id, None) is not None
+            removed = self._audit_slots.pop(slot_id, None)
+            if removed is not None and removed is self._primary_audit_sink:
+                self._primary_audit_sink = None
+            return removed is not None
 
     def recent_audit_events(self, limit: int = 20) -> List[Dict[str, Any]]:
         cap = max(1, min(self.MAX_RECENT_AUDIT_EVENTS, int(limit)))
         with self._lock:
             items = list(self._recent_audit)[-cap:]
         items.reverse()
-        return [
-            {
+        out_ev: List[Dict[str, Any]] = []
+        for ev in items:
+            d_ev: Dict[str, Any] = {
                 "call_id": ev.call_id,
                 "ts": ev.ts,
                 "caller": ev.caller,
@@ -641,8 +889,14 @@ class KernelDispatcher:
                 "blocked_reason": ev.blocked_reason,
                 "target_path": ev.target_path,
             }
-            for ev in items
-        ]
+            if getattr(ev, "error_code", ""):
+                d_ev["error_code"] = ev.error_code
+            if getattr(ev, "fault_kind", ""):
+                d_ev["fault_kind"] = ev.fault_kind
+            if getattr(ev, "retryable", None) is not None:
+                d_ev["retryable"] = ev.retryable
+            out_ev.append(d_ev)
+        return out_ev
 
     def _resolve_audit_target_path(
         self,
@@ -1881,6 +2135,50 @@ class KernelDispatcher:
         scope_fset = frozenset(str(s) for s in scopes) if scopes is not None else None
 
         notice = self.consume_policy_change_notice(session_hint=session_hint, caller=explicit_session_id or caller)
+        early_cmd_hint = str(norm_args.get("command") or norm_args.get("code") or "")[:240]
+
+        def _make_audit_event(
+            *,
+            ok_flag: bool,
+            dur_val: float,
+            caller_val: str,
+            err_val: str = "",
+            blocked_val: str = "",
+            tgt_val: str = "",
+            payload_dict: Optional[Dict[str, Any]] = None,
+        ) -> AuditEvent:
+            pd = payload_dict if isinstance(payload_dict, dict) else {}
+            raw_ec = pd.get("exit_code")
+            ec_val = int(raw_ec) if (isinstance(raw_ec, int) and not isinstance(raw_ec, bool)) else None
+            raw_bytes = pd.get("bytes") if pd.get("bytes") is not None else pd.get("total_bytes")
+            bytes_val = int(raw_bytes) if (isinstance(raw_bytes, int) and not isinstance(raw_bytes, bool) and raw_bytes > 0) else 0
+            err_code_v = str(pd.get("error_code") or pd.get("tier_error_code") or "")
+            fk_v = str(pd.get("fault_kind") or "") if not ok_flag else ""
+            ret_v = bool(pd["retryable"]) if (not ok_flag and isinstance(pd.get("retryable"), bool)) else None
+            eff_tgt = tgt_val or self._resolve_audit_target_path(base_name, norm_args, pd if pd else None)
+            return AuditEvent(
+                call_id=call_id,
+                ts=time.time(),
+                caller=caller_val,
+                tool=name,
+                resolved_tool=resolved_name,
+                base_name=base_name,
+                safety_band=spec.safety_band.value if spec else "UNKNOWN",
+                tier=self.policy.tier_key,
+                ok=ok_flag,
+                duration_ms=dur_val,
+                error=err_val,
+                blocked_reason=blocked_val,
+                target_path=eff_tgt,
+                command_preview=early_cmd_hint,
+                exit_code=ec_val,
+                timed_out=bool(pd.get("timed_out")),
+                bytes_count=bytes_val,
+                error_code=err_code_v,
+                fault_kind=fk_v,
+                retryable=ret_v,
+            )
+
         gate_err = self.check_call_gate(
             spec,
             name,
@@ -1894,26 +2192,20 @@ class KernelDispatcher:
             gate_err = self.rewrite_prefix_in_payload(gate_err)
             if notice is not None:
                 gate_err = {"_policy_change_notice": notice, **gate_err}
+            gate_err, _, _ = attach_fault_triage(gate_err)
             dur_ms = round((time.monotonic() - t0) * 1000, 2)
             blocked_tag = next(
                 (k for k in ("blocked_by_readonly_endpoint", "blocked_by_permission_tier", "blocked_by_oauth_scope", "blocked_by_tool_filter", "unknown_tool") if gate_err.get(k)),
                 "blocked",
             )
             self._emit_audit(
-                AuditEvent(
-                    call_id=call_id,
-                    ts=time.time(),
-                    caller=caller,
-                    tool=name,
-                    resolved_tool=resolved_name,
-                    base_name=base_name,
-                    safety_band=spec.safety_band.value if spec else "UNKNOWN",
-                    tier=self.policy.tier_key,
-                    ok=False,
-                    duration_ms=dur_ms,
-                    error=str(gate_err.get("error") or ""),
-                    blocked_reason=blocked_tag,
-                    target_path=self._resolve_audit_target_path(base_name, norm_args, gate_err),
+                _make_audit_event(
+                    ok_flag=False,
+                    dur_val=dur_ms,
+                    caller_val=caller,
+                    err_val=str(gate_err.get("error") or ""),
+                    blocked_val=blocked_tag,
+                    payload_dict=gate_err,
                 )
             )
             return gate_err, True
@@ -2019,22 +2311,16 @@ class KernelDispatcher:
                 deny_err = self.rewrite_prefix_in_payload(deny_err)
                 if notice is not None:
                     deny_err = {"_policy_change_notice": notice, **deny_err}
+                deny_err, _, _ = attach_fault_triage(deny_err)
                 dur_ms = round((time.monotonic() - t0) * 1000, 2)
                 self._emit_audit(
-                    AuditEvent(
-                        call_id=call_id,
-                        ts=time.time(),
-                        caller=cand_tok,
-                        tool=name,
-                        resolved_tool=resolved_name,
-                        base_name=base_name,
-                        safety_band=spec.safety_band.value,
-                        tier=self.policy.tier_key,
-                        ok=False,
-                        duration_ms=dur_ms,
-                        error=str(deny_err.get("error") or ""),
-                        blocked_reason="preset_session_id_required",
-                        target_path=self._resolve_audit_target_path(base_name, norm_args, deny_err),
+                    _make_audit_event(
+                        ok_flag=False,
+                        dur_val=dur_ms,
+                        caller_val=cand_tok,
+                        err_val=str(deny_err.get("error") or ""),
+                        blocked_val="preset_session_id_required",
+                        payload_dict=deny_err,
                     )
                 )
                 return deny_err, True
@@ -2070,22 +2356,16 @@ class KernelDispatcher:
                 strict_err = self.rewrite_prefix_in_payload(strict_err)
                 if notice is not None:
                     strict_err = {"_policy_change_notice": notice, **strict_err}
+                strict_err, _, _ = attach_fault_triage(strict_err)
                 dur_ms = round((time.monotonic() - t0) * 1000, 2)
                 self._emit_audit(
-                    AuditEvent(
-                        call_id=call_id,
-                        ts=time.time(),
-                        caller=cand_tok,
-                        tool=name,
-                        resolved_tool=resolved_name,
-                        base_name=base_name,
-                        safety_band=spec.safety_band.value,
-                        tier=self.policy.tier_key,
-                        ok=False,
-                        duration_ms=dur_ms,
-                        error=str(strict_err.get("error") or ""),
-                        blocked_reason="session_id_required",
-                        target_path=self._resolve_audit_target_path(base_name, norm_args, strict_err),
+                    _make_audit_event(
+                        ok_flag=False,
+                        dur_val=dur_ms,
+                        caller_val=cand_tok,
+                        err_val=str(strict_err.get("error") or ""),
+                        blocked_val="session_id_required",
+                        payload_dict=strict_err,
                     )
                 )
                 return strict_err, True
@@ -2120,22 +2400,16 @@ class KernelDispatcher:
                 empty_mut_err = self.rewrite_prefix_in_payload(empty_mut_err)
                 if notice is not None:
                     empty_mut_err = {"_policy_change_notice": notice, **empty_mut_err}
+                empty_mut_err, _, _ = attach_fault_triage(empty_mut_err)
                 dur_ms = round((time.monotonic() - t0) * 1000, 2)
                 self._emit_audit(
-                    AuditEvent(
-                        call_id=call_id,
-                        ts=time.time(),
-                        caller=cand_tok,
-                        tool=name,
-                        resolved_tool=resolved_name,
-                        base_name=base_name,
-                        safety_band=spec.safety_band.value,
-                        tier=self.policy.tier_key,
-                        ok=False,
-                        duration_ms=dur_ms,
-                        error=str(empty_mut_err.get("error") or ""),
-                        blocked_reason="session_id_required",
-                        target_path=self._resolve_audit_target_path(base_name, norm_args, empty_mut_err),
+                    _make_audit_event(
+                        ok_flag=False,
+                        dur_val=dur_ms,
+                        caller_val=cand_tok,
+                        err_val=str(empty_mut_err.get("error") or ""),
+                        blocked_val="session_id_required",
+                        payload_dict=empty_mut_err,
                     )
                 )
                 return empty_mut_err, True
@@ -2189,22 +2463,16 @@ class KernelDispatcher:
                     forged_err = self.rewrite_prefix_in_payload(forged_err)
                     if notice is not None:
                         forged_err = {"_policy_change_notice": notice, **forged_err}
+                    forged_err, _, _ = attach_fault_triage(forged_err)
                     dur_ms = round((time.monotonic() - t0) * 1000, 2)
                     self._emit_audit(
-                        AuditEvent(
-                            call_id=call_id,
-                            ts=time.time(),
-                            caller=cand_tok,
-                            tool=name,
-                            resolved_tool=resolved_name,
-                            base_name=base_name,
-                            safety_band=spec.safety_band.value,
-                            tier=self.policy.tier_key,
-                            ok=False,
-                            duration_ms=dur_ms,
-                            error=str(forged_err.get("error") or ""),
-                            blocked_reason="session_id_required",
-                            target_path=self._resolve_audit_target_path(base_name, norm_args, forged_err),
+                        _make_audit_event(
+                            ok_flag=False,
+                            dur_val=dur_ms,
+                            caller_val=cand_tok,
+                            err_val=str(forged_err.get("error") or ""),
+                            blocked_val="session_id_required",
+                            payload_dict=forged_err,
                         )
                     )
                     return forged_err, True
@@ -2258,6 +2526,7 @@ class KernelDispatcher:
                 if notice is not None:
                     ro_sess_err = {"_policy_change_notice": notice, **ro_sess_err}
                 ro_sess_err = prepend_top_session_fields(ro_sess_err, echo_top_fields)
+                ro_sess_err, _, _ = attach_fault_triage(ro_sess_err)
                 t_path_ro = self._resolve_audit_target_path(base_name, norm_args, ro_sess_err)
                 compat_record_session_tool_activity(
                     st_root,
@@ -2270,20 +2539,14 @@ class KernelDispatcher:
                 )
                 dur_ms = round((time.monotonic() - t0) * 1000, 2)
                 self._emit_audit(
-                    AuditEvent(
-                        call_id=call_id,
-                        ts=time.time(),
-                        caller=eff_bound_sid,
-                        tool=name,
-                        resolved_tool=resolved_name,
-                        base_name=base_name,
-                        safety_band=spec.safety_band.value,
-                        tier=self.policy.tier_key,
-                        ok=False,
-                        duration_ms=dur_ms,
-                        error=str(ro_sess_err.get("error") or ""),
-                        blocked_reason="session_readonly_locked",
-                        target_path=t_path_ro,
+                    _make_audit_event(
+                        ok_flag=False,
+                        dur_val=dur_ms,
+                        caller_val=eff_bound_sid,
+                        err_val=str(ro_sess_err.get("error") or ""),
+                        blocked_val="session_readonly_locked",
+                        tgt_val=t_path_ro,
+                        payload_dict=ro_sess_err,
                     )
                 )
                 return ro_sess_err, True
@@ -2308,6 +2571,7 @@ class KernelDispatcher:
                 if notice is not None:
                     sh_sess_err = {"_policy_change_notice": notice, **sh_sess_err}
                 sh_sess_err = prepend_top_session_fields(sh_sess_err, echo_top_fields)
+                sh_sess_err, _, _ = attach_fault_triage(sh_sess_err)
                 t_path_sh = self._resolve_audit_target_path(base_name, norm_args, sh_sess_err)
                 compat_record_session_tool_activity(
                     st_root,
@@ -2320,20 +2584,14 @@ class KernelDispatcher:
                 )
                 dur_ms = round((time.monotonic() - t0) * 1000, 2)
                 self._emit_audit(
-                    AuditEvent(
-                        call_id=call_id,
-                        ts=time.time(),
-                        caller=eff_bound_sid,
-                        tool=name,
-                        resolved_tool=resolved_name,
-                        base_name=base_name,
-                        safety_band=spec.safety_band.value,
-                        tier=self.policy.tier_key,
-                        ok=False,
-                        duration_ms=dur_ms,
-                        error=str(sh_sess_err.get("error") or ""),
-                        blocked_reason="session_shell_disabled",
-                        target_path=t_path_sh,
+                    _make_audit_event(
+                        ok_flag=False,
+                        dur_val=dur_ms,
+                        caller_val=eff_bound_sid,
+                        err_val=str(sh_sess_err.get("error") or ""),
+                        blocked_val="session_shell_disabled",
+                        tgt_val=t_path_sh,
+                        payload_dict=sh_sess_err,
                     )
                 )
                 return sh_sess_err, True
@@ -2361,6 +2619,7 @@ class KernelDispatcher:
                 if notice is not None:
                     gui_sess_err = {"_policy_change_notice": notice, **gui_sess_err}
                 gui_sess_err = prepend_top_session_fields(gui_sess_err, echo_top_fields)
+                gui_sess_err, _, _ = attach_fault_triage(gui_sess_err)
                 t_path_gui = self._resolve_audit_target_path(base_name, norm_args, gui_sess_err)
                 compat_record_session_tool_activity(
                     st_root,
@@ -2373,20 +2632,14 @@ class KernelDispatcher:
                 )
                 dur_ms = round((time.monotonic() - t0) * 1000, 2)
                 self._emit_audit(
-                    AuditEvent(
-                        call_id=call_id,
-                        ts=time.time(),
-                        caller=eff_bound_sid,
-                        tool=name,
-                        resolved_tool=resolved_name,
-                        base_name=base_name,
-                        safety_band=spec.safety_band.value,
-                        tier=self.policy.tier_key,
-                        ok=False,
-                        duration_ms=dur_ms,
-                        error=str(gui_sess_err.get("error") or ""),
-                        blocked_reason="session_directory_locked",
-                        target_path=t_path_gui,
+                    _make_audit_event(
+                        ok_flag=False,
+                        dur_val=dur_ms,
+                        caller_val=eff_bound_sid,
+                        err_val=str(gui_sess_err.get("error") or ""),
+                        blocked_val="session_directory_locked",
+                        tgt_val=t_path_gui,
+                        payload_dict=gui_sess_err,
                     )
                 )
                 return gui_sess_err, True
@@ -2626,6 +2879,8 @@ class KernelDispatcher:
                         out_sc = prepend_top_session_fields(out_sc, echo_top_fields)
                     dur_ms = round((time.monotonic() - t0) * 1000, 2)
                     is_err_sc = bool(isinstance(out_sc, dict) and out_sc.get("ok") is False)
+                    if is_err_sc:
+                        out_sc, _, _ = attach_fault_triage(out_sc)
                     t_path_sc = self._resolve_audit_target_path(base_name, norm_args, out_sc)
                     if active_profile is not None:
                         compat_record_session_tool_activity(
@@ -2638,20 +2893,14 @@ class KernelDispatcher:
                             isolation=mb_iso,
                         )
                     self._emit_audit(
-                        AuditEvent(
-                            call_id=call_id,
-                            ts=time.time(),
-                            caller=caller,
-                            tool=name,
-                            resolved_tool=resolved_name,
-                            base_name=base_name,
-                            safety_band=spec.safety_band.value,
-                            tier=self.policy.tier_key,
-                            ok=not is_err_sc,
-                            duration_ms=dur_ms,
-                            error=str(out_sc.get("error") or "") if isinstance(out_sc, dict) and is_err_sc else "",
-                            blocked_reason="hook_short_circuit" if is_err_sc else "",
-                            target_path=t_path_sc,
+                        _make_audit_event(
+                            ok_flag=not is_err_sc,
+                            dur_val=dur_ms,
+                            caller_val=caller,
+                            err_val=str(out_sc.get("error") or "") if isinstance(out_sc, dict) and is_err_sc else "",
+                            blocked_val="hook_short_circuit" if is_err_sc else "",
+                            tgt_val=t_path_sc,
+                            payload_dict=out_sc if isinstance(out_sc, dict) else None,
                         )
                     )
                     return out_sc, is_err_sc
@@ -2705,22 +2954,17 @@ class KernelDispatcher:
                             ov_err = {"_policy_change_notice": notice, **ov_err}
                         if echo_top_fields:
                             ov_err = prepend_top_session_fields(ov_err, echo_top_fields)
+                        ov_err, _, _ = attach_fault_triage(ov_err)
                         dur_ms = round((time.monotonic() - t0) * 1000, 2)
                         self._emit_audit(
-                            AuditEvent(
-                                call_id=call_id,
-                                ts=time.time(),
-                                caller=caller,
-                                tool=name,
-                                resolved_tool=resolved_name,
-                                base_name=base_name,
-                                safety_band=spec.safety_band.value,
-                                tier=self.policy.tier_key,
-                                ok=False,
-                                duration_ms=dur_ms,
-                                error=str(ov_err.get("error") or ""),
-                                blocked_reason="disallow_overwrite",
-                                target_path=str(cand_p),
+                            _make_audit_event(
+                                ok_flag=False,
+                                dur_val=dur_ms,
+                                caller_val=caller,
+                                err_val=str(ov_err.get("error") or ""),
+                                blocked_val="disallow_overwrite",
+                                tgt_val=str(cand_p),
+                                payload_dict=ov_err,
                             )
                         )
                         return ov_err, True
@@ -2798,15 +3042,38 @@ class KernelDispatcher:
         if echo_top_fields:
             result = prepend_top_session_fields(result, echo_top_fields)
 
-        is_error = caught_exc is not None or (isinstance(result, dict) and result.get("ok") is False)
+        primary_after_dict = extract_primary_tool_dict(result)
+        is_normal_nonzero_exec = (
+            caught_exc is None
+            and base_name in ("run_command", "run_python")
+            and isinstance(primary_after_dict, dict)
+            and primary_after_dict.get("ok") is False
+            and not isinstance(primary_after_dict.get("exit_code"), bool)
+            and isinstance(primary_after_dict.get("exit_code"), int)
+            and 0 < int(primary_after_dict["exit_code"]) < 0x80000000
+            and not bool(primary_after_dict.get("timed_out"))
+            and not bool(primary_after_dict.get("preset_only"))
+            and not primary_after_dict.get("error_code")
+            and not primary_after_dict.get("tier_error_code")
+            and not primary_after_dict.get("error")
+            and not any(str(k).startswith("blocked_by_") and bool(v) for k, v in primary_after_dict.items())
+        )
+        is_error = caught_exc is not None or (
+            isinstance(primary_after_dict, dict)
+            and primary_after_dict.get("ok") is False
+            and not is_normal_nonzero_exec
+        )
+        if is_error:
+            result, _, _ = attach_fault_triage(result, caught_exc=caught_exc)
+            primary_after_dict = extract_primary_tool_dict(result)
         err_str = ""
         blocked_tag_end = ""
-        if is_error and isinstance(result, dict):
-            err_str = redact_sensitive_output(str(result.get("error") or result.get("stderr") or ""))[:400]
-            if result.get("blocked_by_guardrail"):
+        if is_error and isinstance(primary_after_dict, dict):
+            err_str = redact_sensitive_output(str(primary_after_dict.get("error") or primary_after_dict.get("stderr") or ""))[:400]
+            if primary_after_dict.get("blocked_by_guardrail"):
                 blocked_tag_end = "guardrail"
 
-        resolved_audit_target = self._resolve_audit_target_path(base_name, norm_args, result)
+        resolved_audit_target = self._resolve_audit_target_path(base_name, norm_args, primary_after_dict if isinstance(primary_after_dict, dict) else result)
         if active_profile is not None:
             compat_record_session_tool_activity(
                 st_root,
@@ -2819,20 +3086,14 @@ class KernelDispatcher:
             )
 
         self._emit_audit(
-            AuditEvent(
-                call_id=call_id,
-                ts=time.time(),
-                caller=caller,
-                tool=name,
-                resolved_tool=resolved_name,
-                base_name=base_name,
-                safety_band=spec.safety_band.value,
-                tier=self.policy.tier_key,
-                ok=not is_error,
-                duration_ms=dur_ms,
-                error=err_str,
-                blocked_reason=blocked_tag_end,
-                target_path=resolved_audit_target,
+            _make_audit_event(
+                ok_flag=not is_error,
+                dur_val=dur_ms,
+                caller_val=caller,
+                err_val=err_str,
+                blocked_val=blocked_tag_end,
+                tgt_val=resolved_audit_target,
+                payload_dict=primary_after_dict if isinstance(primary_after_dict, dict) else None,
             )
         )
         return result, is_error

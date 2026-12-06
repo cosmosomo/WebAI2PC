@@ -558,6 +558,8 @@ class JsonRpcLiteServer:
                 path = urlsplit(self.path).path or "/"
                 if path in ("/healthz", "/health", "/status"):
                     tools_cnt = len(outer.dispatcher.list_tool_dicts(readonly_only=outer.readonly_only))
+                    rt_fn = getattr(outer.dispatcher, "runtime_truth_fields", None)
+                    rt_fields = rt_fn() if callable(rt_fn) else {}
                     self._send_json(
                         200,
                         {
@@ -566,6 +568,7 @@ class JsonRpcLiteServer:
                             "inflight": outer.inflight_count,
                             "version": outer.server_version,
                             "tool_count": tools_cnt,
+                            **rt_fields,
                         },
                     )
                     return

@@ -1346,6 +1346,15 @@ def build_core_tools(
 
     async def _h_think(
         session_id: str = "new",
+        action: str = "write",
+        pad: Any = None,
+        content: Optional[str] = None,
+        target_id: Optional[str] = None,
+        card: Optional[str] = None,
+        visibility: Optional[str] = None,
+        caller_id: Optional[str] = None,
+        diff_from_rev: Optional[int] = None,
+        activity: Optional[str] = None,
         title: Optional[str] = None,
         scope: Optional[str] = None,
         scope_reason: str = "",
@@ -1382,10 +1391,20 @@ def build_core_tools(
             eff_sid = clean_cal_in
         else:
             eff_sid = clean_sid_in or clean_cal_in or "new"
+        eff_caller_id = caller_id if caller_id is not None else (clean_cal_in if clean_cal_in and clean_cal_in.lower() != "new" else None)
         ws_root = pol.get("workspace") or (str(g.workspace_roots[0]) if g.workspace_roots else None)
         st_root = pol.get("state_root") or str(g.effective_state_root())
         think_kw: Dict[str, Any] = {
             "session_id": eff_sid,
+            "action": action,
+            "pad": pad,
+            "content": content,
+            "target_id": target_id,
+            "card": card,
+            "visibility": visibility,
+            "caller_id": eff_caller_id,
+            "diff_from_rev": diff_from_rev,
+            "activity": activity,
             "title": title,
             "scope": scope,
             "scope_reason": scope_reason,
@@ -1421,15 +1440,25 @@ def build_core_tools(
         target_id: str = "",
         content: str = "",
         to_ids: Any = None,
+        visibility: Optional[str] = None,
+        mentions: Any = None,
         kind: str = "note",
         refs: Optional[List[str]] = None,
         reader_prediction: str = "",
         reply_to_seq: Optional[int] = None,
+        signoff_target: Optional[Dict[str, Any]] = None,
+        ack_challenges: Optional[List[int]] = None,
+        filter: str = "",
+        since_seq: Optional[int] = None,
+        before_seq: Optional[int] = None,
+        wait_seconds: float = 0.0,
+        activity: Optional[str] = None,
         status_filter: str = "",
         ref_filter: str = "",
         only_open_questions: bool = False,
         include_scope_history: bool = True,
         include_posts: bool = True,
+        include_slots: bool = False,
         turn_range: Any = None,
         limit: int = 20,
         topic: str = "",
@@ -1484,15 +1513,25 @@ def build_core_tools(
             "target_id": target_id,
             "content": content,
             "to_ids": to_ids,
+            "visibility": visibility,
+            "mentions": mentions,
             "kind": kind,
             "refs": refs,
             "reader_prediction": reader_prediction,
             "reply_to_seq": reply_to_seq,
+            "signoff_target": signoff_target,
+            "ack_challenges": ack_challenges,
+            "filter": filter,
+            "since_seq": since_seq,
+            "before_seq": before_seq,
+            "wait_seconds": wait_seconds,
+            "activity": activity,
             "status_filter": status_filter,
             "ref_filter": ref_filter,
             "only_open_questions": only_open_questions,
             "include_scope_history": include_scope_history,
             "include_posts": include_posts,
+            "include_slots": include_slots,
             "turn_range": turn_range,
             "limit": limit,
             "topic": topic,
@@ -1509,6 +1548,9 @@ def build_core_tools(
             "allow_write": allow_write,
             "max_piggyback_chars": int(mb_pol.get("max_piggyback_chars") or 4000),
         }
+        wait_fn = getattr(mb_mod, "run_blackboard_with_wait_async", None)
+        if callable(wait_fn):
+            return await wait_fn(**_filter_accepted_kwargs(mb_mod.run_blackboard, bb_kw))
         return await asyncio.to_thread(
             mb_mod.run_blackboard,
             **_filter_accepted_kwargs(mb_mod.run_blackboard, bb_kw),
@@ -1994,19 +2036,56 @@ def build_core_tools(
             base_name="think",
             handler=_h_think,
             safety_band=SafetyBand.READONLY,
-            title="Session Slow-Thinking & Scope Working Memory",
+            title="Session Card & Verified Reasoning Pads (推理本)",
             description=(
-                "In-place session working memory & scope anchor. Pass `session_id` ('new' to mint), "
-                "update only changed slots (`scope`, `associations`, `assumptions`, `open_questions`, `skeleton`, `slots`), "
-                "and isolate neutral `open_questions` before cross-module edits."
+                "Session collaboration card and verified reasoning pads (推理本: write|append|read|list|delete, "
+                "visibility='shared'|'private', per-pad pad_rev & diff_from_rev). Local files are the sole carrier "
+                "for document and code bodies — record ONLY source-verified reasoning steps, structural invariants, "
+                "and interface contracts in pad (never store or churn pending text/code body drafts here), and pass "
+                "session_id ('new' once to mint, then reuse across all tools)."
             ),
             input_schema=_obj_schema(
                 {
-                    "session_id": _prop("string", "Current session ID, or 'new' on first call to mint a short ID.", default="new"),
+                    "session_id": _prop("string", "Current session ID (reuse assigned `s-xxxxxx` or `c_xxx`, or 'new' on first call to mint).", default="new"),
+                    "action": _prop(
+                        "string",
+                        "Reasoning pad operation: 'write' (establish verified baseline), 'append' (append verified reasoning steps), 'read' (read named pad(s)), 'list' (list pads_index), or 'delete' (remove pad).",
+                        enum=["write", "append", "read", "list", "delete"],
+                        default="write",
+                    ),
+                    "pad": _prop(
+                        "string",
+                        "Reasoning pad name (`推理本`, e.g. '执行推演本', '立体反思', '接口契约') for verified deductions only (never body/code drafts); for action='read'/'delete', also accepts comma-separated names.",
+                    ),
+                    "content": _prop(
+                        "string",
+                        "Source-verified, high-certainty reasoning process or contract criteria to `write` or `append` into `pad` (write/edit actual document or code bodies directly in local files).",
+                    ),
+                    "target_id": _prop(
+                        "string",
+                        "Optional peer `session_id` for cross-session read-only `read` or `list` of a peer's `card` and `shared` pads.",
+                    ),
+                    "card": _prop(
+                        "string",
+                        "Concise collaboration card for peers (responsibility scope, active targets, and current goal).",
+                    ),
+                    "visibility": _prop(
+                        "string",
+                        "Per-pad visibility: 'shared' (visible to peers) or 'private' (owner/human only).",
+                        enum=["shared", "private"],
+                    ),
+                    "diff_from_rev": _prop(
+                        "integer",
+                        "Optional base `pad_rev` (0..current) when `action='read'` to return `unified_diff` from the 10-version ring buffer.",
+                    ),
+                    "activity": _prop(
+                        "string",
+                        "Optional 90s live status label shown on peer radar (e.g. 'verifying:oauth_replay').",
+                    ),
                     "title": _prop("string", "Short session/task title shown on the blackboard radar."),
                     "scope": _prop("string", "Current responsibility scope (initial call anchors `initial_scope`)."),
                     "scope_reason": _prop("string", "Prompt quote or reason when updating `scope`.", default=""),
-                    "status": _prop("string", "Lifecycle status (e.g. exploring|designing|implementing|blocked|done)."),
+                    "status": _prop("string", "Lifecycle status (e.g. active|idle|exploring|blocked|done)."),
                     "session_status": _prop("string", "Alias of `status`."),
                     "retention": _prop("string", "working|retained|ephemeral"),
                     "thought": _prop("string", "Current step reasoning note (overwrites in-place)."),
@@ -2030,11 +2109,12 @@ def build_core_tools(
             base_name="blackboard",
             handler=_h_blackboard,
             safety_band=SafetyBand.READONLY,
-            title="Cross-Session Blackboard & Peer Scope Radar",
+            title="Cross-Session Blackboard & Peer Card Radar",
             description=(
-                "Cross-session coordination board (`inspect_board|inspect_session|post_board`). "
-                "Check peer scopes via `inspect_board`, read a peer's distilled slots via `inspect_session`, "
-                "or post public/targeted `to_ids` notes via `post_board` (pass `session_id`)."
+                "Cross-session coordination board and peer card radar (inspect_board|inspect_session|post_board). "
+                "Check peer cards, shared pads_index, and 90s live activity via inspect_board (supports since_seq/before_seq "
+                "pagination and wait_seconds), inspect a peer via inspect_session, or post orthogonal public/direct messages "
+                "and atomic (session_id, pad, rev) CAS signoff via post_board."
             ),
             input_schema=_obj_schema(
                 {
@@ -2047,17 +2127,35 @@ def build_core_tools(
                     "session_id": _prop("string", "Caller/sender session ID.", default=""),
                     "target_id": _prop("string", "Target session ID for `inspect_session`.", default=""),
                     "content": _prop("string", "Message body for `post_board`.", default=""),
-                    "to_ids": _prop("array", "Optional target `session_id` list for direct delivery (omit/empty for public board).", items={"type": "string"}),
-                    "kind": _prop("string", "Message kind (e.g. finding|question|challenge|handoff|reply).", default="note"),
+                    "to_ids": _prop("array", "Optional target `session_id` list for direct delivery or public strong-alert.", items={"type": "string"}),
+                    "visibility": _prop("string", "Channel visibility: 'public' (default when `to_ids` empty) or 'direct' (default when `to_ids` set).", enum=["public", "direct"]),
+                    "mentions": _prop("array", "Explicit `@session_id` alert targets decoupled from `visibility`.", items={"type": "string"}),
+                    "kind": _prop("string", "Message kind (e.g. note|finding|question|challenge|answer|signoff|handoff).", default="note"),
                     "refs": _prop("array", "Referenced file paths, line numbers, or symbols.", items={"type": "string"}),
                     "reader_prediction": _prop("string", "Context-bias hint for recipients.", default=""),
                     "reply_to_seq": _prop("integer", "Optional message `seq` being replied to."),
+                    "signoff_target": {
+                        "type": "object",
+                        "description": "Required for `kind='signoff'`: atomic CAS target `{\"session_id\": \"...\", \"pad\": \"...\", \"rev\": N}`.",
+                        "properties": {
+                            "session_id": _prop("string", "Target session ID owning the reasoning pad"),
+                            "pad": _prop("string", "Target reasoning pad (`推理本`) name"),
+                            "rev": _prop("integer", "Expected `pad_rev` integer"),
+                        },
+                    },
+                    "ack_challenges": _prop("array", "Optional list of `challenge` seqs explicitly reviewed/acknowledged before `signoff`.", items={"type": "integer"}),
+                    "filter": _prop("string", "Keyword substring or `'open_questions'` filter in `inspect_board`.", default=""),
+                    "since_seq": _prop("integer", "Incremental cursor: return messages with `seq > since_seq` in `seq ASC` order."),
+                    "before_seq": _prop("integer", "Backward pagination cursor: return messages with `seq < before_seq`."),
+                    "wait_seconds": _prop("number", "Optional async long-poll wait (`0..25` seconds) on `inspect_board` for new messages.", default=0.0),
+                    "activity": _prop("string", "Optional 90s live status label updated atomically with the board call."),
                     "status_filter": _prop("string", "Filter sessions by status in `inspect_board`.", default=""),
                     "ref_filter": _prop("string", "Filter sessions/posts touching a file/module substring.", default=""),
-                    "only_open_questions": _prop("boolean", "Only list sessions with unresolved `open_questions`.", default=False),
+                    "only_open_questions": _prop("boolean", "Only list sessions/posts with unresolved `open_questions`.", default=False),
                     "include_scope_history": _prop("boolean", "Include `scope_history` in `inspect_session`.", default=True),
-                    "include_posts": _prop("boolean", "Include session posts in `inspect_session`.", default=True),
-                    "turn_range": _prop("string", "Optional turn range (e.g. '1-5') on cluster hosts with ledger reader."),
+                    "include_posts": _prop("boolean", "Include authorized session posts in `inspect_session`.", default=True),
+                    "include_slots": _prop("boolean", "Include full `shared` pads/slots in `inspect_session`.", default=False),
+                    "turn_range": _prop("string", "Optional turn range (e.g. '1-5') when a host ledger reader is attached."),
                     "limit": _prop("integer", "Max items returned (1 to 100).", default=20),
                     "topic": _prop("string", "Legacy workspace_memory topic.", default=""),
                     "author": _prop("string", "Legacy workspace_memory author.", default=""),

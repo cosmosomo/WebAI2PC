@@ -141,7 +141,7 @@ def test_mindboard_schema_annotations_modes_and_list_changed(
     solo_map = {t["name"]: t for t in solo_tools}
     think_doc = solo_map["pc_think"]
     assert think_doc["annotations"] == {
-        "title": "Session Slow-Thinking & Scope Working Memory",
+        "title": "Session Card & Verified Reasoning Pads (推理本)",
         "readOnlyHint": True,
         "destructiveHint": False,
         "idempotentHint": True,
@@ -194,7 +194,7 @@ def test_mindboard_schema_annotations_modes_and_list_changed(
     collab_map = {t["name"]: t for t in collab_tools}
     bb_doc = collab_map["pc_blackboard"]
     assert bb_doc["annotations"] == {
-        "title": "Cross-Session Blackboard & Peer Scope Radar",
+        "title": "Cross-Session Blackboard & Peer Card Radar",
         "readOnlyHint": True,
         "destructiveHint": False,
         "openWorldHint": False,

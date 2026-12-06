@@ -1086,37 +1086,52 @@ def _bootstrap_probe():
     })
     _ctypes_ev_block = frozenset({"ctypes.dlopen", "ctypes.dlsym", "ctypes.cdata"})
 
-    def _is_trusted_internal_caller(skip_ctypes=False):
-        f = _getframe(1)
-        while f is not None:
-            co = f.f_code
-            fn = co.co_filename or ""
-            if fn.startswith("<frozen ") or co.co_name in (
-                "_ro_hook", "_guarded_import", "_guarded_import_module", "_is_trusted_internal_caller"
-            ):
-                f = f.f_back
-                continue
-            fn_l = fn.lower()
-            if skip_ctypes and ("\\ctypes\\" in fn_l or "/ctypes/" in fn_l):
-                f = f.f_back
-                continue
-            if fn.startswith("<"):
-                return False
-            try:
-                fn_real = os.path.realpath(fn).lower()
-            except BaseException:
-                return False
-            if (fn_real.endswith("\\importlib\\__init__.py") or fn_real.endswith("/importlib/__init__.py")) and co.co_name == "import_module":
-                f = f.f_back
-                continue
-            if fn_real.endswith("\\runpy.py") or fn_real.endswith("/runpy.py"):
-                return False
-            if _under(fn_real, _stdlib_dir) or any(_under(fn_real, sd) for sd in _trusted_site_dirs):
-                return True
-            if any(_under(fn_real, w) for w in _ws_roots):
+    _inspect_frame_helpers = frozenset({
+        "currentframe", "stack", "trace", "getouterframes", "getinnerframes",
+    })
+    _host_teardown = False
+    _in_hook = False
+
+    def _is_trusted_internal_caller(skip_ctypes=False, for_getframe=False):
+        nonlocal _in_hook
+        prev_in = _in_hook
+        _in_hook = True
+        try:
+            f = _getframe(1)
+            while f is not None:
+                co = f.f_code
+                fn = co.co_filename or ""
+                if fn.startswith("<frozen ") or co.co_name in (
+                    "_ro_hook", "_guarded_import", "_guarded_import_module", "_is_trusted_internal_caller"
+                ):
+                    f = f.f_back
+                    continue
+                fn_l = fn.lower()
+                if skip_ctypes and ("\\ctypes\\" in fn_l or "/ctypes/" in fn_l):
+                    f = f.f_back
+                    continue
+                if for_getframe and (fn_l.endswith("\\inspect.py") or fn_l.endswith("/inspect.py")) and co.co_name in _inspect_frame_helpers:
+                    f = f.f_back
+                    continue
+                if fn.startswith("<"):
+                    return False
+                try:
+                    fn_real = os.path.realpath(fn).lower()
+                except BaseException:
+                    return False
+                if (fn_real.endswith("\\importlib\\__init__.py") or fn_real.endswith("/importlib/__init__.py")) and co.co_name == "import_module":
+                    f = f.f_back
+                    continue
+                if fn_real.endswith("\\runpy.py") or fn_real.endswith("/runpy.py"):
+                    return False
+                if _under(fn_real, _stdlib_dir) or any(_under(fn_real, sd) for sd in _trusted_site_dirs):
+                    return True
+                if any(_under(fn_real, w) for w in _ws_roots):
+                    return False
                 return False
             return False
-        return False
+        finally:
+            _in_hook = prev_in
 
     _orig_import = builtins.__import__
     def _guarded_import(name, globals=None, locals=None, fromlist=(), level=0):
@@ -1163,6 +1178,12 @@ def _bootstrap_probe():
     _dir_ev = frozenset({"os.listdir", "os.scandir", "glob.glob", "os.chdir"})
 
     def _ro_hook(ev, args):
+        if _host_teardown or _in_hook:
+            return
+        if ev == "sys._getframe":
+            if not _is_trusted_internal_caller(for_getframe=True):
+                raise _PermErr(f"[COSMOS BATCH PROBE]: {ev} is prohibited in read-only batch_probe.")
+            return
         if ev in _ctypes_ev_block or ev.startswith("ctypes."):
             if not _is_trusted_internal_caller(skip_ctypes=True):
                 raise _PermErr(f"[COSMOS BATCH PROBE]: {ev} is prohibited in read-only batch_probe.")
@@ -1251,12 +1272,21 @@ def _bootstrap_probe():
             res_val = str(res_val)[:8000]
         print(json.dumps({"ok": True, "stdout": buf.getvalue()[:16000], "result": res_val}, ensure_ascii=False))
     except BaseException as exc:
+        try:
+            err_s = f"{type(exc).__name__}: {exc}"
+        except BaseException:
+            err_s = type(exc).__name__
+        out_s = buf.getvalue()[:8000]
+        _host_teardown = True
+        tb_s = traceback.format_exc()[-6000:]
         print(json.dumps({
             "ok": False,
-            "stdout": buf.getvalue()[:8000],
-            "error": f"{type(exc).__name__}: {exc}",
-            "traceback": traceback.format_exc()[-6000:],
+            "stdout": out_s,
+            "error": err_s,
+            "traceback": tb_s,
         }, ensure_ascii=False))
+    finally:
+        _host_teardown = True
 
 _bootstrap_probe()
 """

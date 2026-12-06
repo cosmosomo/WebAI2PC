@@ -2828,6 +2828,7 @@ class LiveRuntimePolicy:
         project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
         mindboard_policy: Optional[Any] = None,
+        restrict_to_workspace: Optional[bool] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
         protect_host_credentials: Optional[bool] = None,
@@ -2922,6 +2923,12 @@ class LiveRuntimePolicy:
         eff_tier_raw = env_tier_val or tier_key or str(file_cfg.get("permission_tier") or DEFAULT_TIER)
         self.tier_key: str = normalize_tier(eff_tier_raw)
         self.tier_cfg: Dict[str, Any] = dict(PERMISSION_TIERS[self.tier_key])
+        if restrict_to_workspace is not None:
+            self._restrict_to_workspace_override: Optional[bool] = bool(restrict_to_workspace)
+        elif "restrict_to_workspace" in file_cfg and file_cfg.get("restrict_to_workspace") is not None:
+            self._restrict_to_workspace_override = parse_bool_flag(file_cfg.get("restrict_to_workspace"), default=True)
+        else:
+            self._restrict_to_workspace_override = None
 
         env_ws_roots, env_ws_roots_var = _env_or_dotenv_with_source(
             "COSMOS_MCP_WORKSPACE_ROOTS", "COSMOS_WORKSPACE_ROOTS", "LOCALPC_WORKSPACE_ROOTS"
@@ -3268,6 +3275,8 @@ class LiveRuntimePolicy:
 
     @property
     def restrict_to_workspace(self) -> bool:
+        if getattr(self, "_restrict_to_workspace_override", None) is not None:
+            return bool(self._restrict_to_workspace_override)
         return bool(self.tier_cfg.get("restrict_to_workspace", True))
 
     @property
@@ -3877,6 +3886,7 @@ class LiveRuntimePolicy:
             "redact_project_secrets": self.redact_project_secrets,
             "_project_rules_mode": self._project_rules_mode,
             "_mindboard_policy": dict(self._mindboard_policy),
+            "_restrict_to_workspace_override": getattr(self, "_restrict_to_workspace_override", None),
             "allow_loopback_dev": self.allow_loopback_dev,
             "protect_dotenv_files": self.protect_dotenv_files,
             "protect_host_credentials": self.protect_host_credentials,
@@ -3923,6 +3933,7 @@ class LiveRuntimePolicy:
         self._project_rules_mode = snap["_project_rules_mode"]
         if "_mindboard_policy" in snap and isinstance(snap["_mindboard_policy"], Mapping):
             self._mindboard_policy = dict(snap["_mindboard_policy"])
+        self._restrict_to_workspace_override = snap.get("_restrict_to_workspace_override")
         self.allow_loopback_dev = snap["allow_loopback_dev"]
         self.protect_dotenv_files = snap["protect_dotenv_files"]
         self.protect_host_credentials = snap["protect_host_credentials"]
@@ -4069,6 +4080,7 @@ class LiveRuntimePolicy:
         project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
         mindboard_policy: Optional[Any] = None,
+        restrict_to_workspace: Optional[bool] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
         protect_host_credentials: Optional[bool] = None,
@@ -4154,6 +4166,8 @@ class LiveRuntimePolicy:
                 apply_env=False,
             )
             plan["_raw_mindboard_policy"] = mindboard_policy
+        if restrict_to_workspace is not None:
+            plan["restrict_to_workspace"] = parse_bool_flag(restrict_to_workspace, default=True)
         if allow_loopback_dev is not None:
             plan["allow_loopback_dev"] = parse_bool_flag(allow_loopback_dev, default=True)
         if protect_dotenv_files is not None:
@@ -4433,6 +4447,10 @@ class LiveRuntimePolicy:
                 self.previous_non_readonly_tier = nt
             self.tier_key = nt
             self.tier_cfg = dict(PERMISSION_TIERS[nt])
+            if "restrict_to_workspace" not in plan:
+                self._restrict_to_workspace_override = None
+        if "restrict_to_workspace" in plan:
+            self._restrict_to_workspace_override = bool(plan["restrict_to_workspace"])
         if "workspace_roots" in plan:
             new_roots = plan["workspace_roots"]
             if self._roots_norm_tuple(new_roots) != self._roots_norm_tuple(self.workspace_roots):
@@ -4577,6 +4595,7 @@ class LiveRuntimePolicy:
         project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
         mindboard_policy: Optional[Any] = None,
+        restrict_to_workspace: Optional[bool] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
         protect_host_credentials: Optional[bool] = None,
@@ -4618,6 +4637,7 @@ class LiveRuntimePolicy:
                 project_rules_mode=project_rules_mode,
                 auto_inject_project_rules=auto_inject_project_rules,
                 mindboard_policy=mindboard_policy,
+                restrict_to_workspace=restrict_to_workspace,
                 allow_loopback_dev=allow_loopback_dev,
                 protect_dotenv_files=protect_dotenv_files,
                 protect_host_credentials=protect_host_credentials,
@@ -4683,6 +4703,7 @@ class LiveRuntimePolicy:
         project_rules_mode: Optional[str] = None,
         auto_inject_project_rules: Optional[bool] = None,
         mindboard_policy: Optional[Any] = None,
+        restrict_to_workspace: Optional[bool] = None,
         allow_loopback_dev: Optional[bool] = None,
         protect_dotenv_files: Optional[bool] = None,
         protect_host_credentials: Optional[bool] = None,
@@ -4725,6 +4746,7 @@ class LiveRuntimePolicy:
                 project_rules_mode=project_rules_mode,
                 auto_inject_project_rules=auto_inject_project_rules,
                 mindboard_policy=mindboard_policy,
+                restrict_to_workspace=restrict_to_workspace,
                 allow_loopback_dev=allow_loopback_dev,
                 protect_dotenv_files=protect_dotenv_files,
                 protect_host_credentials=protect_host_credentials,
@@ -4772,6 +4794,7 @@ class LiveRuntimePolicy:
                     project_rules_mode=project_rules_mode,
                     auto_inject_project_rules=auto_inject_project_rules,
                     mindboard_policy=mindboard_policy,
+                    restrict_to_workspace=restrict_to_workspace,
                     allow_loopback_dev=allow_loopback_dev,
                     protect_dotenv_files=protect_dotenv_files,
                     protect_host_credentials=protect_host_credentials,

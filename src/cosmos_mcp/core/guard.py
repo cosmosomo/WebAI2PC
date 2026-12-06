@@ -1856,8 +1856,10 @@ class WorkspaceGuard:
         if enable_sandbox_hook is not None:
             self.enable_sandbox_hook = bool(enable_sandbox_hook)
         eff_tier = to_short_tier_code(tier_key, restrict_to_workspace=bool(restrict_to_workspace))
-        if eff_tier == "L4":
+        if eff_tier == "L4" and not tier_key:
             self.restrict_to_workspace = False
+        elif eff_tier == "L4" and tier_key:
+            self.restrict_to_workspace = bool(restrict_to_workspace) and len(parsed_roots) > 0
         else:
             self.restrict_to_workspace = bool(restrict_to_workspace)
         self.tier = eff_tier

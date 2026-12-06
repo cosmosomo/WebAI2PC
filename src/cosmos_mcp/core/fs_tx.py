@@ -736,8 +736,89 @@ def _resolve_workspace_root(workspace_root: Optional[str | Path] = None) -> Opti
     return roots[0] if roots else None
 
 
-def _infer_workspace_anchor(tp: Optional[Path], ws_roots: Sequence[Path]) -> Path:
+def _is_undo_base_within_scope(
+    cand: Path,
+    ws_roots: Sequence[Path],
+    state_undo_dirs: Union[Optional[Path], Sequence[Path]] = None,
+    explicit_undo_dir: Optional[Path] = None,
+) -> bool:
+    try:
+        rp = cand.resolve()
+    except Exception:
+        return False
+    if explicit_undo_dir is not None:
+        with contextlib.suppress(Exception):
+            eu = explicit_undo_dir.resolve()
+            if rp == eu or _is_under_dir(rp, eu):
+                return True
+    if state_undo_dirs is not None:
+        su_seq: Sequence[Path] = (
+            [state_undo_dirs] if isinstance(state_undo_dirs, Path) else list(state_undo_dirs)
+        )
+        for su_raw in su_seq:
+            with contextlib.suppress(Exception):
+                su = su_raw.resolve()
+                if rp == su or _is_under_dir(rp, su):
+                    return True
+    return any(rp == ws_r or _is_under_dir(rp, ws_r) for ws_r in ws_roots)
+
+
+def _find_same_volume_project_undo_dir(
+    tp: Path,
+    ws_roots: Sequence[Path] = (),
+    *,
+    scope_to_workspace: Optional[bool] = None,
+) -> Path:
+    matched_ws = [ws for ws in ws_roots if (tp == ws or _is_under_dir(tp, ws)) and _same_volume_st_dev(tp, ws)]
+    if matched_ws:
+        matched_ws.sort(key=lambda p: len(p.parts), reverse=True)
+        return (matched_ws[0] / ".undo_history").resolve()
+
+    eff_scoped = bool(ws_roots) if scope_to_workspace is None else bool(scope_to_workspace)
+    containing_ws = [ws for ws in ws_roots if tp == ws or _is_under_dir(tp, ws)]
+    containing_ws.sort(key=lambda p: len(p.parts), reverse=True)
+    boundary_ws = containing_ws[0] if containing_ws else None
+
+    anchor = tp if tp.is_dir() else tp.parent
+    if eff_scoped and boundary_ws is None:
+        same_vol_ws = [ws for ws in ws_roots if _same_volume_st_dev(tp, ws)]
+        if same_vol_ws:
+            return (same_vol_ws[0] / ".undo_history").resolve()
+        return (anchor / ".undo_history").resolve()
+
+    stop_dirs: set[str] = set()
+    with contextlib.suppress(Exception):
+        stop_dirs.add(os.path.normcase(str(Path(tempfile.gettempdir()).resolve())))
+    with contextlib.suppress(Exception):
+        stop_dirs.add(os.path.normcase(str(Path.home().resolve())))
+
+    cur = anchor
+    while True:
+        if eff_scoped and boundary_ws is not None and cur != boundary_ws and not _is_under_dir(cur, boundary_ws):
+            break
+        norm_cur = os.path.normcase(str(cur))
+        if norm_cur in stop_dirs or len(cur.parts) <= 1 or not _same_volume_st_dev(cur, tp):
+            break
+        if (cur / ".undo_history").is_dir() or (cur / ".git").exists():
+            return (cur / ".undo_history").resolve()
+        if eff_scoped and boundary_ws is not None and cur == boundary_ws:
+            break
+        if cur.parent == cur:
+            break
+        cur = cur.parent
+    if eff_scoped and boundary_ws is not None:
+        return (boundary_ws / ".undo_history").resolve()
+    return (anchor / ".undo_history").resolve()
+
+
+def _infer_workspace_anchor(
+    tp: Optional[Path],
+    ws_roots: Sequence[Path],
+    *,
+    scope_to_workspace: Optional[bool] = None,
+) -> Path:
     """Infer workspace root path solely for computing `<workspace_hash>` under `state_root/history/`."""
+    eff_scoped = bool(ws_roots) if scope_to_workspace is None else bool(scope_to_workspace)
     if ws_roots:
         if tp is None:
             return ws_roots[0]
@@ -745,15 +826,19 @@ def _infer_workspace_anchor(tp: Optional[Path], ws_roots: Sequence[Path]) -> Pat
         if matching:
             matching.sort(key=lambda p: len(p.parts), reverse=True)
             return matching[0]
+        if eff_scoped:
+            return (tp if tp.is_dir() else tp.parent).resolve()
 
     if tp is not None:
+        anchor = tp if tp.is_dir() else tp.parent
+        if eff_scoped:
+            return anchor.resolve()
         stop_dirs: set[str] = set()
         with contextlib.suppress(Exception):
             stop_dirs.add(os.path.normcase(str(Path(tempfile.gettempdir()).resolve())))
         with contextlib.suppress(Exception):
             stop_dirs.add(os.path.normcase(str(Path.home().resolve())))
 
-        anchor = tp if tp.is_dir() else tp.parent
         cur = anchor
         while True:
             norm_cur = os.path.normcase(str(cur))
@@ -890,10 +975,18 @@ def resolve_undo_dir(
     state_root: Optional[str | Path] = None,
     guard: Optional[Any] = None,
     require_same_volume: bool = False,
+    scope_to_workspace: Optional[bool] = None,
 ) -> Path:
     """Resolve externalized history directory (`<state_root>/history/<workspace_hash>`) without touching user Git repos."""
     tp = Path(target_p).expanduser().resolve() if (target_p is not None and str(target_p).strip()) else None
+    explicit_roots = _resolve_allowed_roots(workspace_root=workspace_root, workspace_roots=workspace_roots)
     ws_roots = _resolve_workspace_roots_list(workspace_root=workspace_root, workspace_roots=workspace_roots)
+    if scope_to_workspace is not None:
+        eff_scoped = bool(scope_to_workspace)
+    elif guard is not None and hasattr(guard, "restrict_to_workspace"):
+        eff_scoped = bool(guard.restrict_to_workspace) and (bool(explicit_roots) or bool(ws_roots))
+    else:
+        eff_scoped = bool(explicit_roots) or bool(ws_roots)
 
     if undo_dir is not None and str(undo_dir).strip():
         explicit_u = Path(undo_dir).expanduser().resolve()
@@ -914,12 +1007,16 @@ def resolve_undo_dir(
         return exp_env
 
     sr = _effective_state_root(state_root=state_root, guard=guard)
+    scoped_state_dirs: List[Path] = [(sr / "history" / compute_workspace_hash(w)).resolve() for w in ws_roots]
+    scoped_state_dirs.append((sr / ".undo_history").resolve())
+
     if tp is None and not ws_roots:
         with _UNDO_LOCK:
-            if _RECENT_UNDO_BASES:
-                return _RECENT_UNDO_BASES[0]
+            for rb in _RECENT_UNDO_BASES:
+                if not eff_scoped or _is_undo_base_within_scope(rb, ws_roots, scoped_state_dirs):
+                    return rb
 
-    anchor = _infer_workspace_anchor(tp, ws_roots)
+    anchor = _infer_workspace_anchor(tp, ws_roots, scope_to_workspace=eff_scoped)
     hist_base = (sr / "history" / compute_workspace_hash(anchor)).resolve()
 
     if require_same_volume and tp is not None and not _same_volume_st_dev(hist_base, tp):
@@ -937,6 +1034,7 @@ def _candidate_undo_bases(
     undo_dir: Optional[str | Path] = None,
     state_root: Optional[str | Path] = None,
     guard: Optional[Any] = None,
+    scope_to_workspace: Optional[bool] = None,
 ) -> List[Path]:
     cands: List[Path] = []
 
@@ -947,17 +1045,46 @@ def _candidate_undo_bases(
         if rp not in cands:
             cands.append(rp)
 
+    explicit_roots = _resolve_allowed_roots(workspace_root=workspace_root, workspace_roots=workspace_roots)
     ws_roots = _resolve_workspace_roots_list(workspace_root=workspace_root, workspace_roots=workspace_roots)
-    if undo_dir is not None and str(undo_dir).strip():
-        _add(Path(undo_dir).expanduser())
-        with _UNDO_LOCK:
-            for rb in _RECENT_UNDO_BASES:
-                _add(rb)
-        return cands
+    if scope_to_workspace is not None:
+        eff_scoped = bool(scope_to_workspace)
+    elif guard is not None and hasattr(guard, "restrict_to_workspace"):
+        eff_scoped = bool(guard.restrict_to_workspace) and (bool(explicit_roots) or bool(ws_roots))
+    else:
+        eff_scoped = bool(explicit_roots) or bool(ws_roots)
 
     sr = _effective_state_root(state_root=state_root, guard=guard)
+    exp_cfg_u = _configured_explicit_undo_dir()
+    scoped_state_dirs: List[Path] = [(sr / "history" / compute_workspace_hash(ws_p)).resolve() for ws_p in ws_roots]
+    if (sr / ".undo_history").is_dir():
+        scoped_state_dirs.append((sr / ".undo_history").resolve())
+
+    if undo_dir is not None and str(undo_dir).strip():
+        explicit_u = Path(undo_dir).expanduser().resolve()
+        _add(explicit_u)
+        if target_p is not None:
+            _add(
+                resolve_undo_dir(
+                    target_p,
+                    workspace_root=workspace_root,
+                    workspace_roots=workspace_roots,
+                    undo_dir=undo_dir,
+                    state_root=sr,
+                    guard=guard,
+                    scope_to_workspace=eff_scoped,
+                )
+            )
+        else:
+            with _UNDO_LOCK:
+                for rb in _RECENT_UNDO_BASES:
+                    if not eff_scoped or _is_undo_base_within_scope(rb, ws_roots, scoped_state_dirs, explicit_u):
+                        _add(rb)
+        return cands
+
     for ws_p in ws_roots:
         _add(sr / "history" / compute_workspace_hash(ws_p))
+        _add(ws_p / ".undo_history")
     if target_p is not None:
         _add(
             resolve_undo_dir(
@@ -966,18 +1093,23 @@ def _candidate_undo_bases(
                 workspace_roots=workspace_roots,
                 state_root=sr,
                 guard=guard,
+                scope_to_workspace=eff_scoped,
             )
         )
-    _add(_configured_explicit_undo_dir())
-    hist_parent = sr / "history"
-    if hist_parent.is_dir():
-        with contextlib.suppress(OSError):
-            for sub in sorted(hist_parent.iterdir()):
-                if sub.is_dir():
-                    _add(sub)
+    if (sr / ".undo_history").is_dir():
+        _add(sr / ".undo_history")
+    _add(exp_cfg_u)
+    if not eff_scoped:
+        hist_parent = sr / "history"
+        if hist_parent.is_dir():
+            with contextlib.suppress(OSError):
+                for sub in sorted(hist_parent.iterdir()):
+                    if sub.is_dir():
+                        _add(sub)
     with _UNDO_LOCK:
         for rb in _RECENT_UNDO_BASES:
-            _add(rb)
+            if not eff_scoped or _is_undo_base_within_scope(rb, ws_roots, scoped_state_dirs, exp_cfg_u):
+                _add(rb)
     return cands
 
 
@@ -2094,6 +2226,8 @@ def restore_trash_item(
     workspace_roots: Optional[Sequence[Union[str, Path]]] = None,
     state_root: Optional[Union[str, Path]] = None,
     guard: Optional[Any] = None,
+    *,
+    scope_to_workspace: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """List trashed items (`action='list'`) or atomically restore a trashed item (`action='restore'`)."""
     raw_act = (action or "list").strip().lower()
@@ -2110,6 +2244,7 @@ def restore_trash_item(
         undo_dir=undo_dir,
         state_root=state_root,
         guard=guard,
+        scope_to_workspace=scope_to_workspace,
     )
     candidate_indexes = [b / "trash_index.json" for b in cand_bases]
 
@@ -2364,6 +2499,7 @@ def restore_from_trash(
     undo_dir: Optional[Union[str, Path]] = None,
     state_root: Optional[Union[str, Path]] = None,
     guard: Optional[Any] = None,
+    scope_to_workspace: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """Restore a trashed item by `trash_id` (defaults to `'latest'` most recently deleted item), or list items."""
     eff_act = (action or "restore").strip().lower()
@@ -2377,6 +2513,7 @@ def restore_from_trash(
         undo_dir=undo_dir,
         state_root=state_root,
         guard=guard,
+        scope_to_workspace=scope_to_workspace,
     )
 
 
@@ -2434,6 +2571,7 @@ def undo_last_edit(
     undo_dir: Optional[Union[str, Path]] = None,
     state_root: Optional[Union[str, Path]] = None,
     guard: Optional[Any] = None,
+    scope_to_workspace: Optional[bool] = None,
 ) -> Dict[str, Any]:
     """
     Roll back `path_str` (or the latest workspace operation when `path_str=""`)
@@ -2463,6 +2601,7 @@ def undo_last_edit(
         undo_dir=undo_dir,
         state_root=state_root,
         guard=guard,
+        scope_to_workspace=scope_to_workspace,
     )
     allowed_undo_dirs = set(cand_bases)
 
@@ -3184,6 +3323,7 @@ def list_undo_snapshots(
     state_root: Optional[Union[str, Path]] = None,
     guard: Optional[Any] = None,
     redo: bool = False,
+    scope_to_workspace: Optional[bool] = None,
 ) -> List[Dict[str, Any]]:
     """List files with available undo (or redo) operations/snapshots."""
     allowed_roots = _resolve_allowed_roots(workspace_root=workspace_root, workspace_roots=workspace_roots)
@@ -3196,6 +3336,7 @@ def list_undo_snapshots(
         undo_dir=undo_dir,
         state_root=state_root,
         guard=guard,
+        scope_to_workspace=scope_to_workspace,
     )
     cand_indexes = [b / idx_filename for b in cand_bases]
 

@@ -44,7 +44,7 @@ from cosmos_mcp.core.config import (
 )
 from cosmos_mcp.core.guard import WorkspaceGuard
 from cosmos_mcp.core.net_power import SleepInhibitor
-from cosmos_mcp.core.proc import ProcessManager
+from cosmos_mcp.core.proc import DiskAuditSink, ProcessManager
 from cosmos_mcp.protocol import tools as ct_mod
 from cosmos_mcp.protocol.dispatcher import KernelDispatcher
 from cosmos_mcp.protocol.oauth import (
@@ -534,6 +534,14 @@ class RuntimeStack:
             return live_url_box[0]
 
         dispatcher = KernelDispatcher(policy)
+        if getattr(dispatcher, "_primary_audit_sink", None) is None and policy.state_root is not None:
+            st_sink = DiskAuditSink(
+                Path(policy.state_root) / "logs" / "audit.jsonl",
+                error_ledger_path=Path(policy.state_root) / "state" / "error_ledger.jsonl",
+                node_layer=policy.eff_prefix or "pc",
+                error_layer="LOCAL_PC_MCP",
+            )
+            dispatcher.attach_disk_audit_sink(st_sink, slot_id="persist_audit_jsonl")
         dispatcher.vps_hub_mode = bool(
             eff_tunnel_mode in ("vps_hub", "vps")
             or any(getattr(ep, "tunnel_mode", "") in ("vps_hub", "vps") for ep in init_endpoints)
@@ -580,6 +588,7 @@ class RuntimeStack:
                 "active_tool_count": len(active_specs),
                 "exposed_tools": [sp.base_name for sp in active_specs],
                 "version": PRODUCT_VERSION,
+                **dispatcher.runtime_truth_fields(),
             }
 
         core_specs, core_hooks = ct_mod.build_core_tools(

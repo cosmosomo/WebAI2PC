@@ -226,7 +226,7 @@ except ImportError:
     Response = JSONResponse  # type: ignore[misc,assignment]
 
 from cosmos_mcp.core.path_heal import is_link_or_junction
-from cosmos_mcp.core.proc import DEFAULT_PROCESS_MANAGER, ProcessManager, append_audit_log
+from cosmos_mcp.core.proc import DEFAULT_PROCESS_MANAGER, DiskAuditSink, ProcessManager, append_audit_log
 from cosmos_mcp.protocol.dispatcher import KernelDispatcher, SafetyBand, ToolSpec, get_last_routed_node_id
 from cosmos_mcp.protocol.ergonomics import (
     apply_dynamic_session_id_schema,
@@ -2115,14 +2115,15 @@ def build_mindboard_instructions(
             else "inspect_board|inspect_session|post_board"
         )
         clause = (
-            f"slow-thinking & blackboard via {p}think (bind scope, separate verified facts vs open_questions, "
-            f"update slots in-place; session_id='new' mints short ID) and {p}blackboard "
-            f"(action='{bb_acts}'; pass session_id on tools to auto-receive replies)"
+            f"slow-thinking & blackboard via {p}think (session_id='new' mints short ID; maintain `card`, "
+            f"separate verified facts vs `open_questions`, and store ONLY source-verified reasoning/contracts in `pad` [推理本] — "
+            f"edit document/code bodies in local files) and {p}blackboard (action='{bb_acts}'; pass session_id to auto-receive replies)"
         )
     else:
         clause = (
-            f"slow-thinking & working memory via {p}think (bind scope, separate verified facts vs open_questions, "
-            f"update slots in-place; session_id='new' mints short ID)"
+            f"slow-thinking & reasoning pads via {p}think (session_id='new' mints short ID; maintain `card`, "
+            f"separate verified facts vs `open_questions`, and store ONLY source-verified reasoning/contracts in `pad` [推理本] — "
+            f"edit document/code bodies in local files)"
         )
     return clause[:440]
 
@@ -3128,28 +3129,14 @@ def create_protocol_app(
         provider=eff_provider,
     )
 
-    def _persist_audit_event(ev: Any) -> None:
-        append_audit_log(
-            pol.state_root / "logs" / "audit.jsonl",
-            {
-                "call_id": ev.call_id,
-                "epoch_ts": ev.ts,
-                "caller": ev.caller,
-                "tool": ev.tool,
-                "resolved_tool": ev.resolved_tool,
-                "base_name": ev.base_name,
-                "safety_band": ev.safety_band,
-                "tier": ev.tier,
-                "ok": ev.ok,
-                "status": "ok" if ev.ok else "error",
-                "duration_ms": ev.duration_ms,
-                "target_path": getattr(ev, "target_path", ""),
-                "error": ev.error,
-                "blocked_reason": ev.blocked_reason,
-            },
+    if getattr(dispatcher, "_primary_audit_sink", None) is None and pol.state_root is not None:
+        tr_sink = DiskAuditSink(
+            Path(pol.state_root) / "logs" / "audit.jsonl",
+            error_ledger_path=Path(pol.state_root) / "state" / "error_ledger.jsonl",
+            node_layer=pol.eff_prefix or "pc",
+            error_layer="LOCAL_PC_MCP",
         )
-
-    dispatcher.register_audit_callback("persist_audit_jsonl", _persist_audit_event)
+        dispatcher.attach_disk_audit_sink(tr_sink, slot_id="persist_audit_jsonl")
     if hasattr(pol, "set_busy_probe"):
         pol.set_busy_probe(
             lambda: {
@@ -3847,6 +3834,8 @@ def create_protocol_app(
             str(os.environ.get("COSMOS_DIRECT_REPO_SRC") or "").strip().lower() in ("1", "true", "yes", "on")
             or src_root_now.name != "app_src"
         )
+        rt_fn = getattr(dispatcher, "runtime_truth_fields", None)
+        rt_fields = rt_fn() if callable(rt_fn) else {}
         return JSONResponse(
             {
                 "status": "ok",
@@ -3860,6 +3849,7 @@ def create_protocol_app(
                 "tool_count": len(dispatcher.active_tool_specs()),
                 "source_mode": "direct_repo" if is_direct_src else "portable_app_src",
                 "source_dir": str(src_root_now),
+                **rt_fields,
             },
             headers=cors_hdrs,
         )

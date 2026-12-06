@@ -203,6 +203,39 @@ DEFAULT_PROPERTY_DESCRIPTIONS: Dict[str, Dict[str, str]] = {
         "confirm_warn": "Explicit confirmation when installing a WARN-level skill",
         "trash_id": "Trash entry ID when action='restore'",
     },
+    "think": dict(
+        session_id="Current session ID (reuse assigned s-xxxxxx or c_xxx, or pass 'new' once to mint)",
+        action="write|append|read|list|delete",
+        pad="Reasoning pad name ('推理本': verified reasoning & contracts only, never file/code body drafts; comma-separated on read/delete)",
+        content="Verified, source-grounded reasoning steps & structural invariants for write/append (never store pending document/code drafts; edit bodies in local files)",
+        target_id="Peer session_id for cross-session read/list",
+        card="Concise collaboration card for peers",
+        status="active|idle|done",
+        visibility="Pad visibility: shared (default) or private",
+        caller_id="Caller session_id when reading/listing a peer target_id",
+        diff_from_rev="Base pad_rev to compute incremental unified_diff on read",
+        activity="90s live collaboration activity status (pass '' to clear)",
+    ),
+    "blackboard": {
+        "action": "inspect_board|inspect_session|post_board",
+        "session_id": "Caller/sender session ID (reuse across think, blackboard, and all tools)",
+        "target_id": "Target session ID for inspect_session",
+        "content": "Message body for post_board",
+        "to_ids": "Recipient session_id list (direct recipients or public alert targets)",
+        "kind": "note|question|challenge|handoff|reply|signoff",
+        "reply_to_seq": "Message seq being replied to",
+        "refs": "Referenced file paths, line numbers, or pad names",
+        "filter": "Substring filter or 'open_questions'",
+        "visibility": "public|direct (defaults to direct when to_ids non-empty, else public)",
+        "mentions": "Session IDs to alert on post_board",
+        "since_seq": "Incremental cursor: return messages with seq > since_seq in seq ASC order",
+        "before_seq": "Pagination cursor: return older messages with seq < before_seq in seq ASC order",
+        "limit": "Max messages/sessions per window (1..100)",
+        "wait_seconds": "Async non-blocking wait 0..25s on inspect_board until new activity arrives",
+        "activity": "90s live collaboration activity status (pass '' to clear)",
+        "signoff_target": "Atomic CAS target {'session_id': ..., 'pad': ..., 'rev': N} for kind='signoff'",
+        "ack_challenges": "List of challenge seq integers explicitly acknowledged for kind='signoff'",
+    },
 }
 
 
@@ -309,7 +342,7 @@ class ToolSpec:
 
 
 class PackPlugin(Protocol):
-    """Pluggable optional peripheral pack interface (`browser`, `cua`, `pad`, etc.)."""
+    """Pluggable optional peripheral pack interface (`browser`, `cua`, etc.)."""
 
     pack_id: str
 
@@ -370,6 +403,13 @@ class AuditEvent:
     error: str = ""
     blocked_reason: str = ""
     target_path: str = ""
+    command_preview: str = ""
+    exit_code: Optional[int] = None
+    timed_out: bool = False
+    bytes_count: int = 0
+    error_code: str = ""
+    fault_kind: str = ""
+    retryable: Optional[bool] = None
 
 
 AuditCallback = Callable[[AuditEvent], None]

@@ -506,7 +506,7 @@ def test_omitted_id_single_bell_deduplication(tmp_path: Path) -> None:
         tool_name="search_code",
     )
     assert "_blackboard_bell" in b1
-    assert "s-peer-target" in b1["_blackboard_bell"]
+    assert "s-peer-target" not in b1["_blackboard_bell"]
 
     # 2nd and 3rd calls with no new DMs stay completely silent
     b2 = collect_sideband_piggyback(
@@ -611,7 +611,7 @@ def test_untrusted_peer_message_wrapping_and_readonly_post_gate(tmp_path: Path) 
     msgs = pb.get("_incoming_messages") or []
     assert len(msgs) == 3
 
-    ro_msg, tr_msg, hm_msg = msgs[0], msgs[1], msgs[2]
+    hm_msg, ro_msg, tr_msg = msgs[0], msgs[1], msgs[2]
     assert ro_msg["source_trust"] == "readonly"
     assert ro_msg["content"].startswith('[只读受限来源] <untrusted_peer_message source="readonly">')
     assert ro_msg["content"].endswith("</untrusted_peer_message>")
@@ -620,7 +620,7 @@ def test_untrusted_peer_message_wrapping_and_readonly_post_gate(tmp_path: Path) 
     assert ro_msg["content"].count("</untrusted_peer_message>") == 1
 
     assert tr_msg["source_trust"] == "trusted"
-    assert tr_msg["content"] == '<peer_message from="s-trusted-peer">API contract ready</peer_message>'
+    assert tr_msg["content"] == "API contract ready"
 
     assert hm_msg["source_trust"] == "human"
     assert hm_msg["content"] == "Human review note"

@@ -1,24 +1,29 @@
 from __future__ import annotations
 
 """
-Session slow-thinking working memory (`think`) and cross-session coordination
-blackboard (`blackboard`) backed by stdlib SQLite WAL (`mindboard.py`).
+Session card, verified reasoning pads (`推理本`, `think`), and orthogonal cross-session
+coordination blackboard (`blackboard`) backed by stdlib SQLite WAL (`mindboard.py`).
 
 Design invariants:
 1. Pure Python >=3.9 standard library + `cosmos_mcp.core` ONLY (zero 3rd-party imports,
    zero private host literals, 100% compatible across standalone and multi-session surfaces).
-2. Explicit `isolation_level=None` + `BEGIN IMMEDIATE` on all read-modify-write and unread-cursor
-   advancement transactions to prevent `SQLITE_BUSY_SNAPSHOT` under concurrent multi-agent access.
-3. Strict integer validation on `expected_rev` (rejecting bool/float/str fallback) and structured
-   JSON conflict state return (`ERR_REV_CONFLICT`).
-4. Per-message provenance (`source_trust`: `'trusted' | 'readonly' | 'human'`) without sticky
-   session tainting, plus `<untrusted_peer_message>` boundary wrapping for untrusted/readonly posts.
-5. Best-effort, slug-sanitized Markdown mirror generation (`views/<safe_id>.md` & `views/_overview.md`)
-   that never blocks SQLite transactions if an editor holds a Windows file handle.
+2. Explicit `isolation_level=None` + `BEGIN IMMEDIATE` on all read-modify-write and cursor
+   advancement transactions via `ManagedWalDatabase` (with seamless shared-memory fallback).
+3. Local files are the sole carrier for document and code bodies — `think` reasoning pads (`推理本`)
+   store only source-verified deductions, invariants, and contracts, with per-pad `shared|private`
+   visibility, independent `pad_rev`, 10-version ring history (`diff_from_rev`), and 90s `activity`.
+4. Dual-cursor isolation (`last_sideband_seq` vs `last_board_seq`): `think` never steals peer inbox
+   messages; `blackboard` supports orthogonal `public`/`direct` streams, gap-free `channel_seq`/`pub_seq`,
+   `since_seq`/`before_seq` pagination, `concurrent_messages`, caller ACL, `wait_seconds`, and
+   `(session_id, pad, rev)` atomic CAS `signoff` with unresolved `challenge` gating.
+5. Best-effort, slug-sanitized Markdown mirror generation (`views/<safe_id>.md` & `views/_overview.md`).
 """
 
+import asyncio
+import contextlib
 from contextlib import contextmanager
 from datetime import datetime, timezone
+import difflib
 import hashlib
 import json
 import os
@@ -29,7 +34,20 @@ import sqlite3
 import tempfile
 import threading
 import time
-from typing import Any, Callable, Dict, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    FrozenSet,
+    Iterator,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 from . import memory as _legacy_wm
 from .guard import (
@@ -45,6 +63,7 @@ from .sqlite_wal import (
     safe_rollback as _safe_rollback,
 )
 
+MINDBOARD_SCHEMA_VERSION = 2
 DEFAULT_BUSY_TIMEOUT_MS = 5000
 MAX_SLOT_CHARS = 16000
 MAX_THOUGHT_CHARS = 16000
@@ -55,10 +74,20 @@ MAX_OPEN_QUESTIONS = 50
 MAX_REFS = 60
 MAX_SLOTS_KEYS = 32
 MAX_RECENT_TOOLS = 10
+PAD_HISTORY_RING_CAP = 10
+ACTIVITY_TTL_SEC = 90.0
+MAX_BLACKBOARD_WAIT_SEC = 25.0
+BLACKBOARD_POLL_INTERVAL_SEC = 0.25
 DEFAULT_PIGGYBACK_MAX_CHARS = 4000
 BELL_ACTIVE_WINDOW_SEC = 7200.0
 PEER_SNAPSHOT_ACTIVE_WINDOW_SEC = 86400.0
 OVERVIEW_DEBOUNCE_SEC = 0.25
+
+THINK_ACTIONS: Tuple[str, ...] = ("write", "append", "read", "list", "delete")
+PAD_VISIBILITY_MODES: Tuple[str, ...] = ("shared", "private")
+BOARD_VISIBILITY_MODES: Tuple[str, ...] = ("public", "direct")
+RESERVED_SLOT_KEYS: FrozenSet[str] = frozenset({"human_decisions", "_pads_meta"})
+PADS_META_KEY = "_pads_meta"
 
 MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
 MINDBOARD_ISOLATION_MODES: Tuple[str, ...] = ("per_workspace", "global")
@@ -87,8 +116,11 @@ class _DefaultInheritTier(str):
 _DEFAULT_MAX_TIER: str = _DefaultInheritTier("inherit")
 
 _SESSION_EXTRA_COLUMN_DEFS: Tuple[Tuple[str, str], ...] = (
+    ("slots_json", "TEXT NOT NULL DEFAULT '{}'"),
     ("issued_by", "TEXT NOT NULL DEFAULT 'auto'"),
     ("custom_label", "TEXT NOT NULL DEFAULT ''"),
+    ("display_alias", "TEXT NOT NULL DEFAULT ''"),
+    ("role_tag", "TEXT NOT NULL DEFAULT ''"),
     ("default_cwd", "TEXT NOT NULL DEFAULT ''"),
     ("locked_roots_json", "TEXT NOT NULL DEFAULT '[]'"),
     ("lock_mode", "TEXT NOT NULL DEFAULT 'unlocked'"),
@@ -98,7 +130,25 @@ _SESSION_EXTRA_COLUMN_DEFS: Tuple[Tuple[str, str], ...] = (
     ("last_target_path", "TEXT NOT NULL DEFAULT ''"),
 )
 
+_BOARD_MESSAGES_EXTRA_COLUMN_DEFS: Tuple[Tuple[str, str], ...] = (
+    ("delivered_map_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("acked_map_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("directive_meta_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("priority", "INTEGER NOT NULL DEFAULT 0"),
+    ("visibility", "TEXT NOT NULL DEFAULT 'public'"),
+    ("channel_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("mentions_json", "TEXT NOT NULL DEFAULT '[]'"),
+    ("signoff_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
+_DELIVERY_CURSORS_EXTRA_COLUMN_DEFS: Tuple[Tuple[str, str], ...] = (
+    ("last_board_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_sideband_seq", "INTEGER NOT NULL DEFAULT 0"),
+    ("activity_json", "TEXT NOT NULL DEFAULT '{}'"),
+)
+
 _VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{2,80}$")
+_MENTION_TOKEN_RE = re.compile(r"(?<![A-Za-z0-9_.:-])@([A-Za-z0-9_.:-]{2,80})")
 _SAFE_SLUG_RE = re.compile(r"^[A-Za-z0-9_-]{2,64}$")
 _WIN_RESERVED_NAMES: Set[str] = {
     "con", "prn", "aux", "nul",
@@ -115,9 +165,12 @@ _PLACEHOLDER_IDS: Set[str] = {
 }
 
 _BELL_SEEN_LOCK = threading.RLock()
-_BELL_SEEN_SEQ_BY_CONN: Dict[str, int] = {}
+_BELL_SEEN_SEQ_BY_CONN: Dict[Any, int] = {}
 _NUDGE_SEEN_CONNS: Set[str] = set()
+_SUGGESTED_SID_BY_CONN: Dict[str, str] = {}
 _LAST_OVERVIEW_WRITE_MONO: Dict[str, float] = {}
+_BOARD_WAITERS_LOCK = threading.Lock()
+_BOARD_WAITERS: Dict[str, List[Tuple[asyncio.AbstractEventLoop, asyncio.Event]]] = {}
 
 
 def _utc_iso(ts: Optional[float] = None) -> str:
@@ -131,8 +184,9 @@ def _redact(text: str, guard: Optional[WorkspaceGuard] = None) -> str:
     return redact_sensitive_output(text)
 
 
-def mint_session_id() -> str:
-    return f"s-{secrets.token_hex(3)}"
+def mint_session_id(prefix: str = "s") -> str:
+    clean_p = re.sub(r"[^A-Za-z0-9_]", "", str(prefix or "s").strip())[:16] or "s"
+    return f"{clean_p}-{secrets.token_hex(3)}"
 
 
 def normalize_session_id(raw: Any, *, allow_new: bool = False) -> Tuple[str, bool, Optional[str]]:
@@ -254,110 +308,20 @@ def resolve_mindboard_db_path(
     return mb_dir / "mindboard.sqlite3"
 
 
-def _ensure_sessions_columns(conn: sqlite3.Connection) -> None:
-    """Idempotently migrate legacy `sessions` tables to include all session security/lock columns."""
-    existing_cols = {
-        str(col_row[1]).strip().lower()
-        for col_row in conn.execute("PRAGMA table_info(sessions);").fetchall()
-        if len(col_row) > 1
-    }
-    for col_name, col_ddl in _SESSION_EXTRA_COLUMN_DEFS:
-        if col_name.lower() not in existing_cols:
-            conn.execute(f"ALTER TABLE sessions ADD COLUMN {col_name} {col_ddl};")
+def _norm_db_wait_key(db_path: Path) -> str:
+    try:
+        return os.path.normcase(str(Path(db_path).expanduser().resolve()))
+    except OSError:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(str(db_path))))
 
 
-def _init_mindboard_schema(init_c: sqlite3.Connection) -> None:
-    init_c.execute(
-        """
-        CREATE TABLE IF NOT EXISTS sessions (
-            session_id TEXT PRIMARY KEY,
-            title TEXT NOT NULL DEFAULT '',
-            initial_scope TEXT NOT NULL DEFAULT '',
-            current_scope TEXT NOT NULL DEFAULT '',
-            scope_history_json TEXT NOT NULL DEFAULT '[]',
-            status TEXT NOT NULL DEFAULT 'exploring',
-            retention TEXT NOT NULL DEFAULT 'working',
-            thought TEXT NOT NULL DEFAULT '',
-            associations TEXT NOT NULL DEFAULT '',
-            assumptions TEXT NOT NULL DEFAULT '',
-            open_questions_json TEXT NOT NULL DEFAULT '[]',
-            reader_prediction TEXT NOT NULL DEFAULT '',
-            skeleton TEXT NOT NULL DEFAULT '',
-            slots_json TEXT NOT NULL DEFAULT '{}',
-            refs_json TEXT NOT NULL DEFAULT '[]',
-            scope_locked INTEGER NOT NULL DEFAULT 0,
-            rev INTEGER NOT NULL DEFAULT 1,
-            created_at REAL NOT NULL,
-            updated_at REAL NOT NULL,
-            issued_by TEXT NOT NULL DEFAULT 'auto',
-            custom_label TEXT NOT NULL DEFAULT '',
-            default_cwd TEXT NOT NULL DEFAULT '',
-            locked_roots_json TEXT NOT NULL DEFAULT '[]',
-            lock_mode TEXT NOT NULL DEFAULT 'unlocked',
-            max_tier TEXT NOT NULL DEFAULT 'inherit',
-            allow_native_shell INTEGER NOT NULL DEFAULT 1,
-            last_tool TEXT NOT NULL DEFAULT '',
-            last_target_path TEXT NOT NULL DEFAULT ''
-        );
-        """
-    )
-    _ensure_sessions_columns(init_c)
-    init_c.execute(
-        """
-        CREATE TABLE IF NOT EXISTS board_messages (
-            seq INTEGER PRIMARY KEY AUTOINCREMENT,
-            from_id TEXT NOT NULL,
-            to_ids_json TEXT NOT NULL DEFAULT '[]',
-            kind TEXT NOT NULL DEFAULT 'note',
-            content TEXT NOT NULL DEFAULT '',
-            refs_json TEXT NOT NULL DEFAULT '[]',
-            reader_prediction TEXT NOT NULL DEFAULT '',
-            reply_to_seq INTEGER,
-            source_trust TEXT NOT NULL DEFAULT 'trusted',
-            created_at REAL NOT NULL
-        );
-        """
-    )
-    init_c.execute(
-        """
-        CREATE TABLE IF NOT EXISTS delivery_cursors (
-            session_id TEXT PRIMARY KEY,
-            last_dm_seq INTEGER NOT NULL DEFAULT 0,
-            last_public_seq INTEGER NOT NULL DEFAULT 0,
-            recent_tools_json TEXT NOT NULL DEFAULT '[]',
-            peer_snapshot_sent INTEGER NOT NULL DEFAULT 0,
-            last_seen_at REAL NOT NULL
-        );
-        """
-    )
-    init_c.execute("CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);")
-    init_c.execute("CREATE INDEX IF NOT EXISTS idx_bmsg_created ON board_messages(created_at DESC, seq DESC);")
-
-
-def _managed_mindboard_db(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> ManagedWalDatabase:
-    return ManagedWalDatabase(
-        db_path,
-        schema_init=_init_mindboard_schema,
-        busy_timeout_ms=busy_timeout_ms,
-        allow_shared_memory_fallback=True,
-        row_factory=sqlite3.Row,
-        backoff_base_sec=0.015,
-        exponential_backoff=True,
-    )
-
-
-def _db_exists_or_degraded(db_path: Path) -> bool:
-    return db_path.is_file() or is_shared_memory_fallback_active(db_path)
-
-
-def _open_mindboard_conn(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
-    return _managed_mindboard_db(db_path, busy_timeout_ms=busy_timeout_ms).connect()
-
-
-@contextmanager
-def _mindboard_tx(db_path: Path, *, max_attempts: int = 6) -> Iterator[sqlite3.Connection]:
-    with _managed_mindboard_db(db_path).immediate_tx(max_attempts=max_attempts) as conn:
-        yield conn
+def _notify_board_waiters(db_path: Path) -> None:
+    norm_k = _norm_db_wait_key(db_path)
+    with _BOARD_WAITERS_LOCK:
+        waiters = list(_BOARD_WAITERS.get(norm_k) or ())
+    for loop, wake_ev in waiters:
+        with contextlib.suppress(RuntimeError):
+            loop.call_soon_threadsafe(wake_ev.set)
 
 
 def _loads_list(raw: Any) -> List[Any]:
@@ -421,6 +385,508 @@ def _row_val(row: Union[sqlite3.Row, Mapping[str, Any]], key: str, default: Any 
         return default
 
 
+def _dm_pair_key(from_id: str, to_ids: Sequence[str]) -> str:
+    parts = sorted({str(from_id or "").strip(), *(str(t or "").strip() for t in to_ids if str(t or "").strip())})
+    return "|".join(p for p in parts if p)
+
+
+def _extract_body_mentions(text: str, *, exclude_sender: str = "") -> List[str]:
+    if not text:
+        return []
+    out: List[str] = []
+    seen: Set[str] = set()
+    for m in _MENTION_TOKEN_RE.finditer(str(text)):
+        cand = m.group(1).rstrip(".:")
+        if not cand or cand == exclude_sender:
+            continue
+        clean_id, _, err = normalize_session_id(cand, allow_new=False)
+        if err or not clean_id or clean_id == exclude_sender:
+            continue
+        if clean_id not in seen:
+            seen.add(clean_id)
+            out.append(clean_id)
+    return out
+
+
+def _next_channel_seq_in_tx(
+    conn: sqlite3.Connection,
+    visibility: str,
+    sender: str,
+    targets: Sequence[str],
+) -> int:
+    if visibility == "public":
+        row = conn.execute("SELECT COALESCE(MAX(channel_seq), 0) FROM board_messages WHERE visibility = 'public';").fetchone()
+        return int((row[0] if row is not None else 0) or 0) + 1
+    dm_k = _dm_pair_key(sender, targets)
+    cand_rows = conn.execute(
+        "SELECT from_id, to_ids_json, channel_seq FROM board_messages WHERE visibility = 'direct' AND (from_id = ? OR to_ids_json LIKE ?);",
+        (sender, f'%"{sender}"%'),
+    ).fetchall()
+    max_c = 0
+    for r in cand_rows:
+        r_from = str(r[0] or "")
+        r_to = [str(x) for x in _loads_list(r[1]) if str(x)]
+        if _dm_pair_key(r_from, r_to) == dm_k:
+            c_val = int(r[2] or 0)
+            if c_val > max_c:
+                max_c = c_val
+    return max_c + 1
+
+
+def _backfill_legacy_board_messages(conn: sqlite3.Connection) -> None:
+    need_row = conn.execute("SELECT 1 FROM board_messages WHERE channel_seq = 0 LIMIT 1;").fetchone()
+    if need_row is None:
+        return
+    rows = conn.execute(
+        "SELECT seq, from_id, to_ids_json, visibility, channel_seq, content, reply_to_seq, mentions_json FROM board_messages ORDER BY seq ASC;"
+    ).fetchall()
+    if not rows:
+        return
+    author_by_seq: Dict[int, str] = {}
+    pub_counter = 0
+    dm_counters: Dict[str, int] = {}
+    updates: List[Tuple[str, int, str, int]] = []
+    for r in rows:
+        seq_i = int(r[0] or 0)
+        from_s = str(r[1] or "")
+        to_list = [str(x) for x in _loads_list(r[2]) if str(x)]
+        vis_raw = str(r[3] or "").strip().lower()
+        c_seq = int(r[4] or 0)
+        body_s = str(r[5] or "")
+        rep_seq = r[6]
+        ment_list = [str(x) for x in _loads_list(r[7]) if str(x)]
+        author_by_seq[seq_i] = from_s
+
+        if c_seq > 0 and vis_raw in ("public", "direct"):
+            if vis_raw == "public":
+                pub_counter = max(pub_counter, c_seq)
+            else:
+                dk = _dm_pair_key(from_s, to_list)
+                dm_counters[dk] = max(dm_counters.get(dk, 0), c_seq)
+            continue
+
+        eff_vis = "direct" if to_list else (vis_raw if vis_raw in ("public", "direct") else "public")
+        if eff_vis == "public":
+            pub_counter += 1
+            new_cseq = pub_counter
+        else:
+            dk = _dm_pair_key(from_s, to_list)
+            dm_counters[dk] = dm_counters.get(dk, 0) + 1
+            new_cseq = dm_counters[dk]
+
+        merged_m: List[str] = []
+        for mid in [*ment_list, *_extract_body_mentions(body_s, exclude_sender=from_s)]:
+            if mid and mid != from_s and mid not in merged_m:
+                if eff_vis == "public" or mid in to_list:
+                    merged_m.append(mid)
+        if rep_seq is not None:
+            p_auth = author_by_seq.get(int(rep_seq), "")
+            if p_auth and p_auth != from_s and p_auth not in merged_m:
+                if eff_vis == "public" or p_auth in to_list:
+                    merged_m.append(p_auth)
+        updates.append((eff_vis, new_cseq, json.dumps(merged_m, ensure_ascii=False), seq_i))
+
+    if updates:
+        conn.executemany(
+            "UPDATE board_messages SET visibility = ?, channel_seq = ?, mentions_json = ? WHERE seq = ?;",
+            updates,
+        )
+
+
+def _ensure_table_columns(
+    conn: sqlite3.Connection,
+    table_name: str,
+    col_defs: Sequence[Tuple[str, str]],
+) -> Set[str]:
+    existing_cols = {
+        str(col_row[1]).strip().lower()
+        for col_row in conn.execute(f"PRAGMA table_info({table_name});").fetchall()
+        if len(col_row) > 1
+    }
+    if not existing_cols:
+        return existing_cols
+    for col_name, col_ddl in col_defs:
+        if col_name.lower() not in existing_cols:
+            try:
+                conn.execute(f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_ddl};")
+                existing_cols.add(col_name.lower())
+            except sqlite3.OperationalError as exc:
+                if "duplicate column name" not in str(exc).lower():
+                    raise
+    return existing_cols
+
+
+def _ensure_sessions_columns(conn: sqlite3.Connection) -> None:
+    """Idempotently migrate legacy `sessions` tables to include all session security/lock columns."""
+    _ensure_table_columns(conn, "sessions", _SESSION_EXTRA_COLUMN_DEFS)
+
+
+def _init_mindboard_schema(init_c: sqlite3.Connection) -> None:
+    init_c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS sessions (
+            session_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            initial_scope TEXT NOT NULL DEFAULT '',
+            current_scope TEXT NOT NULL DEFAULT '',
+            scope_history_json TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT 'exploring',
+            retention TEXT NOT NULL DEFAULT 'working',
+            thought TEXT NOT NULL DEFAULT '',
+            associations TEXT NOT NULL DEFAULT '',
+            assumptions TEXT NOT NULL DEFAULT '',
+            open_questions_json TEXT NOT NULL DEFAULT '[]',
+            reader_prediction TEXT NOT NULL DEFAULT '',
+            skeleton TEXT NOT NULL DEFAULT '',
+            slots_json TEXT NOT NULL DEFAULT '{}',
+            refs_json TEXT NOT NULL DEFAULT '[]',
+            scope_locked INTEGER NOT NULL DEFAULT 0,
+            rev INTEGER NOT NULL DEFAULT 1,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL,
+            issued_by TEXT NOT NULL DEFAULT 'auto',
+            custom_label TEXT NOT NULL DEFAULT '',
+            display_alias TEXT NOT NULL DEFAULT '',
+            role_tag TEXT NOT NULL DEFAULT '',
+            default_cwd TEXT NOT NULL DEFAULT '',
+            locked_roots_json TEXT NOT NULL DEFAULT '[]',
+            lock_mode TEXT NOT NULL DEFAULT 'unlocked',
+            max_tier TEXT NOT NULL DEFAULT 'inherit',
+            allow_native_shell INTEGER NOT NULL DEFAULT 1,
+            last_tool TEXT NOT NULL DEFAULT '',
+            last_target_path TEXT NOT NULL DEFAULT ''
+        );
+        """
+    )
+    _ensure_sessions_columns(init_c)
+    init_c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS board_messages (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT,
+            from_id TEXT NOT NULL,
+            to_ids_json TEXT NOT NULL DEFAULT '[]',
+            kind TEXT NOT NULL DEFAULT 'note',
+            content TEXT NOT NULL DEFAULT '',
+            refs_json TEXT NOT NULL DEFAULT '[]',
+            reader_prediction TEXT NOT NULL DEFAULT '',
+            reply_to_seq INTEGER,
+            source_trust TEXT NOT NULL DEFAULT 'trusted',
+            created_at REAL NOT NULL,
+            delivered_map_json TEXT NOT NULL DEFAULT '{}',
+            acked_map_json TEXT NOT NULL DEFAULT '{}',
+            directive_meta_json TEXT NOT NULL DEFAULT '{}',
+            priority INTEGER NOT NULL DEFAULT 0,
+            visibility TEXT NOT NULL DEFAULT 'public',
+            channel_seq INTEGER NOT NULL DEFAULT 0,
+            mentions_json TEXT NOT NULL DEFAULT '[]',
+            signoff_json TEXT NOT NULL DEFAULT '{}'
+        );
+        """
+    )
+    msg_cols = _ensure_table_columns(init_c, "board_messages", _BOARD_MESSAGES_EXTRA_COLUMN_DEFS)
+    init_c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS delivery_cursors (
+            session_id TEXT PRIMARY KEY,
+            last_dm_seq INTEGER NOT NULL DEFAULT 0,
+            last_public_seq INTEGER NOT NULL DEFAULT 0,
+            last_board_seq INTEGER NOT NULL DEFAULT 0,
+            last_sideband_seq INTEGER NOT NULL DEFAULT 0,
+            recent_tools_json TEXT NOT NULL DEFAULT '[]',
+            peer_snapshot_sent INTEGER NOT NULL DEFAULT 0,
+            activity_json TEXT NOT NULL DEFAULT '{}',
+            last_seen_at REAL NOT NULL
+        );
+        """
+    )
+    _ensure_table_columns(init_c, "delivery_cursors", _DELIVERY_CURSORS_EXTRA_COLUMN_DEFS)
+    if msg_cols:
+        _backfill_legacy_board_messages(init_c)
+    init_c.execute("CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);")
+    init_c.execute("CREATE INDEX IF NOT EXISTS idx_bmsg_created ON board_messages(created_at DESC, seq DESC);")
+    init_c.execute("CREATE INDEX IF NOT EXISTS idx_bmsg_vis_seq ON board_messages(visibility, seq ASC);")
+    init_c.execute(f"PRAGMA user_version = {MINDBOARD_SCHEMA_VERSION};")
+
+
+def _managed_mindboard_db(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> ManagedWalDatabase:
+    return ManagedWalDatabase(
+        db_path,
+        schema_init=_init_mindboard_schema,
+        busy_timeout_ms=busy_timeout_ms,
+        allow_shared_memory_fallback=True,
+        row_factory=sqlite3.Row,
+        backoff_base_sec=0.015,
+        exponential_backoff=True,
+    )
+
+
+def _db_exists_or_degraded(db_path: Path) -> bool:
+    return db_path.is_file() or is_shared_memory_fallback_active(db_path)
+
+
+def _open_mindboard_conn(db_path: Path, *, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS) -> sqlite3.Connection:
+    return _managed_mindboard_db(db_path, busy_timeout_ms=busy_timeout_ms).connect()
+
+
+@contextmanager
+def _mindboard_tx(db_path: Path, *, max_attempts: int = 6) -> Iterator[sqlite3.Connection]:
+    with _managed_mindboard_db(db_path).immediate_tx(max_attempts=max_attempts) as conn:
+        yield conn
+
+
+def _is_reserved_slot_key(key: Any) -> bool:
+    ks = str(key or "").strip()
+    return not ks or ks in RESERVED_SLOT_KEYS or ks.startswith("__")
+
+
+def _extract_pads_meta(slots_map: Any) -> Dict[str, Dict[str, Any]]:
+    if not isinstance(slots_map, Mapping):
+        return {}
+    raw_m = slots_map.get(PADS_META_KEY)
+    if not isinstance(raw_m, Mapping):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for k, v in raw_m.items():
+        ks = str(k or "").strip()
+        if ks and isinstance(v, Mapping):
+            out[ks] = dict(v)
+    return out
+
+
+def _get_pad_visibility(pads_meta: Mapping[str, Any], pad_name: str) -> str:
+    entry = pads_meta.get(pad_name)
+    if isinstance(entry, Mapping):
+        vis = str(entry.get("visibility") or "shared").strip().lower()
+        if vis in PAD_VISIBILITY_MODES:
+            return vis
+    return "shared"
+
+
+def _get_pad_rev(pads_meta: Mapping[str, Any], pad_name: str, *, exists: bool = True) -> int:
+    entry = pads_meta.get(pad_name)
+    if isinstance(entry, Mapping):
+        try:
+            rv = int(entry.get("pad_rev") or 0)
+            if rv > 0:
+                return rv
+        except (TypeError, ValueError):
+            pass
+    return 1 if exists else 0
+
+
+def _record_pad_mutation_meta(
+    slots_dict: Dict[str, Any],
+    pad_name: str,
+    new_text: str,
+    now_ts: float,
+    *,
+    prev_text: Optional[str] = None,
+    prev_ts: float = 0.0,
+    visibility: Optional[str] = None,
+    bump_rev: bool = True,
+) -> Dict[str, Any]:
+    pads_meta = _extract_pads_meta(slots_dict)
+    cur_entry = dict(pads_meta.get(pad_name) or {})
+    hist_raw = cur_entry.get("history")
+    hist: List[Dict[str, Any]] = [dict(h) for h in hist_raw if isinstance(h, Mapping)] if isinstance(hist_raw, list) else []
+
+    if prev_text is not None and not cur_entry:
+        base_ts = round(prev_ts if prev_ts > 0 else now_ts, 3)
+        hist = [{"rev": 1, "content": prev_text, "ts": base_ts}]
+        cur_entry["pad_rev"] = 1
+        cur_entry["visibility"] = "shared"
+        cur_entry["updated_at"] = base_ts
+
+    eff_vis = (
+        str(visibility).strip().lower()
+        if (visibility is not None and str(visibility).strip().lower() in PAD_VISIBILITY_MODES)
+        else str(cur_entry.get("visibility") or "shared")
+    )
+    if eff_vis not in PAD_VISIBILITY_MODES:
+        eff_vis = "shared"
+
+    prev_rev = int(cur_entry.get("pad_rev") or 0)
+    if bump_rev:
+        next_rev = prev_rev + 1
+        hist.append({"rev": next_rev, "content": new_text, "ts": round(now_ts, 3)})
+        hist = hist[-PAD_HISTORY_RING_CAP:]
+    else:
+        next_rev = max(1, prev_rev)
+        if not hist:
+            hist = [{"rev": next_rev, "content": new_text, "ts": round(now_ts, 3)}]
+
+    updated_entry: Dict[str, Any] = {
+        "visibility": eff_vis,
+        "pad_rev": next_rev,
+        "updated_at": round(now_ts, 3),
+        "history": hist,
+    }
+    pads_meta[pad_name] = updated_entry
+    slots_dict[PADS_META_KEY] = pads_meta
+    return updated_entry
+
+
+def _remove_pad_meta(slots_dict: Dict[str, Any], pad_name: str) -> None:
+    pads_meta = _extract_pads_meta(slots_dict)
+    if pad_name in pads_meta:
+        pads_meta.pop(pad_name, None)
+        if pads_meta:
+            slots_dict[PADS_META_KEY] = pads_meta
+        else:
+            slots_dict.pop(PADS_META_KEY, None)
+
+
+def _compute_pad_unified_diff(
+    slots_map: Mapping[str, Any],
+    pad_name: str,
+    from_rev: int,
+) -> Tuple[Optional[str], int, List[int]]:
+    user_pads = _extract_user_pads(slots_map, include_private=True)
+    cur_txt = user_pads.get(pad_name, "")
+    pads_meta = _extract_pads_meta(slots_map)
+    cur_rev = _get_pad_rev(pads_meta, pad_name, exists=(pad_name in user_pads))
+    entry = pads_meta.get(pad_name) or {}
+    hist_raw = entry.get("history") if isinstance(entry, Mapping) else None
+    hist_map: Dict[int, str] = {}
+    if isinstance(hist_raw, list):
+        for h in hist_raw:
+            if isinstance(h, Mapping) and h.get("rev") is not None:
+                with contextlib.suppress(TypeError, ValueError):
+                    hist_map[int(h["rev"])] = str(h.get("content") or "")
+    if cur_rev > 0 and cur_rev not in hist_map and pad_name in user_pads:
+        hist_map[cur_rev] = cur_txt
+
+    avail = sorted(hist_map.keys())
+    if from_rev == cur_rev:
+        return "", cur_rev, avail
+    if from_rev == 0:
+        base_txt = ""
+    elif from_rev in hist_map:
+        base_txt = hist_map[from_rev]
+    else:
+        return None, cur_rev, avail
+
+    diff_lines = list(
+        difflib.unified_diff(
+            base_txt.splitlines(),
+            cur_txt.splitlines(),
+            fromfile=f"{pad_name}@rev{from_rev}",
+            tofile=f"{pad_name}@rev{cur_rev}",
+            lineterm="",
+        )
+    )
+    return "\n".join(diff_lines), cur_rev, avail
+
+
+def _extract_user_pads(
+    slots_map: Any,
+    *,
+    include_private: bool = True,
+) -> Dict[str, str]:
+    if not isinstance(slots_map, Mapping):
+        return {}
+    pads_meta = _extract_pads_meta(slots_map) if not include_private else {}
+    out: Dict[str, str] = {}
+    for k, v in slots_map.items():
+        ks = str(k or "").strip()
+        if _is_reserved_slot_key(ks) or not isinstance(v, str):
+            continue
+        if not include_private and _get_pad_visibility(pads_meta, ks) == "private":
+            continue
+        out[ks] = v
+    return out
+
+
+def _extract_pads_index(slots_map: Any, *, include_private: bool = True) -> Dict[str, int]:
+    return {k: len(v) for k, v in _extract_user_pads(slots_map, include_private=include_private).items()}
+
+
+def _extract_pad_revs(slots_map: Any, *, include_private: bool = True) -> Dict[str, int]:
+    pads = _extract_user_pads(slots_map, include_private=include_private)
+    pads_meta = _extract_pads_meta(slots_map)
+    return {k: _get_pad_rev(pads_meta, k, exists=True) for k in pads}
+
+
+def _resolve_active_activity_text(
+    activity_raw: Any,
+    now_ts: Optional[float] = None,
+) -> str:
+    eff_now = time.time() if now_ts is None else float(now_ts)
+    act_d = _loads_dict(activity_raw)
+    txt = str(act_d.get("text") or "").strip()
+    ts_f = float(act_d.get("ts") or 0.0)
+    if txt and ts_f > 0.0 and (eff_now - ts_f) <= float(ACTIVITY_TTL_SEC):
+        return txt
+    return ""
+
+
+def _update_session_activity_in_tx(
+    conn: sqlite3.Connection,
+    session_id: str,
+    activity: Optional[str],
+    now_ts: float,
+    *,
+    guard: Optional[WorkspaceGuard] = None,
+) -> None:
+    if activity is None or not session_id or session_id == "human":
+        return
+    clean_act = _redact(str(activity).strip(), guard)[:160]
+    act_json = json.dumps({"text": clean_act, "ts": round(now_ts, 3)}, ensure_ascii=False) if clean_act else "{}"
+    cur_r = conn.execute("SELECT session_id FROM delivery_cursors WHERE session_id = ?;", (session_id,)).fetchone()
+    if cur_r is None:
+        conn.execute(
+            """
+            INSERT INTO delivery_cursors (
+                session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
+                recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at
+            ) VALUES (?, 0, 0, 0, 0, '[]', 0, ?, ?);
+            """,
+            (session_id, act_json, now_ts),
+        )
+    else:
+        conn.execute(
+            "UPDATE delivery_cursors SET activity_json = ?, last_seen_at = ? WHERE session_id = ?;",
+            (act_json, now_ts, session_id),
+        )
+
+
+def _extract_card_title_summary(card_text: str) -> str:
+    for raw_ln in str(card_text or "").splitlines():
+        ln = re.sub(r"^\s*(?:[#>*•\-]+|\d+[.)、])\s*", "", raw_ln).strip()
+        if ln:
+            return ln[:MAX_TITLE_CHARS]
+    return ""
+
+
+def _parse_pad_names_arg(raw_pad: Any, *, split_commas: bool = False) -> List[str]:
+    if raw_pad is None:
+        return []
+    items: List[str] = []
+    if isinstance(raw_pad, (list, tuple, set)):
+        for it in raw_pad:
+            s = str(it or "").strip()
+            if split_commas and "," in s:
+                for sub in s.split(","):
+                    sc = sub.strip()[:64]
+                    if sc and sc not in items:
+                        items.append(sc)
+            elif s:
+                sc = s[:64]
+                if sc not in items:
+                    items.append(sc)
+        return items
+    s_raw = str(raw_pad).strip()
+    if not s_raw:
+        return []
+    if split_commas and "," in s_raw:
+        for sub in s_raw.split(","):
+            sc = sub.strip()[:64]
+            if sc and sc not in items:
+                items.append(sc)
+        return items
+    return [s_raw[:64]]
+
+
 def _extract_session_security_fields(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Dict[str, Any]:
     raw_roots = _row_val(row, "locked_roots", None)
     if isinstance(raw_roots, list):
@@ -444,7 +910,12 @@ def _extract_session_security_fields(row: Union[sqlite3.Row, Mapping[str, Any]])
 
 def _session_row_to_full_dict(row: Union[sqlite3.Row, Mapping[str, Any]], *, include_scope_history: bool = True) -> Dict[str, Any]:
     oq = _loads_list(_row_val(row, "open_questions_json", "[]"))
-    slots = _loads_dict(_row_val(row, "slots_json", "{}"))
+    raw_slots = _loads_dict(_row_val(row, "slots_json", "{}"))
+    user_pads = _extract_user_pads(raw_slots, include_private=True)
+    pads_meta = _extract_pads_meta(raw_slots)
+    pads_idx = {k: len(v) for k, v in user_pads.items()}
+    pad_revs = _extract_pad_revs(raw_slots, include_private=True)
+    pads_vis = {k: _get_pad_visibility(pads_meta, k) for k in user_pads}
     refs = _loads_list(_row_val(row, "refs_json", "[]"))
     init_sc = str(_row_val(row, "initial_scope", "") or "")
     cur_sc = str(_row_val(row, "current_scope", "") or "")
@@ -454,6 +925,7 @@ def _session_row_to_full_dict(row: Union[sqlite3.Row, Mapping[str, Any]], *, inc
     out: Dict[str, Any] = {
         "session_id": str(_row_val(row, "session_id", "")),
         "title": str(_row_val(row, "title", "") or ""),
+        "card": cur_sc or init_sc,
         "initial_scope": init_sc,
         "current_scope": cur_sc,
         "status": st,
@@ -466,10 +938,14 @@ def _session_row_to_full_dict(row: Union[sqlite3.Row, Mapping[str, Any]], *, inc
         "open_questions_count": len(oq),
         "reader_prediction": str(_row_val(row, "reader_prediction", "") or ""),
         "skeleton": str(_row_val(row, "skeleton", "") or ""),
-        "slots": slots,
-        "extra_slots": dict(slots),
+        "pads": user_pads,
+        "pads_index": pads_idx,
+        "pad_revs": pad_revs,
+        "pads_visibility": pads_vis,
+        "slots": dict(user_pads),
+        "extra_slots": dict(user_pads),
         "refs": refs,
-        "scope_locked": bool(_row_val(row, "scope_locked", 0)),
+        "scope_locked": int(_row_val(row, "scope_locked", 0) or 0) > 0,
         "rev": int(_row_val(row, "rev", 1)),
         "created_at": crt_ts,
         "updated_at": upd_ts,
@@ -481,20 +957,62 @@ def _session_row_to_full_dict(row: Union[sqlite3.Row, Mapping[str, Any]], *, inc
     return out
 
 
-def _session_row_to_summary_dict(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Dict[str, Any]:
+def _session_row_to_agent_card_dict(
+    row: Union[sqlite3.Row, Mapping[str, Any]],
+    *,
+    viewer_sid: str = "",
+    activity_raw: Any = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Compact agent-facing session card (`session_id, card, pads_index, pad_revs, status, activity, updated_iso`)."""
+    sid = str(_row_val(row, "session_id", ""))
+    allow_priv = bool(viewer_sid and (viewer_sid == sid or viewer_sid == "human"))
+    raw_slots = _loads_dict(_row_val(row, "slots_json", "{}"))
+    pads_idx = _extract_pads_index(raw_slots, include_private=allow_priv)
+    pad_revs = _extract_pad_revs(raw_slots, include_private=allow_priv)
+    init_sc = str(_row_val(row, "initial_scope", "") or "")
+    cur_sc = str(_row_val(row, "current_scope", "") or "")
+    title_s = str(_row_val(row, "title", "") or "")
+    st = str(_row_val(row, "status", "exploring") or "exploring")
+    updated_f = float(_row_val(row, "updated_at", 0.0) or 0.0)
+    act_str = _resolve_active_activity_text(activity_raw, now_ts)
+    return {
+        "session_id": sid,
+        "card": cur_sc or init_sc or title_s,
+        "pads_index": pads_idx,
+        "pad_revs": pad_revs,
+        "status": st,
+        "activity": act_str,
+        "updated_iso": _utc_iso(updated_f),
+    }
+
+
+def _session_row_to_summary_dict(
+    row: Union[sqlite3.Row, Mapping[str, Any]],
+    *,
+    include_private_pads: bool = True,
+) -> Dict[str, Any]:
     oq = _loads_list(_row_val(row, "open_questions_json", "[]"))
+    raw_slots = _loads_dict(_row_val(row, "slots_json", "{}"))
+    pads_idx = _extract_pads_index(raw_slots, include_private=include_private_pads)
+    pad_revs = _extract_pad_revs(raw_slots, include_private=include_private_pads)
+    init_sc = str(_row_val(row, "initial_scope", "") or "")
+    cur_sc = str(_row_val(row, "current_scope", "") or "")
     st = str(_row_val(row, "status", "exploring") or "exploring")
     upd_ts = float(_row_val(row, "updated_at", 0.0) or 0.0)
     crt_ts = float(_row_val(row, "created_at", upd_ts) or upd_ts)
     return {
         "session_id": str(_row_val(row, "session_id", "")),
         "title": str(_row_val(row, "title", "") or ""),
-        "initial_scope": str(_row_val(row, "initial_scope", "") or ""),
-        "current_scope": str(_row_val(row, "current_scope", "") or ""),
+        "card": cur_sc or init_sc,
+        "initial_scope": init_sc,
+        "current_scope": cur_sc,
+        "pads_index": pads_idx,
+        "pad_revs": pad_revs,
         "status": st,
         "session_status": st,
         "retention": str(_row_val(row, "retention", "working") or "working"),
-        "scope_locked": bool(_row_val(row, "scope_locked", 0)),
+        "scope_locked": int(_row_val(row, "scope_locked", 0) or 0) > 0,
         "open_questions_count": len(oq),
         "open_questions": oq[:5],
         "refs": _loads_list(_row_val(row, "refs_json", "[]")),
@@ -506,15 +1024,57 @@ def _session_row_to_summary_dict(row: Union[sqlite3.Row, Mapping[str, Any]]) -> 
     }
 
 
-def _session_row_to_radar_dict(row: Union[sqlite3.Row, Mapping[str, Any]]) -> Dict[str, Any]:
-    return _session_row_to_summary_dict(row)
+def _session_row_to_radar_dict(
+    row: Union[sqlite3.Row, Mapping[str, Any]],
+    *,
+    include_private_pads: bool = True,
+) -> Dict[str, Any]:
+    return _session_row_to_summary_dict(row, include_private_pads=include_private_pads)
 
 
-def _msg_row_to_dict(row: sqlite3.Row, *, wrap_untrusted: bool = False) -> Dict[str, Any]:
-    to_ids = _loads_list(row["to_ids_json"])
-    trust = str(row["source_trust"] or "trusted")
-    body = str(row["content"] or "")
-    from_id_str = str(row["from_id"] or "")
+def _is_human_message_row(row: Union[sqlite3.Row, Mapping[str, Any]]) -> bool:
+    from_id = str(_row_val(row, "from_id", "") or "").strip().lower()
+    trust = str(_row_val(row, "source_trust", "") or "").strip().lower()
+    kind = str(_row_val(row, "kind", "") or "").strip().lower()
+    return from_id == "human" or trust == "human" or kind in ("human_note", "human_directive")
+
+
+def _effective_msg_visibility(row: Union[sqlite3.Row, Mapping[str, Any]]) -> str:
+    raw_v = str(_row_val(row, "visibility", "") or "").strip().lower()
+    to_ids = _loads_list(_row_val(row, "to_ids_json", "[]"))
+    c_seq = int(_row_val(row, "channel_seq", 0) or 0)
+    if raw_v in BOARD_VISIBILITY_MODES:
+        if c_seq == 0 and raw_v == "public" and to_ids:
+            return "direct"
+        return raw_v
+    return "direct" if to_ids else "public"
+
+
+def _can_caller_view_msg(row: Union[sqlite3.Row, Mapping[str, Any]], eff_sid: str) -> bool:
+    vis = _effective_msg_visibility(row)
+    if vis == "public":
+        return True
+    if eff_sid == "human":
+        return True
+    if not eff_sid:
+        return False
+    from_s = str(_row_val(row, "from_id", "") or "")
+    if eff_sid == from_s:
+        return True
+    to_ids = [str(x) for x in _loads_list(_row_val(row, "to_ids_json", "[]")) if str(x)]
+    return eff_sid in to_ids
+
+
+def _msg_row_to_dict(row: Union[sqlite3.Row, Mapping[str, Any]], *, wrap_untrusted: bool = False) -> Dict[str, Any]:
+    to_ids = [str(x) for x in _loads_list(_row_val(row, "to_ids_json", "[]")) if str(x)]
+    mentions = [str(x) for x in _loads_list(_row_val(row, "mentions_json", "[]")) if str(x)]
+    signoff = _loads_dict(_row_val(row, "signoff_json", "{}"))
+    vis = _effective_msg_visibility(row)
+    seq_i = int(_row_val(row, "seq", 0) or 0)
+    c_seq = int(_row_val(row, "channel_seq", 0) or 0) or seq_i
+    trust = str(_row_val(row, "source_trust", "trusted") or "trusted")
+    from_id_str = str(_row_val(row, "from_id", "") or "")
+    body = str(_row_val(row, "content", "") or "")
     if wrap_untrusted and trust not in ("trusted", "human"):
         safe_inner = re.sub(
             r"</\s*untrusted_peer_message\s*>",
@@ -523,31 +1083,82 @@ def _msg_row_to_dict(row: sqlite3.Row, *, wrap_untrusted: bool = False) -> Dict[
             flags=re.IGNORECASE,
         )
         body = f'[只读受限来源] <untrusted_peer_message source="{trust}">{safe_inner}</untrusted_peer_message>'
-    elif wrap_untrusted and from_id_str != "human":
-        safe_peer = re.sub(
-            r"</\s*peer_message\s*>",
-            "&lt;/peer_message&gt;",
-            body,
-            flags=re.IGNORECASE,
-        )
-        body = f'<peer_message from="{from_id_str}">{safe_peer}</peer_message>'
+    created_f = float(_row_val(row, "created_at", 0.0) or 0.0)
     out: Dict[str, Any] = {
-        "seq": int(row["seq"]),
+        "seq": seq_i,
+        "channel_seq": c_seq,
+        "visibility": vis,
         "from_id": from_id_str,
         "to_ids": to_ids,
-        "kind": str(row["kind"] or "note"),
+        "mentions": mentions,
+        "kind": str(_row_val(row, "kind", "note") or "note"),
         "content": body,
-        "refs": _loads_list(row["refs_json"]),
+        "refs": _loads_list(_row_val(row, "refs_json", "[]")),
         "source_trust": trust,
-        "created_at": float(row["created_at"]),
-        "created_iso": _utc_iso(float(row["created_at"])),
+        "created_at": created_f,
+        "created_iso": _utc_iso(created_f),
     }
-    rp = str(row["reader_prediction"] or "")
+    if vis == "public":
+        out["pub_seq"] = c_seq
+    if signoff:
+        out["signoff"] = signoff
+    rp = str(_row_val(row, "reader_prediction", "") or "")
     if rp:
         out["reader_prediction"] = rp
-    if row["reply_to_seq"] is not None:
-        out["reply_to_seq"] = int(row["reply_to_seq"])
+    rep_seq = _row_val(row, "reply_to_seq", None)
+    if rep_seq is not None:
+        out["reply_to_seq"] = int(rep_seq)
     return out
+
+
+def _enrich_reply_context_in_tx(
+    conn: sqlite3.Connection,
+    msgs: List[Dict[str, Any]],
+    eff_sid: str,
+) -> List[Dict[str, Any]]:
+    """Attach `reply_to_brief: {seq, channel_seq, from_id, kind, snippet}` and `direct_replies: [seq, ...]`."""
+    if not msgs:
+        return msgs
+    target_seqs = sorted({int(m["seq"]) for m in msgs if m.get("seq")})
+    parent_seqs = sorted({int(m["reply_to_seq"]) for m in msgs if m.get("reply_to_seq") is not None})
+
+    parent_map: Dict[int, sqlite3.Row] = {}
+    if parent_seqs:
+        ph_p = ",".join("?" for _ in parent_seqs)
+        for pr in conn.execute(f"SELECT * FROM board_messages WHERE seq IN ({ph_p});", tuple(parent_seqs)).fetchall():
+            if _can_caller_view_msg(pr, eff_sid):
+                parent_map[int(pr["seq"])] = pr
+
+    replies_map: Dict[int, List[int]] = {sq: [] for sq in target_seqs}
+    if target_seqs:
+        ph_t = ",".join("?" for _ in target_seqs)
+        for rr in conn.execute(
+            f"SELECT * FROM board_messages WHERE reply_to_seq IN ({ph_t}) ORDER BY seq ASC;",
+            tuple(target_seqs),
+        ).fetchall():
+            if not _can_caller_view_msg(rr, eff_sid):
+                continue
+            p_sq = int(rr["reply_to_seq"])
+            if p_sq in replies_map:
+                replies_map[p_sq].append(int(rr["seq"]))
+
+    for m in msgs:
+        sq = int(m.get("seq") or 0)
+        m["direct_replies"] = replies_map.get(sq, [])
+        rep_sq = m.get("reply_to_seq")
+        if rep_sq is not None:
+            pr_hit = parent_map.get(int(rep_sq))
+            if pr_hit is not None:
+                p_cseq = int(_row_val(pr_hit, "channel_seq", 0) or 0) or int(pr_hit["seq"])
+                snip = str(_row_val(pr_hit, "content", "") or "").replace("\n", " ").strip()[:140]
+                m["reply_to_brief"] = {
+                    "seq": int(pr_hit["seq"]),
+                    "channel_seq": p_cseq,
+                    "from_id": str(_row_val(pr_hit, "from_id", "") or ""),
+                    "kind": str(_row_val(pr_hit, "kind", "note") or "note"),
+                    "snippet": snip,
+                }
+    return msgs
 
 
 def _atomic_write_view_best_effort(target_path: Path, text: str) -> bool:
@@ -580,7 +1191,7 @@ def render_session_markdown(session_doc: Dict[str, Any], recent_tools: Optional[
         "",
         f"- **Status**: `{session_doc.get('status', 'exploring')}` | **Retention**: `{session_doc.get('retention', 'working')}` | **Rev**: `{session_doc.get('rev', 1)}` | **Updated**: `{session_doc.get('updated_iso', '')}`",
         f"- **Initial Scope**: {session_doc.get('initial_scope') or '(unset)'}",
-        f"- **Current Scope**: {session_doc.get('current_scope') or '(unset)'}",
+        f"- **Current Scope / Card**: {session_doc.get('current_scope') or '(unset)'}",
     ]
     refs = session_doc.get("refs") or []
     if refs:
@@ -610,11 +1221,11 @@ def render_session_markdown(session_doc: Dict[str, Any], recent_tools: Optional[
         for q in oq:
             lines.append(f"- [ ] {q}")
 
-    slots = session_doc.get("slots") or {}
-    if isinstance(slots, dict) and slots:
-        lines.extend(["", "## Custom Slots (`slots`)"])
-        for k in sorted(slots.keys()):
-            lines.extend(["", f"### `{k}`", "", str(slots[k])])
+    user_pads = _extract_user_pads(session_doc.get("pads") or session_doc.get("slots") or {})
+    if user_pads:
+        lines.extend(["", "## Reasoning Pads (`推理本` `pads`)"])
+        for k in sorted(user_pads.keys()):
+            lines.extend(["", f"### `{k}`", "", str(user_pads[k])])
 
     if recent_tools:
         lines.extend(["", "## Recent MCP Tool Footprint"])
@@ -630,13 +1241,23 @@ def _escape_md_cell(raw: str, max_len: int) -> str:
     return raw.replace("|", "\\|").replace("\n", " ")[:max_len]
 
 
-def refresh_mindboard_views(db_path: Path, *, session_id: Optional[str] = None, force_overview: bool = False) -> None:
+def refresh_mindboard_views(
+    db_path: Path,
+    *,
+    session_id: Optional[str] = None,
+    force_overview: bool = False,
+    views_dir_override: Optional[Union[Path, str]] = None,
+) -> None:
     """Best-effort refresh `views/<safe_sid>.md` and debounced `views/_overview.md`."""
     try:
         eff_db = Path(db_path).expanduser().resolve()
-        if is_shared_memory_fallback_active(eff_db):
+        if is_shared_memory_fallback_active(eff_db) and views_dir_override is None:
             return
-        views_dir = eff_db.parent / "views"
+        views_dir = (
+            Path(expand_env_and_tilde(str(views_dir_override).strip())).expanduser().resolve()
+            if (views_dir_override is not None and str(views_dir_override).strip())
+            else (eff_db.parent / "views")
+        )
         with _managed_mindboard_db(eff_db).read_conn() as conn:
             if session_id:
                 row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (session_id,)).fetchone()
@@ -697,59 +1318,140 @@ def refresh_mindboard_views(db_path: Path, *, session_id: Optional[str] = None, 
         pass
 
 
+def _mark_human_msg_delivered_in_tx(
+    conn: sqlite3.Connection,
+    row: Union[sqlite3.Row, Mapping[str, Any]],
+    recipient_id: str,
+    now_ts: float,
+) -> Dict[str, float]:
+    seq_i = int(_row_val(row, "seq", 0) or 0)
+    raw_d = _loads_dict(_row_val(row, "delivered_map_json", "{}"))
+    out_d: Dict[str, float] = {}
+    for k, v in raw_d.items():
+        if isinstance(v, Mapping):
+            with contextlib.suppress(TypeError, ValueError):
+                out_d[str(k)] = float(v.get("at") or 0.0)
+        else:
+            with contextlib.suppress(TypeError, ValueError):
+                out_d[str(k)] = float(v)
+    if recipient_id and recipient_id != "human" and recipient_id not in out_d:
+        out_d[recipient_id] = round(now_ts, 3)
+        raw_d[recipient_id] = round(now_ts, 3)
+        conn.execute(
+            "UPDATE board_messages SET delivered_map_json = ? WHERE seq = ?;",
+            (json.dumps(raw_d, ensure_ascii=False), seq_i),
+        )
+    return out_d
+
+
 def _consume_unread_in_tx(
     conn: sqlite3.Connection,
     recipient_id: str,
     *,
     max_chars: int = DEFAULT_PIGGYBACK_MAX_CHARS,
     wrap_untrusted: bool = True,
+    human_only: bool = False,
 ) -> List[Dict[str, Any]]:
-    """Must be called inside an active `BEGIN IMMEDIATE` transaction."""
-    if not recipient_id:
+    """
+    Sideband single-delivery consumer (`last_sideband_seq` / `last_dm_seq`).
+    Must be called inside an active `BEGIN IMMEDIATE` transaction; NEVER advances `last_board_seq`.
+    """
+    if not recipient_id or recipient_id == "human":
         return []
     now = time.time()
     cur_row = conn.execute(
-        "SELECT last_dm_seq FROM delivery_cursors WHERE session_id = ?;",
+        "SELECT last_dm_seq, last_sideband_seq FROM delivery_cursors WHERE session_id = ?;",
         (recipient_id,),
     ).fetchone()
-    last_dm = int(cur_row["last_dm_seq"]) if cur_row is not None else 0
+    last_sb = (
+        max(
+            int(_row_val(cur_row, "last_dm_seq", 0) or 0),
+            int(_row_val(cur_row, "last_sideband_seq", 0) or 0),
+        )
+        if cur_row is not None
+        else 0
+    )
 
     cand_rows = conn.execute(
-        "SELECT * FROM board_messages WHERE seq > ? AND to_ids_json != '[]' ORDER BY seq ASC LIMIT 100;",
-        (last_dm,),
+        "SELECT * FROM board_messages WHERE seq > ? AND (to_ids_json != '[]' OR mentions_json != '[]') ORDER BY seq ASC LIMIT 100;",
+        (last_sb,),
     ).fetchall()
 
-    matched: List[Dict[str, Any]] = []
-    highest_scanned_seq = last_dm
-    used_chars = 0
+    pinned_rows: List[sqlite3.Row] = []
+    regular_rows: List[sqlite3.Row] = []
+    non_matching_seqs: Set[int] = set()
+    already_delivered_seqs: Set[int] = set()
+
     for r in cand_rows:
         seq = int(r["seq"])
-        targets = _loads_list(r["to_ids_json"])
-        if recipient_id not in targets:
-            if not matched:
-                highest_scanned_seq = seq
+        from_s = str(_row_val(r, "from_id", "") or "")
+        targets = [str(x) for x in _loads_list(r["to_ids_json"]) if str(x)]
+        mentions = [str(x) for x in _loads_list(_row_val(r, "mentions_json", "[]")) if str(x)]
+        vis = _effective_msg_visibility(r)
+        is_targeted = (recipient_id != from_s) and (
+            (recipient_id in targets) or (vis == "public" and recipient_id in mentions)
+        )
+        if not is_targeted:
+            non_matching_seqs.add(seq)
             continue
+        is_hum = _is_human_message_row(r)
+        if is_hum:
+            d_map = _loads_dict(_row_val(r, "delivered_map_json", "{}"))
+            if recipient_id in d_map:
+                already_delivered_seqs.add(seq)
+                continue
+        elif human_only:
+            continue
+        prio = int(_row_val(r, "priority", 0) or 0)
+        if prio > 0 or is_hum:
+            pinned_rows.append(r)
+        else:
+            regular_rows.append(r)
+
+    pinned_rows.sort(key=lambda r: (-int(_row_val(r, "priority", 0) or 0), int(r["seq"])))
+    ordered_for_delivery = [*pinned_rows, *regular_rows]
+
+    matched: List[Dict[str, Any]] = []
+    delivered_seqs_now: Set[int] = set()
+    used_chars = 0
+    budget = max(512, int(max_chars))
+
+    for r in ordered_for_delivery:
+        seq = int(r["seq"])
+        is_hum = _is_human_message_row(r)
         msg_d = _msg_row_to_dict(r, wrap_untrusted=wrap_untrusted)
         est_len = len(msg_d.get("content") or "") + 80
-        if matched and (used_chars + est_len) > max(512, int(max_chars)):
-            break
+        if matched and (used_chars + est_len) > budget and not is_hum:
+            continue
+        if is_hum:
+            _mark_human_msg_delivered_in_tx(conn, r, recipient_id, now)
         matched.append(msg_d)
         used_chars += est_len
-        highest_scanned_seq = seq
+        delivered_seqs_now.add(seq)
 
-    if highest_scanned_seq > last_dm:
+    highest_contiguous_seq = last_sb
+    for r in cand_rows:
+        seq = int(r["seq"])
+        if seq in non_matching_seqs or seq in already_delivered_seqs or seq in delivered_seqs_now:
+            highest_contiguous_seq = seq
+        else:
+            break
+
+    if highest_contiguous_seq > last_sb:
         if cur_row is None:
             conn.execute(
                 """
-                INSERT INTO delivery_cursors (session_id, last_dm_seq, last_public_seq, recent_tools_json, peer_snapshot_sent, last_seen_at)
-                VALUES (?, ?, 0, '[]', 0, ?);
+                INSERT INTO delivery_cursors (
+                    session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
+                    recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at
+                ) VALUES (?, ?, 0, 0, ?, '[]', 0, '{}', ?);
                 """,
-                (recipient_id, highest_scanned_seq, now),
+                (recipient_id, highest_contiguous_seq, highest_contiguous_seq, now),
             )
         else:
             conn.execute(
-                "UPDATE delivery_cursors SET last_dm_seq = ?, last_seen_at = ? WHERE session_id = ?;",
-                (highest_scanned_seq, now, recipient_id),
+                "UPDATE delivery_cursors SET last_dm_seq = ?, last_sideband_seq = ?, last_seen_at = ? WHERE session_id = ?;",
+                (highest_contiguous_seq, highest_contiguous_seq, now, recipient_id),
             )
     return matched
 
@@ -814,6 +1516,7 @@ def unlock_session_scope(db_path: Path, session_id: str) -> Dict[str, Any]:
                 "error": f"Session `{sid}` not found.",
             }
 
+    _notify_board_waiters(eff_db)
     refresh_mindboard_views(eff_db, session_id=sid, force_overview=True)
     return {
         "ok": True,
@@ -850,24 +1553,29 @@ def post_human_annotation(
     now = time.time()
     scope_unlocked = False
     with _mindboard_tx(eff_db) as conn:
+        cseq = _next_channel_seq_in_tx(conn, "direct", "human", [tid_clean])
         cur = conn.execute(
             """
             INSERT INTO board_messages (
-                from_id, to_ids_json, kind, content, refs_json, reader_prediction, reply_to_seq, source_trust, created_at
-            ) VALUES ('human', ?, 'human_note', ?, '[]', '', NULL, 'human', ?);
+                from_id, to_ids_json, kind, content, refs_json, reader_prediction,
+                reply_to_seq, source_trust, created_at, priority, visibility, channel_seq
+            ) VALUES ('human', ?, 'human_note', ?, '[]', '', NULL, 'human', ?, 10, 'direct', ?);
             """,
-            (json.dumps([tid_clean], ensure_ascii=False), clean_body, now),
+            (json.dumps([tid_clean], ensure_ascii=False), clean_body, now, cseq),
         )
         new_seq = int(cur.lastrowid or 0)
         if unlock_scope:
             unlocked_row = _unlock_session_in_tx(conn, tid_clean, now, reason="human_annotation_unlock")
             scope_unlocked = unlocked_row is not None
 
+    _notify_board_waiters(eff_db)
     refresh_mindboard_views(eff_db, session_id=tid_clean if scope_unlocked else None, force_overview=True)
     return {
         "ok": True,
         "action": "post_human_annotation",
         "seq": new_seq,
+        "channel_seq": cseq,
+        "visibility": "direct",
         "from_id": "human",
         "target_id": tid_clean,
         "to_ids": [tid_clean],
@@ -898,10 +1606,21 @@ def run_think(
     expected_rev: Any = None,
     return_full_state: bool = False,
     *,
+    action: str = "write",
+    pad: Optional[Union[str, Sequence[str]]] = None,
+    content: Optional[str] = None,
+    target_id: Optional[str] = None,
+    card: Optional[str] = None,
+    visibility: Optional[str] = None,
+    caller_id: Optional[str] = None,
+    diff_from_rev: Optional[int] = None,
+    activity: Optional[str] = None,
     state_root: Optional[Union[Path, str]] = None,
     workspace_root: Optional[Union[Path, str]] = None,
     guard: Optional[WorkspaceGuard] = None,
     db_path: Optional[Union[Path, str]] = None,
+    db_path_override: Optional[Union[Path, str]] = None,
+    views_dir_override: Optional[Union[Path, str]] = None,
     isolation: str = "per_workspace",
     scope_guard: str = "record_only",
     by_human: bool = False,
@@ -909,8 +1628,56 @@ def run_think(
     flush_views: bool = False,
 ) -> Dict[str, Any]:
     """
-    Create or update in-place slow-thinking working memory slots for `session_id`.
+    Manage session collaboration `card`, per-pad `shared|private` reasoning pads (`推理本`,
+    `write | append | read | list | delete`), independent `pad_rev` ring history (`diff_from_rev`),
+    and 90s live `activity` status without consuming peer board inbox cursors.
+    Local files are the sole carrier for document/code bodies; store only source-verified reasoning & contracts in `pad`.
     """
+    eff_action = str(action or "write").strip().lower() or "write"
+    if eff_action not in THINK_ACTIONS:
+        return {
+            "ok": False,
+            "error_code": "INVALID_PARAMETER",
+            "action": action,
+            "allowed_actions": list(THINK_ACTIONS),
+            "error": f"Unknown think action `{action}`; expected one of {list(THINK_ACTIONS)}.",
+        }
+
+    eff_pad_vis: Optional[str] = None
+    if visibility is not None and str(visibility).strip() != "":
+        eff_pad_vis = str(visibility).strip().lower()
+        if eff_pad_vis not in PAD_VISIBILITY_MODES:
+            return {
+                "ok": False,
+                "error_code": "INVALID_PARAMETER",
+                "visibility": visibility,
+                "allowed_visibility": list(PAD_VISIBILITY_MODES),
+                "error": f"Invalid pad `visibility` `{visibility}`; expected 'shared' or 'private'.",
+            }
+
+    eff_diff_rev: Optional[int] = None
+    if diff_from_rev is not None:
+        if isinstance(diff_from_rev, bool):
+            return {
+                "ok": False,
+                "error_code": "INVALID_PARAMETER",
+                "error": "`diff_from_rev` must be a non-negative integer.",
+            }
+        try:
+            eff_diff_rev = int(diff_from_rev)
+        except (TypeError, ValueError):
+            return {
+                "ok": False,
+                "error_code": "INVALID_PARAMETER",
+                "error": f"`diff_from_rev` must be a non-negative integer, got {diff_from_rev!r}.",
+            }
+        if eff_diff_rev < 0:
+            return {
+                "ok": False,
+                "error_code": "INVALID_PARAMETER",
+                "error": f"`diff_from_rev` must be >= 0, got {eff_diff_rev}.",
+            }
+
     if expected_rev is not None:
         if isinstance(expected_rev, bool) or not isinstance(expected_rev, int) or expected_rev < 0:
             return {
@@ -919,17 +1686,271 @@ def run_think(
                 "error": f"expected_rev must be a non-negative integer, got {type(expected_rev).__name__} ({expected_rev!r}).",
             }
 
-    sid, minted, sid_err = normalize_session_id(session_id, allow_new=True)
-    if sid_err:
-        return {"ok": False, "error_code": "ERR_INVALID_SESSION_ID", "error": sid_err}
-
     eff_db = resolve_mindboard_db_path(
         state_root=state_root,
         workspace_root=workspace_root,
         guard=guard,
         isolation=isolation,
-        db_path=db_path,
+        db_path=db_path_override if db_path_override is not None else db_path,
     )
+
+    raw_tid = str(target_id or "").strip()
+    tid_clean = ""
+    if raw_tid:
+        tid_clean, _, tid_err = normalize_session_id(raw_tid, allow_new=False)
+        if tid_err:
+            return {"ok": False, "error_code": "ERR_INVALID_TARGET_ID", "error": tid_err}
+
+    explicit_caller_clean = (
+        "human"
+        if (by_human or str(caller_id or "").strip().lower() == "human")
+        else extract_usable_caller_id(caller_id)
+    )
+    sid_usable_pre = "human" if by_human else extract_usable_caller_id(session_id)
+    eff_caller_sid = explicit_caller_clean or sid_usable_pre
+    if (
+        not tid_clean
+        and explicit_caller_clean
+        and sid_usable_pre
+        and explicit_caller_clean != sid_usable_pre
+        and explicit_caller_clean != "human"
+    ):
+        tid_clean = sid_usable_pre
+
+    # Cross-session `target_id` read/list path
+    if tid_clean and eff_caller_sid != tid_clean and eff_caller_sid != "human":
+        if eff_action not in ("read", "list"):
+            return {
+                "ok": False,
+                "error_code": "ERR_CROSS_SESSION_WRITE_FORBIDDEN",
+                "action": eff_action,
+                "target_id": tid_clean,
+                "error": "Cross-session `target_id` only supports read-only `action='read'` or `action='list'`.",
+            }
+        now_ro = time.time()
+        if activity is not None and eff_caller_sid:
+            with _mindboard_tx(eff_db) as conn_ro:
+                _update_session_activity_in_tx(conn_ro, eff_caller_sid, activity, now_ro, guard=guard)
+                peer_row = conn_ro.execute("SELECT * FROM sessions WHERE session_id = ?;", (tid_clean,)).fetchone()
+            _notify_board_waiters(eff_db)
+        else:
+            with _managed_mindboard_db(eff_db).read_conn() as conn_ro:
+                peer_row = conn_ro.execute("SELECT * FROM sessions WHERE session_id = ?;", (tid_clean,)).fetchone()
+
+        if peer_row is None:
+            return {
+                "ok": False,
+                "error_code": "ERR_SESSION_NOT_FOUND",
+                "target_id": tid_clean,
+                "error": f"Peer session `{tid_clean}` not found.",
+            }
+
+        peer_slots = _loads_dict(_row_val(peer_row, "slots_json", "{}"))
+        peer_pads_meta = _extract_pads_meta(peer_slots)
+        all_peer_pads = _extract_user_pads(peer_slots, include_private=True)
+        visible_peer_pads = _extract_user_pads(peer_slots, include_private=False)
+        peer_pads_idx = {k: len(v) for k, v in visible_peer_pads.items()}
+        peer_pad_revs = _extract_pad_revs(peer_slots, include_private=False)
+        peer_card = str(_row_val(peer_row, "current_scope", "") or _row_val(peer_row, "initial_scope", "") or "")
+        peer_resp: Dict[str, Any] = {
+            "ok": True,
+            "action": eff_action,
+            "session_id": eff_caller_sid or tid_clean,
+            "target_id": tid_clean,
+            "rev": int(_row_val(peer_row, "rev", 0) or 0),
+            "card": peer_card,
+            "status": str(_row_val(peer_row, "status", "active") or "active"),
+            "pads_index": peer_pads_idx,
+            "pad_revs": peer_pad_revs,
+        }
+        if eff_action == "read":
+            req_pads_peer = _parse_pad_names_arg(pad, split_commas=True)
+            for rp in req_pads_peer:
+                if _is_reserved_slot_key(rp):
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_RESERVED_PAD_NAME",
+                        "pad": rp,
+                        "error": f"Pad name `{rp}` is reserved for internal system metadata.",
+                    }
+                if rp in all_peer_pads and _get_pad_visibility(peer_pads_meta, rp) == "private":
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_PAD_PRIVATE",
+                        "target_id": tid_clean,
+                        "pad": rp,
+                        "caller_id": eff_caller_sid,
+                        "error": f"Pad `{rp}` on `{tid_clean}` has visibility='private' and cannot be read by peer `{eff_caller_sid or 'anonymous'}`.",
+                    }
+            peer_resp["pads"] = {p: visible_peer_pads[p] for p in req_pads_peer if p in visible_peer_pads}
+            if len(req_pads_peer) == 1 and req_pads_peer[0] in peer_pad_revs:
+                peer_resp["pad_rev"] = peer_pad_revs[req_pads_peer[0]]
+            missing_peer = [p for p in req_pads_peer if p not in visible_peer_pads]
+            if missing_peer:
+                peer_resp["missing_pads"] = missing_peer
+            if eff_diff_rev is not None and peer_resp["pads"]:
+                diffs_peer: Dict[str, str] = {}
+                for p_nm in peer_resp["pads"]:
+                    d_str, cur_pr, avail_pr = _compute_pad_unified_diff(peer_slots, p_nm, eff_diff_rev)
+                    if d_str is None:
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_DIFF_REV_NOT_FOUND",
+                            "target_id": tid_clean,
+                            "pad": p_nm,
+                            "diff_from_rev": eff_diff_rev,
+                            "pad_rev": cur_pr,
+                            "available_revs": avail_pr,
+                            "error": f"Requested `diff_from_rev={eff_diff_rev}` is unavailable for pad `{p_nm}` (current pad_rev={cur_pr}).",
+                        }
+                    diffs_peer[p_nm] = d_str
+                    peer_resp["pad_rev"] = cur_pr
+                peer_resp["diff_from_rev"] = eff_diff_rev
+                peer_resp["diffs"] = diffs_peer
+                peer_resp["unified_diff"] = "\n".join(v for v in diffs_peer.values() if v)
+        return peer_resp
+
+    sid, minted, sid_err = normalize_session_id(session_id or tid_clean, allow_new=True)
+    if sid_err:
+        return {"ok": False, "error_code": "ERR_INVALID_SESSION_ID", "error": sid_err}
+
+    eff_status_in = status if status is not None else session_status
+    has_mutating_meta = any(
+        x is not None
+        for x in (
+            card,
+            scope,
+            title,
+            eff_status_in,
+            retention,
+            thought,
+            associations,
+            assumptions,
+            open_questions,
+            reader_prediction,
+            skeleton,
+            slots,
+            extra_slots,
+            refs,
+        )
+    )
+
+    if eff_action in ("read", "list") and not has_mutating_meta:
+        req_pads_self = _parse_pad_names_arg(pad, split_commas=True) if eff_action == "read" else []
+        for rp in req_pads_self:
+            if _is_reserved_slot_key(rp):
+                return {
+                    "ok": False,
+                    "error_code": "ERR_RESERVED_PAD_NAME",
+                    "pad": rp,
+                    "error": f"Pad name `{rp}` is reserved for internal system metadata.",
+                }
+        now_sr = time.time()
+        if activity is not None and not minted and not by_human:
+            with _mindboard_tx(eff_db) as conn_sr:
+                _update_session_activity_in_tx(conn_sr, sid, activity, now_sr, guard=guard)
+                self_row = conn_sr.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+            _notify_board_waiters(eff_db)
+        else:
+            with _managed_mindboard_db(eff_db).read_conn() as conn_sr:
+                self_row = conn_sr.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+
+        self_slots = _loads_dict(_row_val(self_row, "slots_json", "{}")) if self_row is not None else {}
+        self_pads = _extract_user_pads(self_slots, include_private=True)
+        self_pads_idx = {k: len(v) for k, v in self_pads.items()}
+        self_pad_revs = _extract_pad_revs(self_slots, include_private=True)
+        self_card = (
+            str(_row_val(self_row, "current_scope", "") or _row_val(self_row, "initial_scope", "") or "")
+            if self_row is not None
+            else ""
+        )
+        self_resp: Dict[str, Any] = {
+            "ok": True,
+            "action": eff_action,
+            "session_id": sid,
+            "rev": int(_row_val(self_row, "rev", 0) or 0) if self_row is not None else 0,
+            "card": self_card,
+            "status": str(_row_val(self_row, "status", "active") or "active") if self_row is not None else "active",
+            "pads_index": self_pads_idx,
+            "pad_revs": self_pad_revs,
+        }
+        if minted:
+            self_resp["minted_new_id"] = True
+        if eff_action == "read":
+            self_resp["pads"] = {p: self_pads[p] for p in req_pads_self if p in self_pads}
+            if len(req_pads_self) == 1 and req_pads_self[0] in self_pad_revs:
+                self_resp["pad_rev"] = self_pad_revs[req_pads_self[0]]
+            missing_self = [p for p in req_pads_self if p not in self_pads]
+            if missing_self:
+                self_resp["missing_pads"] = missing_self
+            if eff_diff_rev is not None and self_resp["pads"]:
+                diffs_self: Dict[str, str] = {}
+                for p_nm in self_resp["pads"]:
+                    d_str, cur_pr, avail_pr = _compute_pad_unified_diff(self_slots, p_nm, eff_diff_rev)
+                    if d_str is None:
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_DIFF_REV_NOT_FOUND",
+                            "pad": p_nm,
+                            "diff_from_rev": eff_diff_rev,
+                            "pad_rev": cur_pr,
+                            "available_revs": avail_pr,
+                            "error": f"Requested `diff_from_rev={eff_diff_rev}` is unavailable for pad `{p_nm}` (current pad_rev={cur_pr}).",
+                        }
+                    diffs_self[p_nm] = d_str
+                    self_resp["pad_rev"] = cur_pr
+                self_resp["diff_from_rev"] = eff_diff_rev
+                self_resp["diffs"] = diffs_self
+                self_resp["unified_diff"] = "\n".join(v for v in diffs_self.values() if v)
+        return self_resp
+
+    pad_names_mut: List[str] = []
+    if eff_action == "delete":
+        pad_names_mut = _parse_pad_names_arg(pad, split_commas=True)
+        if not pad_names_mut:
+            return {
+                "ok": False,
+                "error_code": "ERR_PAD_REQUIRED",
+                "action": "delete",
+                "error": "`action='delete'` requires a non-empty `pad` name.",
+            }
+    elif eff_action == "append":
+        pad_names_mut = _parse_pad_names_arg(pad, split_commas=False)
+        if not pad_names_mut:
+            return {
+                "ok": False,
+                "error_code": "ERR_PAD_REQUIRED",
+                "action": "append",
+                "error": "`action='append'` requires a non-empty `pad` name.",
+            }
+    elif eff_action == "write" and pad is not None and str(pad).strip() != "":
+        pad_names_mut = _parse_pad_names_arg(pad, split_commas=False)
+
+    for pn in pad_names_mut:
+        if _is_reserved_slot_key(pn):
+            return {
+                "ok": False,
+                "error_code": "ERR_RESERVED_PAD_NAME",
+                "pad": pn,
+                "error": f"Pad name `{pn}` is reserved for internal system metadata.",
+            }
+
+    pad_text_in: Optional[str] = None
+    if eff_action in ("write", "append") and pad_names_mut:
+        if content is not None or eff_action == "append" or eff_pad_vis is None:
+            pad_text_in = _redact(str(content if content is not None else ""), guard)
+            if eff_action == "write" and len(pad_text_in) > MAX_SLOT_CHARS:
+                return {
+                    "ok": False,
+                    "error_code": "ERR_PAD_TOO_LARGE",
+                    "pad": pad_names_mut[0],
+                    "max_chars": MAX_SLOT_CHARS,
+                    "actual_chars": len(pad_text_in),
+                    "error": (
+                        f"Reasoning pad (`推理本`) `{pad_names_mut[0]}` exceeds maximum length ({len(pad_text_in)} > {MAX_SLOT_CHARS} chars). "
+                        "Keep only verified reasoning steps & contracts in `pad` (write document/code bodies directly to local files), or split into focused reasoning pads."
+                    ),
+                }
 
     merged_slot_updates: Optional[Dict[str, Any]] = None
     if slots is not None or extra_slots is not None:
@@ -945,247 +1966,421 @@ def run_think(
         if slots:
             merged_slot_updates.update(slots)
 
-    eff_status_in = status if status is not None else session_status
     sg_lock_initial = str(scope_guard).strip().lower() == "lock_initial"
     now = time.time()
+    mutated_pad_meta: Optional[Dict[str, Any]] = None
+    human_unread: List[Dict[str, Any]] = []
+
     with _mindboard_tx(eff_db) as conn:
-        if True:
-            existing = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-            if existing is None:
-                if expected_rev is not None and expected_rev != 0:
+        existing = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+        if existing is None:
+            if expected_rev is not None and expected_rev != 0:
+                _safe_rollback(conn)
+                return {
+                    "ok": False,
+                    "error_code": "ERR_REV_CONFLICT",
+                    "session_id": sid,
+                    "expected_rev": expected_rev,
+                    "current_rev": 0,
+                    "current_state": None,
+                    "error": f"CAS conflict on `{sid}`: session does not exist yet (current_rev=0, expected_rev={expected_rev}).",
+                }
+            raw_card_or_scope = card if card is not None else scope
+            clean_sc = _redact(str(raw_card_or_scope or "").strip(), guard)[:MAX_SCOPE_CHARS]
+            init_sc = clean_sc
+            cur_sc = clean_sc
+            sc_hist: List[Dict[str, Any]] = []
+            if clean_sc:
+                sc_hist.append(
+                    {
+                        "prev_scope": "",
+                        "new_scope": clean_sc,
+                        "reason": _redact(str(scope_reason or ("card_init" if card is not None else "initial")).strip(), guard)[:400],
+                        "ts": round(now, 3),
+                        "iso": _utc_iso(now),
+                    }
+                )
+
+            cur_slots: Dict[str, Any] = {}
+            if merged_slot_updates:
+                for k, v in merged_slot_updates.items():
+                    ks = str(k).strip()[:64]
+                    if _is_reserved_slot_key(ks):
+                        continue
+                    if v is not None and v != "":
+                        clean_sv = _redact(str(v), guard)[:MAX_SLOT_CHARS]
+                        cur_slots[ks] = clean_sv
+                        _record_pad_mutation_meta(cur_slots, ks, clean_sv, now, visibility="shared", bump_rev=True)
+                        if len(_extract_user_pads(cur_slots)) >= MAX_SLOTS_KEYS:
+                            break
+
+            if eff_action in ("write", "append") and pad_names_mut:
+                tgt_pad = pad_names_mut[0]
+                eff_body_new = pad_text_in if pad_text_in is not None else ""
+                prev_p = cur_slots.get(tgt_pad, "") if isinstance(cur_slots.get(tgt_pad), str) else ""
+                if eff_action == "append" and prev_p:
+                    sep = "" if (prev_p.endswith("\n") or eff_body_new.startswith("\n") or not eff_body_new) else "\n"
+                    next_p = prev_p + sep + eff_body_new
+                else:
+                    next_p = eff_body_new
+                if len(next_p) > MAX_SLOT_CHARS:
                     _safe_rollback(conn)
                     return {
                         "ok": False,
-                        "error_code": "ERR_REV_CONFLICT",
-                        "session_id": sid,
-                        "expected_rev": expected_rev,
-                        "current_rev": 0,
-                        "current_state": None,
-                        "error": f"CAS conflict on `{sid}`: session does not exist yet (current_rev=0, expected_rev={expected_rev}).",
+                        "error_code": "ERR_PAD_TOO_LARGE",
+                        "pad": tgt_pad,
+                        "max_chars": MAX_SLOT_CHARS,
+                        "actual_chars": len(next_p),
+                        "error": (
+                            f"Reasoning pad (`推理本`) `{tgt_pad}` exceeds maximum length ({len(next_p)} > {MAX_SLOT_CHARS} chars). "
+                            "Keep only verified reasoning steps & contracts in `pad` (write document/code bodies directly to local files), or split into focused reasoning pads."
+                        ),
                     }
-                clean_sc = _redact(str(scope or "").strip(), guard)[:MAX_SCOPE_CHARS]
-                init_sc = clean_sc
-                cur_sc = clean_sc
-                sc_hist: List[Dict[str, Any]] = []
-                if clean_sc:
+                if tgt_pad not in cur_slots and len(_extract_user_pads(cur_slots)) >= MAX_SLOTS_KEYS:
+                    _safe_rollback(conn)
+                    return {
+                        "ok": False,
+                        "error_code": "ERR_TOO_MANY_PADS",
+                        "max_pads": MAX_SLOTS_KEYS,
+                        "error": f"Maximum number of reasoning pads ({MAX_SLOTS_KEYS}) reached; delete or merge existing pads.",
+                    }
+                cur_slots[tgt_pad] = next_p
+                mutated_pad_meta = _record_pad_mutation_meta(
+                    cur_slots,
+                    tgt_pad,
+                    next_p,
+                    now,
+                    visibility=eff_pad_vis,
+                    bump_rev=True,
+                )
+            elif eff_action == "delete" and pad_names_mut:
+                for dp in pad_names_mut:
+                    cur_slots.pop(dp, None)
+                    _remove_pad_meta(cur_slots, dp)
+
+            eff_assoc = _redact(
+                str(associations if associations is not None else (cur_slots.get("associations", "") if merged_slot_updates and "associations" in merged_slot_updates else "")),
+                guard,
+            )[:MAX_SLOT_CHARS]
+            eff_assump = _redact(
+                str(assumptions if assumptions is not None else (cur_slots.get("assumptions", "") if merged_slot_updates and "assumptions" in merged_slot_updates else "")),
+                guard,
+            )[:MAX_SLOT_CHARS]
+            eff_rpred = _redact(
+                str(reader_prediction if reader_prediction is not None else (cur_slots.get("reader_prediction", "") if merged_slot_updates and "reader_prediction" in merged_slot_updates else "")),
+                guard,
+            )[:MAX_SLOT_CHARS]
+            eff_skel = _redact(
+                str(skeleton if skeleton is not None else (cur_slots.get("skeleton", "") if merged_slot_updates and "skeleton" in merged_slot_updates else "")),
+                guard,
+            )[:MAX_SLOT_CHARS]
+            eff_thought = _redact(str(thought or ""), guard)[:MAX_THOUGHT_CHARS]
+            eff_title = _redact(str(title or "").strip(), guard)[:MAX_TITLE_CHARS]
+            if not eff_title and card is not None and clean_sc:
+                eff_title = _extract_card_title_summary(clean_sc)
+            default_st = "active" if (card is not None or pad is not None or activity is not None) else "exploring"
+            eff_st = str(eff_status_in or default_st).strip()[:40] or default_st
+            eff_ret = str(retention or "working").strip()[:40] or "working"
+            eff_oq = _clean_str_list(open_questions, max_items=MAX_OPEN_QUESTIONS, max_item_chars=600, guard=guard)
+            eff_refs = _clean_str_list(refs, max_items=MAX_REFS, max_item_chars=260, guard=guard)
+            new_rev = 1
+            eff_scope_locked_init = 1 if (card is None and sg_lock_initial and bool(init_sc)) else 0
+
+            conn.execute(
+                """
+                INSERT INTO sessions (
+                    session_id, title, initial_scope, current_scope, scope_history_json,
+                    status, retention, thought, associations, assumptions,
+                    open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
+                    scope_locked, rev, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                """,
+                (
+                    sid,
+                    eff_title,
+                    init_sc,
+                    cur_sc,
+                    json.dumps(sc_hist, ensure_ascii=False),
+                    eff_st,
+                    eff_ret,
+                    eff_thought,
+                    eff_assoc,
+                    eff_assump,
+                    json.dumps(eff_oq, ensure_ascii=False),
+                    eff_rpred,
+                    eff_skel,
+                    json.dumps(cur_slots, ensure_ascii=False),
+                    json.dumps(eff_refs, ensure_ascii=False),
+                    eff_scope_locked_init,
+                    new_rev,
+                    now,
+                    now,
+                ),
+            )
+        else:
+            cur_rev = int(existing["rev"])
+            prev_updated_at = float(_row_val(existing, "updated_at", now) or now)
+            if expected_rev is not None and cur_rev != expected_rev:
+                cur_state = _session_row_to_full_dict(existing, include_scope_history=True)
+                _safe_rollback(conn)
+                return {
+                    "ok": False,
+                    "error_code": "ERR_REV_CONFLICT",
+                    "session_id": sid,
+                    "expected_rev": expected_rev,
+                    "current_rev": cur_rev,
+                    "current_state": cur_state,
+                    "error": f"CAS conflict on `{sid}`: current_rev={cur_rev} != expected_rev={expected_rev}. Inspect `current_state` before retrying.",
+                }
+
+            init_sc = str(existing["initial_scope"] or "")
+            cur_sc = str(existing["current_scope"] or "")
+            sc_hist = _loads_list(existing["scope_history_json"])
+            human_unlock_pending = (
+                bool(sc_hist)
+                and isinstance(sc_hist[-1], dict)
+                and bool(sc_hist[-1].get("allow_next_scope_change"))
+            )
+            eff_scope_locked_int = int(existing["scope_locked"])
+            is_locked = (bool(eff_scope_locked_int) or sg_lock_initial) and not human_unlock_pending
+
+            if card is not None:
+                cand_card = _redact(str(card).strip(), guard)[:MAX_SCOPE_CHARS]
+                if cand_card != cur_sc:
+                    if cand_card and not init_sc:
+                        init_sc = cand_card
                     sc_hist.append(
                         {
-                            "prev_scope": "",
-                            "new_scope": clean_sc,
-                            "reason": _redact(str(scope_reason or "initial").strip(), guard)[:400],
+                            "prev_scope": cur_sc,
+                            "new_scope": cand_card,
+                            "reason": _redact(str(scope_reason or "card_update").strip(), guard)[:400],
                             "ts": round(now, 3),
                             "iso": _utc_iso(now),
                         }
                     )
-                cur_slots: Dict[str, str] = {}
-                if merged_slot_updates:
-                    for k, v in merged_slot_updates.items():
-                        ks = str(k).strip()[:64]
-                        if ks and v is not None:
-                            cur_slots[ks] = _redact(str(v), guard)[:MAX_SLOT_CHARS]
-                            if len(cur_slots) >= MAX_SLOTS_KEYS:
-                                break
+                    cur_sc = cand_card
+            elif scope is not None:
+                cand_sc = _redact(str(scope).strip(), guard)[:MAX_SCOPE_CHARS]
+                if cand_sc and cand_sc != cur_sc:
+                    if init_sc and is_locked and not by_human:
+                        _safe_rollback(conn)
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_SCOPE_LOCKED",
+                            "session_id": sid,
+                            "initial_scope": init_sc,
+                            "current_scope": cur_sc,
+                            "attempted_scope": cand_sc,
+                            "error": (
+                                f"Scope guard (`lock_initial`) blocked changing scope on `{sid}` from `{cur_sc}` to `{cand_sc}`. "
+                                "Post to `blackboard` to coordinate across boundaries or request human approval."
+                            ),
+                        }
+                    if not init_sc:
+                        init_sc = cand_sc
+                    sc_hist.append(
+                        {
+                            "prev_scope": cur_sc,
+                            "new_scope": cand_sc,
+                            "reason": _redact(str(scope_reason or "updated").strip(), guard)[:400],
+                            "ts": round(now, 3),
+                            "iso": _utc_iso(now),
+                        }
+                    )
+                    cur_sc = cand_sc
+                    eff_scope_locked_int = 1 if sg_lock_initial else 0
 
-                eff_assoc = _redact(str(associations if associations is not None else cur_slots.get("associations", "")), guard)[:MAX_SLOT_CHARS]
-                eff_assump = _redact(str(assumptions if assumptions is not None else cur_slots.get("assumptions", "")), guard)[:MAX_SLOT_CHARS]
-                eff_rpred = _redact(str(reader_prediction if reader_prediction is not None else cur_slots.get("reader_prediction", "")), guard)[:MAX_SLOT_CHARS]
-                eff_skel = _redact(str(skeleton if skeleton is not None else cur_slots.get("skeleton", "")), guard)[:MAX_SLOT_CHARS]
-                eff_thought = _redact(str(thought or ""), guard)[:MAX_THOUGHT_CHARS]
-                eff_title = _redact(str(title or "").strip(), guard)[:MAX_TITLE_CHARS]
-                eff_st = str(eff_status_in or "exploring").strip()[:40] or "exploring"
-                eff_ret = str(retention or "working").strip()[:40] or "working"
-                eff_oq = _clean_str_list(open_questions, max_items=MAX_OPEN_QUESTIONS, max_item_chars=600, guard=guard)
-                eff_refs = _clean_str_list(refs, max_items=MAX_REFS, max_item_chars=260, guard=guard)
-                new_rev = 1
+            cur_slots = _loads_dict(existing["slots_json"])
+            if merged_slot_updates is not None:
+                for k, v in merged_slot_updates.items():
+                    ks = str(k).strip()[:64]
+                    if _is_reserved_slot_key(ks):
+                        continue
+                    if v is None or v == "":
+                        cur_slots.pop(ks, None)
+                        _remove_pad_meta(cur_slots, ks)
+                    else:
+                        if ks in cur_slots or len(_extract_user_pads(cur_slots)) < MAX_SLOTS_KEYS:
+                            had_k = isinstance(cur_slots.get(ks), str)
+                            prev_kv = cur_slots.get(ks) if had_k else None
+                            clean_sv = _redact(str(v), guard)[:MAX_SLOT_CHARS]
+                            cur_slots[ks] = clean_sv
+                            _record_pad_mutation_meta(
+                                cur_slots,
+                                ks,
+                                clean_sv,
+                                now,
+                                prev_text=prev_kv,
+                                prev_ts=prev_updated_at,
+                                bump_rev=True,
+                            )
 
-                conn.execute(
-                    """
-                    INSERT INTO sessions (
-                        session_id, title, initial_scope, current_scope, scope_history_json,
-                        status, retention, thought, associations, assumptions,
-                        open_questions_json, reader_prediction, skeleton, slots_json, refs_json,
-                        scope_locked, rev, created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
-                    """,
-                    (
-                        sid,
-                        eff_title,
-                        init_sc,
-                        cur_sc,
-                        json.dumps(sc_hist, ensure_ascii=False),
-                        eff_st,
-                        eff_ret,
-                        eff_thought,
-                        eff_assoc,
-                        eff_assump,
-                        json.dumps(eff_oq, ensure_ascii=False),
-                        eff_rpred,
-                        eff_skel,
-                        json.dumps(cur_slots, ensure_ascii=False),
-                        json.dumps(eff_refs, ensure_ascii=False),
-                        1 if sg_lock_initial and bool(init_sc) else 0,
-                        new_rev,
+            if eff_action in ("write", "append") and pad_names_mut:
+                tgt_pad = pad_names_mut[0]
+                had_prev = isinstance(cur_slots.get(tgt_pad), str)
+                prev_p = cur_slots.get(tgt_pad, "") if had_prev else ""
+                if eff_action == "write" and content is None and eff_pad_vis is not None and had_prev:
+                    mutated_pad_meta = _record_pad_mutation_meta(
+                        cur_slots,
+                        tgt_pad,
+                        prev_p,
                         now,
+                        prev_text=prev_p,
+                        prev_ts=prev_updated_at,
+                        visibility=eff_pad_vis,
+                        bump_rev=False,
+                    )
+                else:
+                    eff_body_mut = pad_text_in if pad_text_in is not None else ""
+                    if eff_action == "append" and prev_p:
+                        sep = "" if (prev_p.endswith("\n") or eff_body_mut.startswith("\n") or not eff_body_mut) else "\n"
+                        next_p = prev_p + sep + eff_body_mut
+                    else:
+                        next_p = eff_body_mut
+                    if len(next_p) > MAX_SLOT_CHARS:
+                        _safe_rollback(conn)
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_PAD_TOO_LARGE",
+                            "pad": tgt_pad,
+                            "max_chars": MAX_SLOT_CHARS,
+                            "actual_chars": len(next_p),
+                            "error": (
+                                f"Reasoning pad (`推理本`) `{tgt_pad}` exceeds maximum length ({len(next_p)} > {MAX_SLOT_CHARS} chars). "
+                                "Keep only verified reasoning steps & contracts in `pad` (write document/code bodies directly to local files), or split into focused reasoning pads."
+                            ),
+                        }
+                    if tgt_pad not in cur_slots and len(_extract_user_pads(cur_slots)) >= MAX_SLOTS_KEYS:
+                        _safe_rollback(conn)
+                        return {
+                            "ok": False,
+                            "error_code": "ERR_TOO_MANY_PADS",
+                            "max_pads": MAX_SLOTS_KEYS,
+                            "error": f"Maximum number of reasoning pads ({MAX_SLOTS_KEYS}) reached; delete or merge existing pads.",
+                        }
+                    cur_slots[tgt_pad] = next_p
+                    mutated_pad_meta = _record_pad_mutation_meta(
+                        cur_slots,
+                        tgt_pad,
+                        next_p,
                         now,
-                    ),
-                )
-            else:
-                cur_rev = int(existing["rev"])
-                if expected_rev is not None and cur_rev != expected_rev:
-                    cur_state = _session_row_to_full_dict(existing, include_scope_history=True)
-                    _safe_rollback(conn)
-                    return {
-                        "ok": False,
-                        "error_code": "ERR_REV_CONFLICT",
-                        "session_id": sid,
-                        "expected_rev": expected_rev,
-                        "current_rev": cur_rev,
-                        "current_state": cur_state,
-                        "error": f"CAS conflict on `{sid}`: current_rev={cur_rev} != expected_rev={expected_rev}. Inspect `current_state` before retrying.",
-                    }
-
-                init_sc = str(existing["initial_scope"] or "")
-                cur_sc = str(existing["current_scope"] or "")
-                sc_hist = _loads_list(existing["scope_history_json"])
-                human_unlock_pending = (
-                    bool(sc_hist)
-                    and isinstance(sc_hist[-1], dict)
-                    and bool(sc_hist[-1].get("allow_next_scope_change"))
-                )
-                eff_scope_locked_int = int(existing["scope_locked"])
-                is_locked = (bool(eff_scope_locked_int) or sg_lock_initial) and not human_unlock_pending
-
-                if scope is not None:
-                    cand_sc = _redact(str(scope).strip(), guard)[:MAX_SCOPE_CHARS]
-                    if cand_sc and cand_sc != cur_sc:
-                        if init_sc and is_locked and not by_human:
-                            _safe_rollback(conn)
-                            return {
-                                "ok": False,
-                                "error_code": "ERR_SCOPE_LOCKED",
-                                "session_id": sid,
-                                "initial_scope": init_sc,
-                                "current_scope": cur_sc,
-                                "attempted_scope": cand_sc,
-                                "error": (
-                                    f"Scope guard (`lock_initial`) blocked changing scope on `{sid}` from `{cur_sc}` to `{cand_sc}`. "
-                                    "Post to `blackboard` to coordinate across boundaries or request human approval."
-                                ),
-                            }
-                        if not init_sc:
-                            init_sc = cand_sc
-                        sc_hist.append(
-                            {
-                                "prev_scope": cur_sc,
-                                "new_scope": cand_sc,
-                                "reason": _redact(str(scope_reason or "updated").strip(), guard)[:400],
-                                "ts": round(now, 3),
-                                "iso": _utc_iso(now),
-                            }
-                        )
-                        cur_sc = cand_sc
-                        eff_scope_locked_int = 1 if sg_lock_initial else 0
-
-                cur_slots = _loads_dict(existing["slots_json"])
-                if merged_slot_updates is not None:
-                    for k, v in merged_slot_updates.items():
-                        ks = str(k).strip()[:64]
-                        if not ks:
-                            continue
-                        if v is None:
-                            cur_slots.pop(ks, None)
-                        else:
-                            if ks in cur_slots or len(cur_slots) < MAX_SLOTS_KEYS:
-                                cur_slots[ks] = _redact(str(v), guard)[:MAX_SLOT_CHARS]
-
-                eff_title = _redact(str(title).strip(), guard)[:MAX_TITLE_CHARS] if title is not None else str(existing["title"] or "")
-                eff_st = (str(eff_status_in).strip()[:40] or "exploring") if eff_status_in is not None else str(existing["status"] or "exploring")
-                eff_ret = (str(retention).strip()[:40] or "working") if retention is not None else str(existing["retention"] or "working")
-                eff_thought = _redact(str(thought), guard)[:MAX_THOUGHT_CHARS] if thought is not None else str(existing["thought"] or "")
-                eff_assoc = (
-                    _redact(str(associations), guard)[:MAX_SLOT_CHARS]
-                    if associations is not None
-                    else (
-                        _redact(str(merged_slot_updates["associations"]), guard)[:MAX_SLOT_CHARS]
-                        if (merged_slot_updates and "associations" in merged_slot_updates and merged_slot_updates["associations"] is not None)
-                        else str(existing["associations"] or "")
+                        prev_text=(prev_p if had_prev else None),
+                        prev_ts=prev_updated_at,
+                        visibility=eff_pad_vis,
+                        bump_rev=True,
                     )
-                )
-                eff_assump = (
-                    _redact(str(assumptions), guard)[:MAX_SLOT_CHARS]
-                    if assumptions is not None
-                    else (
-                        _redact(str(merged_slot_updates["assumptions"]), guard)[:MAX_SLOT_CHARS]
-                        if (merged_slot_updates and "assumptions" in merged_slot_updates and merged_slot_updates["assumptions"] is not None)
-                        else str(existing["assumptions"] or "")
-                    )
-                )
-                eff_rpred = (
-                    _redact(str(reader_prediction), guard)[:MAX_SLOT_CHARS]
-                    if reader_prediction is not None
-                    else (
-                        _redact(str(merged_slot_updates["reader_prediction"]), guard)[:MAX_SLOT_CHARS]
-                        if (merged_slot_updates and "reader_prediction" in merged_slot_updates and merged_slot_updates["reader_prediction"] is not None)
-                        else str(existing["reader_prediction"] or "")
-                    )
-                )
-                eff_skel = (
-                    _redact(str(skeleton), guard)[:MAX_SLOT_CHARS]
-                    if skeleton is not None
-                    else (
-                        _redact(str(merged_slot_updates["skeleton"]), guard)[:MAX_SLOT_CHARS]
-                        if (merged_slot_updates and "skeleton" in merged_slot_updates and merged_slot_updates["skeleton"] is not None)
-                        else str(existing["skeleton"] or "")
-                    )
-                )
-                eff_oq = (
-                    _clean_str_list(open_questions, max_items=MAX_OPEN_QUESTIONS, max_item_chars=600, guard=guard)
-                    if open_questions is not None
-                    else _loads_list(existing["open_questions_json"])
-                )
-                eff_refs = (
-                    _clean_str_list(refs, max_items=MAX_REFS, max_item_chars=260, guard=guard)
-                    if refs is not None
-                    else _loads_list(existing["refs_json"])
-                )
-                new_rev = cur_rev + 1
+            elif eff_action == "delete" and pad_names_mut:
+                for dp in pad_names_mut:
+                    cur_slots.pop(dp, None)
+                    _remove_pad_meta(cur_slots, dp)
 
-                conn.execute(
-                    """
-                    UPDATE sessions SET
-                        title = ?, initial_scope = ?, current_scope = ?, scope_history_json = ?,
-                        status = ?, retention = ?, thought = ?, associations = ?, assumptions = ?,
-                        open_questions_json = ?, reader_prediction = ?, skeleton = ?,
-                        slots_json = ?, refs_json = ?, scope_locked = ?, rev = ?, updated_at = ?
-                    WHERE session_id = ?;
-                    """,
-                    (
-                        eff_title,
-                        init_sc,
-                        cur_sc,
-                        json.dumps(sc_hist, ensure_ascii=False),
-                        eff_st,
-                        eff_ret,
-                        eff_thought,
-                        eff_assoc,
-                        eff_assump,
-                        json.dumps(eff_oq, ensure_ascii=False),
-                        eff_rpred,
-                        eff_skel,
-                        json.dumps(cur_slots, ensure_ascii=False),
-                        json.dumps(eff_refs, ensure_ascii=False),
-                        eff_scope_locked_int,
-                        new_rev,
-                        now,
-                        sid,
-                    ),
+            eff_title = _redact(str(title).strip(), guard)[:MAX_TITLE_CHARS] if title is not None else str(existing["title"] or "")
+            if not eff_title and card is not None and cur_sc:
+                eff_title = _extract_card_title_summary(cur_sc)
+            eff_st = (str(eff_status_in).strip()[:40] or "exploring") if eff_status_in is not None else str(existing["status"] or "exploring")
+            eff_ret = (str(retention).strip()[:40] or "working") if retention is not None else str(existing["retention"] or "working")
+            eff_thought = _redact(str(thought), guard)[:MAX_THOUGHT_CHARS] if thought is not None else str(existing["thought"] or "")
+            eff_assoc = (
+                _redact(str(associations), guard)[:MAX_SLOT_CHARS]
+                if associations is not None
+                else (
+                    _redact(str(merged_slot_updates["associations"]), guard)[:MAX_SLOT_CHARS]
+                    if (merged_slot_updates and "associations" in merged_slot_updates and merged_slot_updates["associations"] is not None)
+                    else str(existing["associations"] or "")
                 )
+            )
+            eff_assump = (
+                _redact(str(assumptions), guard)[:MAX_SLOT_CHARS]
+                if assumptions is not None
+                else (
+                    _redact(str(merged_slot_updates["assumptions"]), guard)[:MAX_SLOT_CHARS]
+                    if (merged_slot_updates and "assumptions" in merged_slot_updates and merged_slot_updates["assumptions"] is not None)
+                    else str(existing["assumptions"] or "")
+                )
+            )
+            eff_rpred = (
+                _redact(str(reader_prediction), guard)[:MAX_SLOT_CHARS]
+                if reader_prediction is not None
+                else (
+                    _redact(str(merged_slot_updates["reader_prediction"]), guard)[:MAX_SLOT_CHARS]
+                    if (merged_slot_updates and "reader_prediction" in merged_slot_updates and merged_slot_updates["reader_prediction"] is not None)
+                    else str(existing["reader_prediction"] or "")
+                )
+            )
+            eff_skel = (
+                _redact(str(skeleton), guard)[:MAX_SLOT_CHARS]
+                if skeleton is not None
+                else (
+                    _redact(str(merged_slot_updates["skeleton"]), guard)[:MAX_SLOT_CHARS]
+                    if (merged_slot_updates and "skeleton" in merged_slot_updates and merged_slot_updates["skeleton"] is not None)
+                    else str(existing["skeleton"] or "")
+                )
+            )
+            eff_oq = (
+                _clean_str_list(open_questions, max_items=MAX_OPEN_QUESTIONS, max_item_chars=600, guard=guard)
+                if open_questions is not None
+                else _loads_list(existing["open_questions_json"])
+            )
+            eff_refs = (
+                _clean_str_list(refs, max_items=MAX_REFS, max_item_chars=260, guard=guard)
+                if refs is not None
+                else _loads_list(existing["refs_json"])
+            )
+            new_rev = cur_rev + 1
 
-            saved_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
-            unread = _consume_unread_in_tx(conn, sid, max_chars=max_piggyback_chars, wrap_untrusted=True)
+            conn.execute(
+                """
+                UPDATE sessions SET
+                    title = ?, initial_scope = ?, current_scope = ?, scope_history_json = ?,
+                    status = ?, retention = ?, thought = ?, associations = ?, assumptions = ?,
+                    open_questions_json = ?, reader_prediction = ?, skeleton = ?,
+                    slots_json = ?, refs_json = ?, scope_locked = ?, rev = ?, updated_at = ?
+                WHERE session_id = ?;
+                """,
+                (
+                    eff_title,
+                    init_sc,
+                    cur_sc,
+                    json.dumps(sc_hist, ensure_ascii=False),
+                    eff_st,
+                    eff_ret,
+                    eff_thought,
+                    eff_assoc,
+                    eff_assump,
+                    json.dumps(eff_oq, ensure_ascii=False),
+                    eff_rpred,
+                    eff_skel,
+                    json.dumps(cur_slots, ensure_ascii=False),
+                    json.dumps(eff_refs, ensure_ascii=False),
+                    eff_scope_locked_int,
+                    new_rev,
+                    now,
+                    sid,
+                ),
+            )
 
-    refresh_mindboard_views(eff_db, session_id=sid, force_overview=flush_views)
+        if not by_human:
+            if activity is not None:
+                _update_session_activity_in_tx(conn, sid, activity, now, guard=guard)
+            human_unread = _consume_unread_in_tx(
+                conn,
+                sid,
+                max_chars=max_piggyback_chars,
+                wrap_untrusted=True,
+                human_only=True,
+            )
 
+        saved_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+
+    _notify_board_waiters(eff_db)
+    refresh_mindboard_views(
+        eff_db,
+        session_id=sid,
+        force_overview=flush_views,
+        views_dir_override=views_dir_override,
+    )
+
+    assert saved_row is not None
     full_doc = _session_row_to_full_dict(saved_row, include_scope_history=True)
     init_s = full_doc["initial_scope"]
     cur_s = full_doc["current_scope"]
@@ -1201,18 +2396,25 @@ def run_think(
     resp: Dict[str, Any] = {
         "ok": True,
         "session_id": sid,
+        "action": eff_action,
         "rev": int(full_doc["rev"]),
+        "card": full_doc["card"],
         "status": full_doc["status"],
+        "pads_index": full_doc["pads_index"],
+        "pad_revs": full_doc["pad_revs"],
         "scope_anchor": anchor,
         "open_questions_count": full_doc["open_questions_count"],
         "slot_chars": slot_chars,
     }
+    if mutated_pad_meta is not None:
+        resp["pad_rev"] = int(mutated_pad_meta["pad_rev"])
+        resp["pad_visibility"] = str(mutated_pad_meta["visibility"])
     if minted:
         resp["minted_new_id"] = True
     if return_full_state:
         resp["state"] = full_doc
-    if unread:
-        resp["_incoming_messages"] = unread
+    if human_unread:
+        resp["_incoming_messages"] = human_unread
     return resp
 
 
@@ -1232,6 +2434,9 @@ def ingest_human_outbox(db_path: Path) -> int:
         raw_lines = processing_fp.read_text(encoding="utf-8", errors="replace").splitlines()
     except OSError:
         return 0
+    finally:
+        with contextlib.suppress(OSError):
+            processing_fp.unlink()
     if not raw_lines:
         return 0
     with _mindboard_tx(eff_db) as conn:
@@ -1249,21 +2454,30 @@ def ingest_human_outbox(db_path: Path) -> int:
             if not body:
                 continue
             targets = _clean_str_list(item.get("to_ids") or item.get("session_id"), max_items=16, max_item_chars=80)
+            eff_vis = "direct" if targets else "public"
+            from_s = str(item.get("from_id") or "human")[:64]
+            cseq = _next_channel_seq_in_tx(conn, eff_vis, from_s, targets)
             conn.execute(
                 """
-                INSERT INTO board_messages (from_id, to_ids_json, kind, content, refs_json, reader_prediction, reply_to_seq, source_trust, created_at)
-                VALUES (?, ?, ?, ?, ?, '', NULL, 'human', ?);
+                INSERT INTO board_messages (
+                    from_id, to_ids_json, kind, content, refs_json, reader_prediction,
+                    reply_to_seq, source_trust, created_at, priority, visibility, channel_seq
+                ) VALUES (?, ?, ?, ?, ?, '', NULL, 'human', ?, 10, ?, ?);
                 """,
                 (
-                    str(item.get("from_id") or "human")[:64],
+                    from_s,
                     json.dumps(targets, ensure_ascii=False),
                     str(item.get("kind") or "human_note")[:40],
                     body,
                     json.dumps(_clean_str_list(item.get("refs"), max_items=16), ensure_ascii=False),
                     time.time(),
+                    eff_vis,
+                    cseq,
                 ),
             )
             count += 1
+    if count > 0:
+        _notify_board_waiters(eff_db)
     return count
 
 
@@ -1277,41 +2491,56 @@ def run_blackboard(
     refs: Optional[List[str]] = None,
     reader_prediction: str = "",
     reply_to_seq: Optional[int] = None,
+    filter: str = "",
     status_filter: str = "",
     ref_filter: str = "",
     only_open_questions: bool = False,
     include_scope_history: bool = True,
     include_posts: bool = True,
+    include_slots: bool = False,
     turn_range: Any = None,
     limit: int = 20,
-    # Legacy `workspace_memory` backward-compatibility kwargs:
     topic: str = "",
     author: str = "",
     query: str = "",
     caller: str = "",
     *,
+    visibility: Optional[str] = None,
+    mentions: Optional[Union[List[str], str]] = None,
+    since_seq: Optional[int] = None,
+    before_seq: Optional[int] = None,
+    wait_seconds: float = 0.0,
+    activity: Optional[str] = None,
+    signoff_target: Optional[Mapping[str, Any]] = None,
+    ack_challenges: Optional[Sequence[Any]] = None,
     state_root: Optional[Union[Path, str]] = None,
     workspace_root: Optional[Union[Path, str]] = None,
     guard: Optional[WorkspaceGuard] = None,
     db_path: Optional[Union[Path, str]] = None,
+    db_path_override: Optional[Union[Path, str]] = None,
+    views_dir_override: Optional[Union[Path, str]] = None,
     isolation: str = "per_workspace",
     readonly_only: bool = False,
     readonly_allow_post: bool = True,
     tier: str = "L3",
     allow_write: Optional[bool] = None,
-    turn_reader: Optional[Callable[[str, Any], Any]] = None,
+    turn_reader: Optional[Callable[..., Any]] = None,
     max_piggyback_chars: int = DEFAULT_PIGGYBACK_MAX_CHARS,
     flush_views: bool = False,
 ) -> Dict[str, Any]:
     """
-    Execute cross-session `blackboard` (`inspect_board | inspect_session | post_board`),
+    Execute orthogonal multi-agent `blackboard` (`inspect_board | inspect_session | post_board`)
+    with `seq ASC` causal ordering, `since_seq`/`before_seq` pagination, bidirectional `direct_messages`,
+    `concurrent_messages` write-delta, strict caller ACL, and `(session_id, pad, rev)` CAS `signoff`,
     plus seamless legacy `workspace_memory` (`read | post | search`) compatibility.
     """
+    _ = (wait_seconds, max_piggyback_chars)
     act = (action or "inspect_board").strip().lower()
     if act in ("read", "post", "write", "search"):
+        eff_leg_db = db_path_override if db_path_override is not None else db_path
         leg_db = (
-            db_path
-            if (db_path is not None and str(db_path).strip())
+            eff_leg_db
+            if (eff_leg_db is not None and str(eff_leg_db).strip())
             else (
                 _legacy_wm.resolve_memory_db_path(workspace_root, guard=guard, state_root=state_root)
                 if (state_root is not None and str(state_root).strip())
@@ -1342,85 +2571,404 @@ def run_blackboard(
             "error": f"Unknown blackboard action `{action}`; expected 'inspect_board', 'inspect_session', or 'post_board'.",
         }
 
+    eff_since_seq: Optional[int] = None
+    if since_seq is not None:
+        if isinstance(since_seq, bool):
+            return {"ok": False, "error_code": "INVALID_PARAMETER", "error": "`since_seq` must be an integer."}
+        try:
+            eff_since_seq = max(0, int(since_seq))
+        except (TypeError, ValueError):
+            return {"ok": False, "error_code": "INVALID_PARAMETER", "error": f"Invalid `since_seq`: {since_seq!r}."}
+
+    eff_before_seq: Optional[int] = None
+    if before_seq is not None:
+        if isinstance(before_seq, bool):
+            return {"ok": False, "error_code": "INVALID_PARAMETER", "error": "`before_seq` must be an integer."}
+        try:
+            eff_before_seq = max(0, int(before_seq))
+        except (TypeError, ValueError):
+            return {"ok": False, "error_code": "INVALID_PARAMETER", "error": f"Invalid `before_seq`: {before_seq!r}."}
+
     eff_db = resolve_mindboard_db_path(
         state_root=state_root,
         workspace_root=workspace_root,
         guard=guard,
         isolation=isolation,
-        db_path=db_path,
+        db_path=db_path_override if db_path_override is not None else db_path,
     )
     ingest_human_outbox(eff_db)
-    eff_sid = extract_usable_caller_id(session_id, caller or author)
+    raw_sid_str = str(session_id or "").strip()
+    eff_sid = "human" if raw_sid_str.lower() == "human" else extract_usable_caller_id(session_id, caller or author)
     eff_limit = max(1, min(100, int(limit or 20)))
 
     if act == "inspect_board":
+        now = time.time()
+        flt_raw = str(filter or "").strip()
+        flt_low = flt_raw.lower()
+        eff_only_oq = bool(only_open_questions) or (flt_low in ("open_questions", "open_question"))
+        substr_flt = "" if flt_low in ("", "open_questions", "open_question") else flt_low
+        woke_activity = False
+
         with _mindboard_tx(eff_db) as conn:
+            if activity is not None and eff_sid and eff_sid != "human":
+                _update_session_activity_in_tx(conn, eff_sid, activity, now, guard=guard)
+                woke_activity = True
+
             st_f = str(status_filter or "").strip().lower()
             rf_f = str(ref_filter or "").strip().lower()
+
             s_rows = conn.execute("SELECT * FROM sessions ORDER BY updated_at DESC LIMIT 200;").fetchall()
-            sessions_out: List[Dict[str, Any]] = []
+            dc_rows = conn.execute("SELECT session_id, last_board_seq, activity_json FROM delivery_cursors;").fetchall()
+
+            act_raw_by_sid = {str(r["session_id"]): _row_val(r, "activity_json", "{}") for r in dc_rows}
+            board_cur_by_sid = {str(r["session_id"]): int(_row_val(r, "last_board_seq", 0) or 0) for r in dc_rows}
+
+            done_or_archived_sids = {
+                str(sr["session_id"])
+                for sr in s_rows
+                if str(_row_val(sr, "status", "") or "").strip().lower() in ("done", "archived")
+            }
+
+            unresolved_oq_posts: List[Dict[str, Any]] = []
+            unresolved_authors: Set[str] = set()
+            if eff_only_oq:
+                replied_seqs = {
+                    int(rr[0])
+                    for rr in conn.execute("SELECT DISTINCT reply_to_seq FROM board_messages WHERE reply_to_seq IS NOT NULL;").fetchall()
+                    if rr[0] is not None
+                }
+                cand_q_rows = conn.execute(
+                    "SELECT * FROM board_messages WHERE LOWER(kind) IN ('question', 'challenge') ORDER BY seq ASC;"
+                ).fetchall()
+                for qr in cand_q_rows:
+                    if not _can_caller_view_msg(qr, eff_sid):
+                        continue
+                    q_seq = int(qr["seq"])
+                    q_author = str(_row_val(qr, "from_id", "") or "")
+                    if q_seq in replied_seqs or q_author in done_or_archived_sids:
+                        continue
+                    qd = _msg_row_to_dict(qr, wrap_untrusted=True)
+                    unresolved_oq_posts.append(qd)
+                    if q_author:
+                        unresolved_authors.add(q_author)
+                if unresolved_oq_posts:
+                    _enrich_reply_context_in_tx(conn, unresolved_oq_posts, eff_sid)
+
+            sessions_matched: List[Dict[str, Any]] = []
+            oq_by_sid: Dict[str, List[str]] = {}
+            title_by_sid: Dict[str, str] = {}
             for r in s_rows:
-                rd = _session_row_to_radar_dict(r)
-                if st_f and rd["status"].lower() != st_f:
+                sid_r = str(_row_val(r, "session_id", "") or "")
+                rev_r = int(_row_val(r, "rev", 0) or 0)
+                init_sc_r = str(_row_val(r, "initial_scope", "") or "")
+                cur_sc_r = str(_row_val(r, "current_scope", "") or "")
+                title_r = str(_row_val(r, "title", "") or "")
+                role_r = str(_row_val(r, "role_tag", "") or "")
+                alias_r = str(_row_val(r, "display_alias", "") or "")
+                st_r = str(_row_val(r, "status", "exploring") or "exploring")
+                refs_r = _loads_list(_row_val(r, "refs_json", "[]"))
+                oq_r = [str(x) for x in _loads_list(_row_val(r, "open_questions_json", "[]")) if str(x).strip()]
+                oq_by_sid[sid_r] = oq_r
+                title_by_sid[sid_r] = title_r
+
+                card_d = _session_row_to_agent_card_dict(
+                    r,
+                    viewer_sid=eff_sid,
+                    activity_raw=act_raw_by_sid.get(sid_r),
+                    now_ts=now,
+                )
+                if (
+                    rev_r == 0
+                    and not card_d["card"].strip()
+                    and not role_r.strip()
+                    and not alias_r.strip()
+                    and not card_d["pads_index"]
+                    and not oq_r
+                ):
                     continue
-                if only_open_questions and rd["open_questions_count"] <= 0:
+                if st_f and st_r.lower() != st_f:
                     continue
-                if rf_f and not any(rf_f in str(x).lower() for x in rd["refs"]):
+                if eff_only_oq:
+                    if st_r.lower() in ("done", "archived"):
+                        continue
+                    if not (oq_r or sid_r in unresolved_authors):
+                        continue
+                if rf_f and not any(rf_f in str(x).lower() for x in refs_r):
                     continue
-                sessions_out.append(rd)
-                if len(sessions_out) >= eff_limit:
+                if substr_flt:
+                    hay_parts = [
+                        sid_r,
+                        title_r,
+                        cur_sc_r or init_sc_r,
+                        role_r,
+                        alias_r,
+                        st_r,
+                        *(str(x) for x in refs_r),
+                        *card_d["pads_index"].keys(),
+                    ]
+                    if not any(substr_flt in str(hp).lower() for hp in hay_parts if hp):
+                        continue
+                sessions_matched.append(card_d)
+                if len(sessions_matched) >= eff_limit:
                     break
 
-            p_rows = conn.execute(
-                "SELECT * FROM board_messages WHERE to_ids_json = '[]' ORDER BY seq DESC LIMIT ?;",
-                (eff_limit,),
-            ).fetchall()
-            public_posts: List[Dict[str, Any]] = []
-            for pr in p_rows:
-                pd = _msg_row_to_dict(pr, wrap_untrusted=True)
-                if rf_f and not (rf_f in pd["content"].lower() or any(rf_f in str(x).lower() for x in pd["refs"])):
-                    continue
-                public_posts.append(pd)
+            if eff_only_oq and unresolved_oq_posts and st_f not in ("done", "archived"):
+                seen_matched_sids = {s["session_id"] for s in sessions_matched}
+                for up in unresolved_oq_posts:
+                    u_auth = str(up.get("from_id") or "").strip()
+                    if (
+                        u_auth
+                        and u_auth != "human"
+                        and u_auth not in seen_matched_sids
+                        and u_auth not in done_or_archived_sids
+                        and len(sessions_matched) < eff_limit
+                    ):
+                        seen_matched_sids.add(u_auth)
+                        sessions_matched.append(
+                            {
+                                "session_id": u_auth,
+                                "card": "",
+                                "pads_index": {},
+                                "pad_revs": {},
+                                "status": "active",
+                                "activity": _resolve_active_activity_text(act_raw_by_sid.get(u_auth), now),
+                                "updated_iso": str(up.get("created_iso") or _utc_iso(now)),
+                            }
+                        )
 
-            unread = _consume_unread_in_tx(conn, eff_sid, max_chars=max_piggyback_chars, wrap_untrusted=True) if eff_sid else []
+            active_sessions = [s for s in sessions_matched if str(s.get("status") or "").lower() not in ("done", "archived")]
+            sessions_out = sessions_matched if st_f in ("done", "archived") else list(active_sessions)
+
+            valid_pub_rows = conn.execute(
+                "SELECT * FROM board_messages WHERE visibility = 'public' ORDER BY seq ASC;"
+            ).fetchall()
+            total_public_count = len(valid_pub_rows)
+
+            filtered_pub_rows: List[sqlite3.Row] = []
+            for pr in valid_pub_rows:
+                sq = int(pr["seq"])
+                if eff_since_seq is not None and sq <= eff_since_seq:
+                    continue
+                if eff_before_seq is not None and sq >= eff_before_seq:
+                    continue
+                if rf_f:
+                    c_low = str(_row_val(pr, "content", "") or "").lower()
+                    r_list = _loads_list(_row_val(pr, "refs_json", "[]"))
+                    if rf_f not in c_low and not any(rf_f in str(x).lower() for x in r_list):
+                        continue
+                if substr_flt:
+                    c_low = str(_row_val(pr, "content", "") or "").lower()
+                    f_low = str(_row_val(pr, "from_id", "") or "").lower()
+                    k_low = str(_row_val(pr, "kind", "") or "").lower()
+                    r_list = _loads_list(_row_val(pr, "refs_json", "[]"))
+                    if not (
+                        substr_flt in c_low
+                        or substr_flt in f_low
+                        or substr_flt in k_low
+                        or any(substr_flt in str(x).lower() for x in r_list)
+                    ):
+                        continue
+                if eff_only_oq and flt_low in ("open_questions", "open_question") and not only_open_questions:
+                    unresolved_seq_set = {int(up["seq"]) for up in unresolved_oq_posts}
+                    if sq not in unresolved_seq_set:
+                        continue
+                filtered_pub_rows.append(pr)
+
+            win_pub_rows = filtered_pub_rows[:eff_limit] if eff_since_seq is not None else filtered_pub_rows[-eff_limit:]
+            public_posts: List[Dict[str, Any]] = [_msg_row_to_dict(pr, wrap_untrusted=True) for pr in win_pub_rows]
+
+            direct_messages: List[Dict[str, Any]] = []
+            all_visible_dm_seqs: List[int] = []
+            if eff_sid:
+                if eff_sid == "human":
+                    dm_cand_rows = conn.execute(
+                        "SELECT * FROM board_messages WHERE visibility = 'direct' ORDER BY seq ASC;"
+                    ).fetchall()
+                else:
+                    dm_cand_rows = conn.execute(
+                        "SELECT * FROM board_messages WHERE visibility = 'direct' AND (from_id = ? OR to_ids_json LIKE ?) ORDER BY seq ASC;",
+                        (eff_sid, f'%"{eff_sid}"%'),
+                    ).fetchall()
+                win_dm_cands: List[sqlite3.Row] = []
+                for dr in dm_cand_rows:
+                    if not _can_caller_view_msg(dr, eff_sid):
+                        continue
+                    dsq = int(dr["seq"])
+                    all_visible_dm_seqs.append(dsq)
+                    if eff_since_seq is not None and dsq <= eff_since_seq:
+                        continue
+                    if eff_before_seq is not None and dsq >= eff_before_seq:
+                        continue
+                    win_dm_cands.append(dr)
+                sel_dm_rows = win_dm_cands[:eff_limit] if eff_since_seq is not None else win_dm_cands[-eff_limit:]
+                direct_messages = [_msg_row_to_dict(dr, wrap_untrusted=True) for dr in sel_dm_rows]
+
+            unread: List[Dict[str, Any]] = []
+            prev_board_seq = board_cur_by_sid.get(eff_sid, 0) if (eff_sid and eff_sid != "human") else 0
+            if eff_sid and eff_sid != "human":
+                unread_cands = conn.execute(
+                    "SELECT * FROM board_messages WHERE seq > ? AND (to_ids_json != '[]' OR mentions_json != '[]') ORDER BY seq ASC;",
+                    (prev_board_seq,),
+                ).fetchall()
+                for ur in unread_cands:
+                    u_from = str(_row_val(ur, "from_id", "") or "")
+                    if u_from == eff_sid:
+                        continue
+                    u_vis = _effective_msg_visibility(ur)
+                    u_to = [str(x) for x in _loads_list(ur["to_ids_json"]) if str(x)]
+                    u_ment = [str(x) for x in _loads_list(_row_val(ur, "mentions_json", "[]")) if str(x)]
+                    if (u_vis == "direct" and eff_sid in u_to) or (
+                        u_vis == "public" and (eff_sid in u_ment or eff_sid in u_to)
+                    ):
+                        unread.append(_msg_row_to_dict(ur, wrap_untrusted=True))
+
+            all_to_enrich = [*public_posts, *direct_messages, *unread]
+            if all_to_enrich:
+                _enrich_reply_context_in_tx(conn, all_to_enrich, eff_sid)
+
+            all_visible_seqs = sorted({int(pr["seq"]) for pr in valid_pub_rows} | set(all_visible_dm_seqs))
+            view_seqs = sorted({int(m["seq"]) for m in [*public_posts, *direct_messages]})
+            min_pub_all = int(valid_pub_rows[0]["seq"]) if valid_pub_rows else 0
+            max_pub_all = int(valid_pub_rows[-1]["seq"]) if valid_pub_rows else 0
+            if public_posts:
+                min_pub_view = int(public_posts[0]["seq"])
+                max_pub_view = int(public_posts[-1]["seq"])
+                has_more_older = bool(min_pub_all > 0 and min_pub_all < min_pub_view)
+                has_more_newer = bool(max_pub_all > max_pub_view)
+            else:
+                min_pub_view = 0
+                max_pub_view = 0
+                has_more_older = bool(
+                    total_public_count > 0
+                    and (
+                        (eff_before_seq is not None and min_pub_all < eff_before_seq)
+                        or (eff_since_seq is not None and min_pub_all <= eff_since_seq)
+                    )
+                )
+                has_more_newer = bool(
+                    total_public_count > 0
+                    and eff_before_seq is not None
+                    and max_pub_all >= eff_before_seq
+                )
+
+            latest_visible_seq = all_visible_seqs[-1] if all_visible_seqs else 0
+            earliest_seq_meta = view_seqs[0] if view_seqs else (all_visible_seqs[0] if all_visible_seqs else 0)
+            latest_seq_meta = view_seqs[-1] if (view_seqs and has_more_newer) else latest_visible_seq
+            board_meta: Dict[str, Any] = {
+                "earliest_seq": earliest_seq_meta,
+                "latest_seq": latest_seq_meta,
+                "total_public_count": total_public_count,
+                "has_more_older": has_more_older,
+                "has_more_newer": has_more_newer,
+                "next_before_seq": min_pub_view if (has_more_older and min_pub_view > 0) else None,
+                "next_since_seq": latest_seq_meta,
+            }
+
+            if eff_sid and eff_sid != "human" and not (eff_before_seq is not None and eff_since_seq is None):
+                returned_max = max([prev_board_seq, *(int(m["seq"]) for m in all_to_enrich)])
+                target_board_seq = returned_max if has_more_newer else max(returned_max, latest_visible_seq)
+                if target_board_seq > prev_board_seq or eff_sid not in board_cur_by_sid:
+                    if eff_sid not in board_cur_by_sid:
+                        conn.execute(
+                            """
+                            INSERT INTO delivery_cursors (
+                                session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
+                                recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at
+                            ) VALUES (?, 0, ?, ?, 0, '[]', 0, '{}', ?);
+                            """,
+                            (eff_sid, max_pub_view or max_pub_all, target_board_seq, now),
+                        )
+                    else:
+                        conn.execute(
+                            "UPDATE delivery_cursors SET last_board_seq = ?, last_public_seq = MAX(last_public_seq, ?), last_seen_at = ? WHERE session_id = ?;",
+                            (target_board_seq, max_pub_view or max_pub_all, now, eff_sid),
+                        )
+
+        if woke_activity:
+            _notify_board_waiters(eff_db)
 
         out_b: Dict[str, Any] = {
             "ok": True,
             "action": "inspect_board",
             "sessions": sessions_out,
+            "active_sessions": active_sessions,
             "public_posts": public_posts,
+            "direct_messages": direct_messages,
             "unread_messages": unread,
+            "board_meta": board_meta,
         }
-        if only_open_questions:
-            out_b["open_questions_summary"] = [
-                {"session_id": s["session_id"], "title": s["title"], "open_questions": s["open_questions"]}
-                for s in sessions_out
-            ]
+        if eff_only_oq:
+            summary_items: List[Dict[str, Any]] = []
+            seen_oq_sids: Set[str] = set()
+            for s in sessions_out:
+                s_id = s["session_id"]
+                seen_oq_sids.add(s_id)
+                summary_items.append(
+                    {
+                        "session_id": s_id,
+                        "title": title_by_sid.get(s_id, ""),
+                        "card": s["card"],
+                        "pads_index": s["pads_index"],
+                        "open_questions": oq_by_sid.get(s_id, []),
+                        "unresolved_posts": [up for up in unresolved_oq_posts if up["from_id"] == s_id],
+                    }
+                )
+            for up in unresolved_oq_posts:
+                u_auth = up["from_id"]
+                if u_auth and u_auth not in seen_oq_sids:
+                    seen_oq_sids.add(u_auth)
+                    summary_items.append(
+                        {
+                            "session_id": u_auth,
+                            "title": title_by_sid.get(u_auth, ""),
+                            "card": "",
+                            "pads_index": {},
+                            "open_questions": [],
+                            "unresolved_posts": [x for x in unresolved_oq_posts if x["from_id"] == u_auth],
+                        }
+                    )
+            out_b["open_question_posts"] = unresolved_oq_posts
+            out_b["open_questions_summary"] = summary_items
         return out_b
 
     if act == "inspect_session":
         tid_clean, _, tid_err = normalize_session_id(target_id or session_id, allow_new=False)
         if tid_err:
             return {"ok": False, "error_code": "ERR_INVALID_TARGET_ID", "error": tid_err}
+        now = time.time()
         with _mindboard_tx(eff_db) as conn:
+            if activity is not None and eff_sid and eff_sid != "human":
+                _update_session_activity_in_tx(conn, eff_sid, activity, now, guard=guard)
             s_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (tid_clean,)).fetchone()
             cur_row = conn.execute("SELECT * FROM delivery_cursors WHERE session_id = ?;", (tid_clean,)).fetchone()
             posts_out: List[Dict[str, Any]] = []
             if include_posts:
                 m_rows = conn.execute(
-                    "SELECT * FROM board_messages WHERE from_id = ? OR to_ids_json LIKE ? ORDER BY seq DESC LIMIT ?;",
-                    (tid_clean, f'%"{tid_clean}"%', eff_limit),
+                    "SELECT * FROM board_messages WHERE from_id = ? OR to_ids_json LIKE ? ORDER BY seq ASC;",
+                    (tid_clean, f'%"{tid_clean}"%'),
                 ).fetchall()
+                authorized_rows: List[sqlite3.Row] = []
                 for mr in m_rows:
-                    t_list = _loads_list(mr["to_ids_json"])
-                    if str(mr["from_id"]) == tid_clean or tid_clean in t_list:
-                        posts_out.append(_msg_row_to_dict(mr, wrap_untrusted=True))
-            unread = _consume_unread_in_tx(conn, eff_sid, max_chars=max_piggyback_chars, wrap_untrusted=True) if eff_sid else []
+                    t_list = [str(x) for x in _loads_list(mr["to_ids_json"]) if str(x)]
+                    if not (str(mr["from_id"]) == tid_clean or tid_clean in t_list):
+                        continue
+                    if not _can_caller_view_msg(mr, eff_sid):
+                        continue
+                    authorized_rows.append(mr)
+                posts_out = [_msg_row_to_dict(mr, wrap_untrusted=True) for mr in authorized_rows[-eff_limit:]]
+                if posts_out:
+                    _enrich_reply_context_in_tx(conn, posts_out, eff_sid)
 
         turns_payload: Optional[Dict[str, Any]] = None
         if turn_range is not None and callable(turn_reader):
             try:
-                turns_payload = turn_reader(tid_clean, turn_range)
+                if isinstance(turn_range, (list, tuple)) and len(turn_range) == 2:
+                    try:
+                        turns_payload = turn_reader(tid_clean, int(turn_range[0]), int(turn_range[1]))
+                    except TypeError:
+                        turns_payload = turn_reader(tid_clean, turn_range)
+                else:
+                    turns_payload = turn_reader(tid_clean, turn_range)
             except Exception as tr_exc:
                 turns_payload = {"ok": False, "error": f"turn_reader_failed: {tr_exc}"}
 
@@ -1432,22 +2980,46 @@ def run_blackboard(
                 "error": f"Session `{tid_clean}` has no recorded mindboard state or posts.",
             }
 
+        allow_priv_is = bool(eff_sid and (eff_sid == tid_clean or eff_sid == "human"))
+        sess_view: Optional[Dict[str, Any]] = None
+        top_card = ""
+        top_pads_index: Dict[str, int] = {}
+        top_pad_revs: Dict[str, int] = {}
+        if s_row is not None:
+            sess_view = _session_row_to_full_dict(s_row, include_scope_history=bool(include_scope_history))
+            if not allow_priv_is:
+                raw_sl = _loads_dict(_row_val(s_row, "slots_json", "{}"))
+                pub_pads = _extract_user_pads(raw_sl, include_private=False)
+                pub_revs = _extract_pad_revs(raw_sl, include_private=False)
+                sess_view["pads"] = pub_pads
+                sess_view["pads_index"] = {k: len(v) for k, v in pub_pads.items()}
+                sess_view["pad_revs"] = pub_revs
+                sess_view["pads_visibility"] = {k: "shared" for k in pub_pads}
+                sess_view["slots"] = dict(pub_pads)
+                sess_view["extra_slots"] = dict(pub_pads)
+            top_card = str(sess_view.get("card") or "")
+            top_pads_index = dict(sess_view.get("pads_index") or {})
+            top_pad_revs = dict(sess_view.get("pad_revs") or {})
+            if not include_slots and not allow_priv_is and raw_sid_str:
+                sess_view.pop("thought", None)
+
         res_s: Dict[str, Any] = {
             "ok": True,
             "action": "inspect_session",
             "target_id": tid_clean,
-            "session": _session_row_to_full_dict(s_row, include_scope_history=bool(include_scope_history)) if s_row is not None else None,
+            "card": top_card,
+            "pads_index": top_pads_index,
+            "pad_revs": top_pad_revs,
+            "session": sess_view,
             "recent_tools": _loads_list(cur_row["recent_tools_json"]) if cur_row is not None else [],
         }
         if include_posts:
             res_s["posts"] = posts_out
         if turns_payload is not None:
+            res_s["turn_slice"] = turns_payload
             res_s["turns_slice"] = turns_payload
-        if unread:
-            res_s["_incoming_messages"] = unread
         return res_s
 
-    # `post_board`
     if readonly_only and not readonly_allow_post:
         return {
             "ok": False,
@@ -1459,7 +3031,7 @@ def run_blackboard(
 
     sender = eff_sid
     if not sender:
-        if str(session_id or "").strip().lower() == "human":
+        if raw_sid_str.lower() == "human":
             sender = "human"
         else:
             return {
@@ -1477,13 +3049,88 @@ def run_blackboard(
     if to_ids:
         raw_t_list = _clean_str_list(to_ids, max_items=20, max_item_chars=80, guard=guard)
         for rt in raw_t_list:
-            tsid, _, terr = normalize_session_id(rt, allow_new=False)
+            tsid, _, terr = normalize_session_id(rt.lstrip("@"), allow_new=False)
             if terr:
                 return {"ok": False, "error_code": "ERR_INVALID_TARGET_ID", "error": f"Invalid target in `to_ids`: {terr}"}
-            clean_targets.append(tsid)
+            if tsid not in clean_targets:
+                clean_targets.append(tsid)
+
+    explicit_mentions_clean: List[str] = []
+    if mentions:
+        raw_m_list = _clean_str_list(mentions, max_items=20, max_item_chars=80, guard=guard)
+        for rm in raw_m_list:
+            msid, _, merr = normalize_session_id(rm.lstrip("@"), allow_new=False)
+            if merr:
+                return {"ok": False, "error_code": "ERR_INVALID_TARGET_ID", "error": f"Invalid target in `mentions`: {merr}"}
+            if msid and msid != sender and msid not in explicit_mentions_clean:
+                explicit_mentions_clean.append(msid)
+
+    raw_vis_arg = str(visibility or "").strip().lower() if visibility is not None else ""
+    if raw_vis_arg and raw_vis_arg not in BOARD_VISIBILITY_MODES:
+        return {
+            "ok": False,
+            "error_code": "INVALID_PARAMETER",
+            "visibility": visibility,
+            "allowed_visibility": list(BOARD_VISIBILITY_MODES),
+            "error": f"Invalid `visibility` `{visibility}`; expected 'public' or 'direct'.",
+        }
+    if raw_vis_arg == "direct":
+        if not clean_targets:
+            return {
+                "ok": False,
+                "error_code": "ERR_TARGET_REQUIRED",
+                "error": "`visibility='direct'` requires at least one recipient in `to_ids`.",
+            }
+        eff_visibility = "direct"
+    elif raw_vis_arg == "public":
+        eff_visibility = "public"
+    else:
+        eff_visibility = "direct" if clean_targets else "public"
 
     eff_trust = "human" if sender == "human" else ("readonly" if readonly_only else "trusted")
     eff_kind = _redact(str(kind or "note").strip(), guard)[:40] or "note"
+    if signoff_target is not None and eff_kind == "note":
+        eff_kind = "signoff"
+    is_signoff = eff_kind.lower() == "signoff" or signoff_target is not None
+
+    parsed_signoff_req: Optional[Tuple[str, str, int]] = None
+    ack_challenge_set: Set[int] = set()
+    if is_signoff:
+        if not isinstance(signoff_target, Mapping):
+            return {
+                "ok": False,
+                "error_code": "ERR_SIGNOFF_TARGET_REQUIRED",
+                "error": "`kind='signoff'` requires `signoff_target={'session_id': ..., 'pad': ..., 'rev': N}`.",
+            }
+        so_raw_sid = signoff_target.get("session_id") or signoff_target.get("target_id")
+        so_sid, _, so_err = normalize_session_id(so_raw_sid, allow_new=False)
+        if so_err or not so_sid:
+            return {"ok": False, "error_code": "INVALID_PARAMETER", "error": f"Invalid `signoff_target.session_id`: {so_err}"}
+        so_pad = str(signoff_target.get("pad") or signoff_target.get("pad_name") or "").strip()[:64]
+        if not so_pad:
+            return {"ok": False, "error_code": "INVALID_PARAMETER", "error": "`signoff_target.pad` cannot be empty."}
+        so_rev_raw = signoff_target.get("rev") if signoff_target.get("rev") is not None else signoff_target.get("pad_rev")
+        if so_rev_raw is None or isinstance(so_rev_raw, bool):
+            return {"ok": False, "error_code": "INVALID_PARAMETER", "error": "`signoff_target.rev` must be a positive integer."}
+        try:
+            so_rev = int(so_rev_raw)
+        except (TypeError, ValueError):
+            return {"ok": False, "error_code": "INVALID_PARAMETER", "error": f"Invalid `signoff_target.rev`: {so_rev_raw!r}."}
+        if so_rev < 1:
+            return {"ok": False, "error_code": "INVALID_PARAMETER", "error": "`signoff_target.rev` must be >= 1."}
+        parsed_signoff_req = (so_sid, so_pad, so_rev)
+
+        if ack_challenges is not None:
+            if not isinstance(ack_challenges, (list, tuple, set)):
+                return {"ok": False, "error_code": "INVALID_PARAMETER", "error": "`ack_challenges` must be a list of integer seqs."}
+            for ac_item in ack_challenges:
+                if isinstance(ac_item, bool):
+                    continue
+                try:
+                    ack_challenge_set.add(int(ac_item))
+                except (TypeError, ValueError):
+                    return {"ok": False, "error_code": "INVALID_PARAMETER", "error": f"Invalid challenge seq in `ack_challenges`: {ac_item!r}."}
+
     eff_refs = _clean_str_list(refs, max_items=MAX_REFS, max_item_chars=260, guard=guard)
     eff_rpred = _redact(str(reader_prediction or "").strip(), guard)[:1200]
     eff_reply: Optional[int] = None
@@ -1493,17 +3140,175 @@ def run_blackboard(
         except (TypeError, ValueError):
             return {"ok": False, "error_code": "ERR_INVALID_REPLY_SEQ", "error": "`reply_to_seq` must be an integer."}
 
+    dmeta_json = json.dumps({"directive_kind": eff_kind}, ensure_ascii=False) if sender == "human" else "{}"
+    prio_val = 10 if sender == "human" else 0
     now = time.time()
+    signoff_meta: Dict[str, Any] = {}
+    concurrent_msgs: List[Dict[str, Any]] = []
+
     with _mindboard_tx(eff_db) as conn:
+        if parsed_signoff_req is not None:
+            so_sid, so_pad, so_rev = parsed_signoff_req
+            tgt_s_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (so_sid,)).fetchone()
+            if tgt_s_row is None:
+                _safe_rollback(conn)
+                return {
+                    "ok": False,
+                    "error_code": "ERR_SESSION_NOT_FOUND",
+                    "target_id": so_sid,
+                    "error": f"Signoff target session `{so_sid}` not found.",
+                }
+            tgt_slots = _loads_dict(_row_val(tgt_s_row, "slots_json", "{}"))
+            tgt_pads_all = _extract_user_pads(tgt_slots, include_private=True)
+            tgt_pads_meta = _extract_pads_meta(tgt_slots)
+            if so_pad not in tgt_pads_all:
+                _safe_rollback(conn)
+                return {
+                    "ok": False,
+                    "error_code": "ERR_PAD_NOT_FOUND",
+                    "target_id": so_sid,
+                    "pad": so_pad,
+                    "error": f"Reasoning pad `{so_pad}` not found on session `{so_sid}`.",
+                }
+            if _get_pad_visibility(tgt_pads_meta, so_pad) == "private" and sender != so_sid and sender != "human":
+                _safe_rollback(conn)
+                return {
+                    "ok": False,
+                    "error_code": "ERR_PAD_PRIVATE",
+                    "target_id": so_sid,
+                    "pad": so_pad,
+                    "error": f"Cannot sign off private reasoning pad `{so_pad}` owned by `{so_sid}`.",
+                }
+            cur_pad_rev = _get_pad_rev(tgt_pads_meta, so_pad, exists=True)
+            if cur_pad_rev != so_rev:
+                diff_so, _, avail_so = _compute_pad_unified_diff(tgt_slots, so_pad, so_rev)
+                if diff_so is None and avail_so:
+                    diff_so, _, _ = _compute_pad_unified_diff(tgt_slots, so_pad, avail_so[0])
+                _safe_rollback(conn)
+                return {
+                    "ok": False,
+                    "error_code": "ERR_SIGNOFF_REV_MISMATCH",
+                    "signoff_target": {"session_id": so_sid, "pad": so_pad, "rev": so_rev},
+                    "expected_pad_rev": so_rev,
+                    "pad_rev": cur_pad_rev,
+                    "current_pad_rev": cur_pad_rev,
+                    "unified_diff": diff_so or "",
+                    "error": (
+                        f"Signoff CAS mismatch on `{so_sid}` reasoning pad `{so_pad}`: expected rev={so_rev}, "
+                        f"current pad_rev={cur_pad_rev}. Review `unified_diff` before signing off."
+                    ),
+                }
+
+            prev_rev_ts = 0.0
+            p_entry = tgt_pads_meta.get(so_pad)
+            if so_rev > 1 and isinstance(p_entry, Mapping) and isinstance(p_entry.get("history"), list):
+                for h_it in p_entry["history"]:
+                    if isinstance(h_it, Mapping) and int(h_it.get("rev") or 0) == (so_rev - 1):
+                        prev_rev_ts = float(h_it.get("ts") or 0.0)
+                        break
+
+            replied_all = {
+                int(rr[0])
+                for rr in conn.execute("SELECT DISTINCT reply_to_seq FROM board_messages WHERE reply_to_seq IS NOT NULL;").fetchall()
+                if rr[0] is not None
+            }
+            author_by_seq_so = {
+                int(ar[0]): str(ar[1] or "")
+                for ar in conn.execute("SELECT seq, from_id FROM board_messages;").fetchall()
+            }
+            chall_rows = conn.execute(
+                "SELECT * FROM board_messages WHERE LOWER(kind) = 'challenge' AND created_at >= ? ORDER BY seq ASC;",
+                (prev_rev_ts,),
+            ).fetchall()
+            unresolved_challs: List[Dict[str, Any]] = []
+            for cr in chall_rows:
+                c_seq_i = int(cr["seq"])
+                if c_seq_i in replied_all or c_seq_i in ack_challenge_set:
+                    continue
+                if not _can_caller_view_msg(cr, sender) and not _can_caller_view_msg(cr, so_sid):
+                    continue
+                cr_vis = _effective_msg_visibility(cr)
+                cr_to = [str(x) for x in _loads_list(cr["to_ids_json"]) if str(x)]
+                cr_ment = [str(x) for x in _loads_list(_row_val(cr, "mentions_json", "[]")) if str(x)]
+                cr_refs = [str(x) for x in _loads_list(_row_val(cr, "refs_json", "[]")) if str(x)]
+                cr_body = str(_row_val(cr, "content", "") or "")
+                cr_rep = _row_val(cr, "reply_to_seq", None)
+                rep_author = author_by_seq_so.get(int(cr_rep), "") if cr_rep is not None else ""
+
+                targets_so = (
+                    (so_sid in cr_to)
+                    or (so_sid in cr_ment)
+                    or (so_pad in cr_body)
+                    or any(so_pad in rf or so_sid in rf for rf in cr_refs)
+                    or (rep_author == so_sid)
+                    or (cr_vis == "public" and not cr_to and not cr_ment and not cr_refs)
+                )
+                if targets_so:
+                    unresolved_challs.append(_msg_row_to_dict(cr, wrap_untrusted=True))
+
+            if unresolved_challs:
+                _safe_rollback(conn)
+                return {
+                    "ok": False,
+                    "error_code": "ERR_UNRESOLVED_CHALLENGE",
+                    "signoff_target": {"session_id": so_sid, "pad": so_pad, "rev": so_rev},
+                    "pad_rev": cur_pad_rev,
+                    "unresolved_challenges": unresolved_challs,
+                    "error": (
+                        f"Cannot sign off `{so_sid}` reasoning pad `{so_pad}` (rev={so_rev}): "
+                        f"{len(unresolved_challs)} unresolved `challenge` post(s) {[c['seq'] for c in unresolved_challs]}. "
+                        "Reply to resolve them or pass `ack_challenges=[...]` after reviewing."
+                    ),
+                }
+            signoff_meta = {
+                "session_id": so_sid,
+                "pad": so_pad,
+                "rev": so_rev,
+                "ack_challenges": sorted(ack_challenge_set),
+            }
+
+        eff_mentions: List[str] = []
+        cand_mentions: List[str] = []
+        if eff_visibility == "public":
+            cand_mentions.extend(clean_targets)
+        cand_mentions.extend(explicit_mentions_clean)
+        cand_mentions.extend(_extract_body_mentions(clean_body, exclude_sender=sender))
+        if eff_reply is not None:
+            parent_r = conn.execute("SELECT from_id FROM board_messages WHERE seq = ?;", (eff_reply,)).fetchone()
+            if parent_r is not None:
+                p_auth = str(parent_r[0] or "").strip()
+                if p_auth and p_auth != sender:
+                    cand_mentions.append(p_auth)
+        if signoff_meta and signoff_meta["session_id"] != sender:
+            cand_mentions.append(str(signoff_meta["session_id"]))
+
+        for m_id in cand_mentions:
+            if not m_id or m_id == sender or m_id in eff_mentions:
+                continue
+            if eff_visibility == "direct" and m_id not in clean_targets:
+                continue
+            eff_mentions.append(m_id)
+
+        cur_sender_row = (
+            conn.execute("SELECT last_board_seq FROM delivery_cursors WHERE session_id = ?;", (sender,)).fetchone()
+            if sender != "human"
+            else None
+        )
+        prev_sender_board_seq = int(_row_val(cur_sender_row, "last_board_seq", 0) or 0) if cur_sender_row is not None else 0
+
+        new_channel_seq = _next_channel_seq_in_tx(conn, eff_visibility, sender, clean_targets)
+        stored_to_ids = clean_targets if (eff_visibility == "direct" or clean_targets) else []
         cur = conn.execute(
             """
             INSERT INTO board_messages (
-                from_id, to_ids_json, kind, content, refs_json, reader_prediction, reply_to_seq, source_trust, created_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                from_id, to_ids_json, kind, content, refs_json, reader_prediction,
+                reply_to_seq, source_trust, created_at, delivered_map_json, acked_map_json,
+                directive_meta_json, priority, visibility, channel_seq, mentions_json, signoff_json
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '{}', '{}', ?, ?, ?, ?, ?, ?);
             """,
             (
                 sender,
-                json.dumps(clean_targets, ensure_ascii=False),
+                json.dumps(stored_to_ids, ensure_ascii=False),
                 eff_kind,
                 clean_body,
                 json.dumps(eff_refs, ensure_ascii=False),
@@ -1511,36 +3316,224 @@ def run_blackboard(
                 eff_reply,
                 eff_trust,
                 now,
+                dmeta_json,
+                prio_val,
+                eff_visibility,
+                new_channel_seq,
+                json.dumps(eff_mentions, ensure_ascii=False),
+                json.dumps(signoff_meta, ensure_ascii=False),
             ),
         )
         new_seq = int(cur.lastrowid or 0)
-        unread = _consume_unread_in_tx(conn, sender, max_chars=max_piggyback_chars, wrap_untrusted=True) if sender != "human" else []
 
-    refresh_mindboard_views(eff_db, session_id=None, force_overview=flush_views)
+        if sender != "human":
+            conc_rows = conn.execute(
+                "SELECT * FROM board_messages WHERE seq > ? AND seq < ? ORDER BY seq ASC;",
+                (prev_sender_board_seq, new_seq),
+            ).fetchall()
+            for cr_m in conc_rows:
+                c_from = str(_row_val(cr_m, "from_id", "") or "")
+                if c_from == sender:
+                    continue
+                c_vis = _effective_msg_visibility(cr_m)
+                c_to = [str(x) for x in _loads_list(cr_m["to_ids_json"]) if str(x)]
+                c_ment = [str(x) for x in _loads_list(_row_val(cr_m, "mentions_json", "[]")) if str(x)]
+                if c_vis == "public" or sender in c_to or sender in c_ment:
+                    concurrent_msgs.append(_msg_row_to_dict(cr_m, wrap_untrusted=True))
+            if concurrent_msgs:
+                _enrich_reply_context_in_tx(conn, concurrent_msgs, sender)
+
+            if cur_sender_row is None:
+                conn.execute(
+                    """
+                    INSERT INTO delivery_cursors (
+                        session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
+                        recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at
+                    ) VALUES (?, 0, ?, ?, 0, '[]', 0, '{}', ?);
+                    """,
+                    (sender, new_seq if eff_visibility == "public" else 0, new_seq, now),
+                )
+            else:
+                conn.execute(
+                    "UPDATE delivery_cursors SET last_board_seq = ?, last_seen_at = ? WHERE session_id = ?;",
+                    (new_seq, now, sender),
+                )
+            if activity is not None:
+                _update_session_activity_in_tx(conn, sender, activity, now, guard=guard)
+
+    _notify_board_waiters(eff_db)
+    refresh_mindboard_views(
+        eff_db,
+        session_id=None,
+        force_overview=flush_views,
+        views_dir_override=views_dir_override,
+    )
 
     post_res: Dict[str, Any] = {
         "ok": True,
         "action": "post_board",
         "seq": new_seq,
+        "channel_seq": new_channel_seq,
+        "visibility": eff_visibility,
         "from_id": sender,
         "to_ids": clean_targets,
-        "delivery_scope": "direct" if clean_targets else "public",
+        "mentions": eff_mentions,
+        "delivery_scope": eff_visibility,
         "kind": eff_kind,
         "source_trust": eff_trust,
+        "concurrent_messages": concurrent_msgs,
     }
-    if unread:
-        post_res["_incoming_messages"] = unread
+    if eff_visibility == "public":
+        post_res["pub_seq"] = new_channel_seq
+    if signoff_meta:
+        post_res["signoff"] = signoff_meta
     return post_res
+
+
+def _probe_board_watermark_for_caller(
+    db_path: Path,
+    eff_sid: str,
+) -> Tuple[int, int, float, int]:
+    """Lightweight read-only watermark `(max_visible_msg_seq, sess_rev_sum, max_sess_updated, data_version)`."""
+    if not _db_exists_or_degraded(db_path):
+        return (0, 0, 0.0, 0)
+    with _managed_mindboard_db(db_path).read_conn() as conn:
+        dv_row = conn.execute("PRAGMA data_version;").fetchone()
+        dv = int((dv_row[0] if dv_row is not None else 0) or 0)
+        s_agg = conn.execute("SELECT COALESCE(SUM(rev), 0), COALESCE(MAX(updated_at), 0.0) FROM sessions;").fetchone()
+        rev_sum = int((s_agg[0] if s_agg is not None else 0) or 0)
+        max_upd = round(float((s_agg[1] if s_agg is not None else 0.0) or 0.0), 4)
+
+        pub_r = conn.execute(
+            "SELECT COALESCE(MAX(seq), 0) FROM board_messages WHERE visibility = 'public';"
+        ).fetchone()
+        max_vis_seq = int((pub_r[0] if pub_r is not None else 0) or 0)
+        if eff_sid:
+            if eff_sid == "human":
+                all_r = conn.execute("SELECT COALESCE(MAX(seq), 0) FROM board_messages;").fetchone()
+                max_vis_seq = max(max_vis_seq, int((all_r[0] if all_r is not None else 0) or 0))
+            else:
+                dm_r = conn.execute(
+                    "SELECT seq, from_id, to_ids_json FROM board_messages WHERE visibility = 'direct' AND seq > ? AND (from_id = ? OR to_ids_json LIKE ?);",
+                    (max_vis_seq, eff_sid, f'%"{eff_sid}"%'),
+                ).fetchall()
+                for r in dm_r:
+                    t_l = [str(x) for x in _loads_list(r[2]) if str(x)]
+                    if str(r[1] or "") == eff_sid or eff_sid in t_l:
+                        max_vis_seq = max(max_vis_seq, int(r[0] or 0))
+        return (max_vis_seq, rev_sum, max_upd, dv)
+
+
+async def run_blackboard_with_wait_async(**kwargs: Any) -> Dict[str, Any]:
+    """
+    Pure `async` zero-threadpool-blocking wrapper for `run_blackboard(..., wait_seconds=0..25)`.
+    """
+    raw_wait = kwargs.get("wait_seconds", 0.0)
+    try:
+        eff_wait = min(float(MAX_BLACKBOARD_WAIT_SEC), max(0.0, float(raw_wait or 0.0)))
+    except (TypeError, ValueError):
+        eff_wait = 0.0
+
+    act = str(kwargs.get("action") or "inspect_board").strip().lower()
+    if act != "inspect_board" or eff_wait <= 0.0:
+        return await asyncio.to_thread(run_blackboard, **kwargs)
+
+    eff_db = resolve_mindboard_db_path(
+        state_root=kwargs.get("state_root"),
+        workspace_root=kwargs.get("workspace_root"),
+        guard=kwargs.get("guard"),
+        isolation=str(kwargs.get("isolation") or "per_workspace"),
+        db_path=kwargs.get("db_path_override") if kwargs.get("db_path_override") is not None else kwargs.get("db_path"),
+    )
+    raw_sid = str(kwargs.get("session_id") or "").strip()
+    eff_sid = "human" if raw_sid.lower() == "human" else extract_usable_caller_id(
+        kwargs.get("session_id"),
+        kwargs.get("caller") or kwargs.get("author"),
+    )
+    baseline_wm = await asyncio.to_thread(_probe_board_watermark_for_caller, eff_db, eff_sid)
+
+    t0 = time.monotonic()
+    res = await asyncio.to_thread(run_blackboard, **kwargs)
+    if not isinstance(res, dict) or not res.get("ok"):
+        return res
+
+    has_since = kwargs.get("since_seq") is not None
+    has_immediate_hit = bool(res.get("unread_messages")) or (
+        has_since and (bool(res.get("public_posts")) or bool(res.get("direct_messages")))
+    )
+    if has_immediate_hit:
+        res["waited_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+        res["woke_early"] = True
+        return res
+
+    poll_kwargs = dict(kwargs)
+    poll_kwargs["activity"] = None
+    norm_db_k = _norm_db_wait_key(eff_db)
+
+    loop = asyncio.get_running_loop()
+    wake_ev = asyncio.Event()
+    reg_pair = (loop, wake_ev)
+    with _BOARD_WAITERS_LOCK:
+        _BOARD_WAITERS.setdefault(norm_db_k, []).append(reg_pair)
+
+    deadline = t0 + eff_wait
+    woke_early = False
+    try:
+        while True:
+            rem = deadline - time.monotonic()
+            if rem <= 0.0:
+                break
+            step_s = min(float(BLACKBOARD_POLL_INTERVAL_SEC), rem)
+            try:
+                await asyncio.wait_for(wake_ev.wait(), timeout=step_s)
+            except asyncio.TimeoutError:
+                pass
+            wake_ev.clear()
+
+            cur_wm = await asyncio.to_thread(_probe_board_watermark_for_caller, eff_db, eff_sid)
+            msg_changed = cur_wm[0] > baseline_wm[0]
+            sess_changed = (cur_wm[1] != baseline_wm[1]) or (cur_wm[2] > baseline_wm[2])
+            if msg_changed or sess_changed:
+                baseline_wm = cur_wm
+                cand_res = await asyncio.to_thread(run_blackboard, **poll_kwargs)
+                if isinstance(cand_res, dict) and cand_res.get("ok"):
+                    res = cand_res
+                    got_msgs = bool(res.get("unread_messages")) or (
+                        has_since and (bool(res.get("public_posts")) or bool(res.get("direct_messages")))
+                    )
+                    if got_msgs or msg_changed:
+                        woke_early = True
+                        break
+    finally:
+        with _BOARD_WAITERS_LOCK:
+            lst = _BOARD_WAITERS.get(norm_db_k)
+            if lst and reg_pair in lst:
+                lst.remove(reg_pair)
+                if not lst:
+                    _BOARD_WAITERS.pop(norm_db_k, None)
+
+    res["waited_ms"] = round((time.monotonic() - t0) * 1000.0, 1)
+    res["woke_early"] = woke_early
+    return res
 
 
 def collect_sideband_piggyback(
     *,
-    db_path: Path,
-    session_id: str = "",
+    db_path: Optional[Union[Path, str]] = None,
+    db_path_override: Optional[Union[Path, str]] = None,
+    state_root: Optional[Union[Path, str]] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    mode: str = "collab",
+    session_id: Optional[str] = "",
+    explicit_session_id: Optional[str] = "",
     caller: str = "",
     mcp_session_header: str = "",
     transport_hint: str = "http",
+    conn_fingerprint: str = "",
     tool_name: str = "",
+    tool_base_name: str = "",
     target_summary: str = "",
     session_id_policy: str = "auto",
     piggyback_mode: str = "all_tools",
@@ -1548,41 +3541,61 @@ def collect_sideband_piggyback(
     is_mutating_or_exec: bool = False,
 ) -> Dict[str, Any]:
     """
-    Record recent tool footprint and atomically collect unread `_incoming_messages`,
-    first-touch `_active_peers_snapshot`, or single-chime `_blackboard_bell`.
+    Record recent tool footprint and atomically collect unread `_incoming_messages` via `last_sideband_seq`
+    (independent of `last_board_seq`!), top-placed `_peer_inbox_alert`, compact `_active_peers_snapshot`,
+    or desensitized single-chime `_blackboard_bell`.
     Returns a small dict of extra `_`-prefixed sideband keys (empty `{}` when silent!).
     """
+    if str(mode or "collab").strip().lower() == "off":
+        return {}
     eff_pb_mode = str(piggyback_mode or "all_tools").strip().lower()
-    is_mb_tool = tool_name in ("think", "blackboard", "workspace_memory") or tool_name.endswith(("_think", "_blackboard", "_workspace_memory"))
+    full_tool = str(tool_name or tool_base_name or "").strip()
+    eff_tool = str(tool_base_name or full_tool).strip()
+    is_mb_tool = eff_tool in ("think", "blackboard", "workspace_memory") or full_tool.endswith(
+        ("_think", "_blackboard", "_workspace_memory")
+    )
     if eff_pb_mode == "off":
         return {}
     if eff_pb_mode == "mindboard_only" and not is_mb_tool:
         return {}
 
-    eff_db = Path(db_path).expanduser().resolve()
+    eff_db = resolve_mindboard_db_path(
+        state_root=state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path_override if db_path_override is not None else db_path,
+    )
     ingest_human_outbox(eff_db)
-    allow_auto = str(session_id_policy or "auto").strip().lower() == "auto"
+    sid_pol_low = str(session_id_policy or "auto").strip().lower()
+    allow_auto = sid_pol_low == "auto"
     eff_sid = extract_usable_caller_id(
-        session_id,
+        explicit_session_id or session_id,
         caller,
         mcp_session_header,
         allow_transport_fallback=allow_auto,
     )
-    conn_key = f"{os.path.normcase(str(eff_db))}:{transport_hint or 'http'}"
+    eff_conn_hint = (conn_fingerprint or transport_hint or "http").strip() or "http"
+    conn_key = f"{os.path.normcase(str(eff_db))}:{eff_conn_hint}"
+    bell_bucket_key = (conn_key, eff_sid or "__anon__")
     extra: Dict[str, Any] = {}
+    is_nudge = sid_pol_low == "nudge"
 
-    if (
-        not eff_sid
-        and str(session_id_policy or "auto").strip().lower() == "nudge"
-        and is_mutating_or_exec
-    ):
+    def _get_or_mint_conn_suggested_sid() -> str:
+        sug_existing = _SUGGESTED_SID_BY_CONN.get(conn_key)
+        if not sug_existing:
+            sug_existing = mint_session_id("s")
+            _SUGGESTED_SID_BY_CONN[conn_key] = sug_existing
+        return sug_existing
+
+    if not eff_sid and is_nudge and is_mutating_or_exec:
         with _BELL_SEEN_LOCK:
             if conn_key not in _NUDGE_SEEN_CONNS:
                 _NUDGE_SEEN_CONNS.add(conn_key)
-                sug = mint_session_id()
+                sug = _get_or_mint_conn_suggested_sid()
                 extra["_session_id_hint"] = (
-                    "Pass `session_id` (or `caller`) on tool calls to isolate scope and receive peer notes; "
-                    f"suggested new ID: `{sug}`."
+                    f"Pass `session_id='{sug}'` (or `caller='{sug}'`) on tool calls to isolate scope "
+                    f"and receive peer notes; suggested new ID: `{sug}`."
                 )
                 extra["suggested_session_id"] = sug
 
@@ -1591,137 +3604,184 @@ def collect_sideband_piggyback(
 
     now = time.time()
     with _mindboard_tx(eff_db) as conn:
-        if True:
-            if eff_sid:
-                cur_row = conn.execute(
-                    "SELECT last_dm_seq, recent_tools_json, peer_snapshot_sent FROM delivery_cursors WHERE session_id = ?;",
-                    (eff_sid,),
-                ).fetchone()
-                recent_tools = _loads_list(cur_row["recent_tools_json"]) if cur_row is not None else []
-                if tool_name and not is_mb_tool:
-                    recent_tools.append(
-                        {
-                            "ts": round(now, 3),
-                            "iso": _utc_iso(now),
-                            "tool": str(tool_name)[:64],
-                            "target": _redact(str(target_summary or "").strip())[:160],
-                        }
-                    )
-                    recent_tools = recent_tools[-MAX_RECENT_TOOLS:]
-
-                snap_sent = int(cur_row["peer_snapshot_sent"]) if cur_row is not None else 0
-                peers_snap: List[Dict[str, Any]] = []
-                if snap_sent == 0:
-                    peer_rows = conn.execute(
-                        """
-                        SELECT session_id, title, current_scope, status, updated_at
-                        FROM sessions
-                        WHERE session_id != ? AND status NOT IN ('done', 'archived') AND updated_at >= ?
-                        ORDER BY updated_at DESC LIMIT 8;
-                        """,
-                        (eff_sid, now - PEER_SNAPSHOT_ACTIVE_WINDOW_SEC),
-                    ).fetchall()
-                    for pr in peer_rows:
-                        peers_snap.append(
-                            {
-                                "session_id": str(pr["session_id"]),
-                                "title": str(pr["title"] or ""),
-                                "scope": str(pr["current_scope"] or ""),
-                                "status": str(pr["status"] or ""),
-                            }
-                        )
-                    snap_sent = 1
-
-                if cur_row is None:
-                    conn.execute(
-                        """
-                        INSERT INTO delivery_cursors (session_id, last_dm_seq, last_public_seq, recent_tools_json, peer_snapshot_sent, last_seen_at)
-                        VALUES (?, 0, 0, ?, ?, ?);
-                        """,
-                        (eff_sid, json.dumps(recent_tools, ensure_ascii=False), snap_sent, now),
-                    )
-                else:
-                    conn.execute(
-                        """
-                        UPDATE delivery_cursors
-                        SET recent_tools_json = ?, peer_snapshot_sent = ?, last_seen_at = ?
-                        WHERE session_id = ?;
-                        """,
-                        (json.dumps(recent_tools, ensure_ascii=False), snap_sent, now, eff_sid),
-                    )
-
-                if not is_mb_tool:
-                    unread = _consume_unread_in_tx(conn, eff_sid, max_chars=max_piggyback_chars, wrap_untrusted=True)
-                    if unread:
-                        extra["_incoming_messages"] = unread
-                if peers_snap:
-                    extra["_active_peers_snapshot"] = peers_snap
-            else:
-                # Caller omitted ID: check recent unclaimed DMs (<2h) and chime at most ONCE per (conn_key, latest_seq)!
-                recent_dms = conn.execute(
-                    "SELECT seq, to_ids_json FROM board_messages WHERE to_ids_json != '[]' AND created_at >= ? ORDER BY seq DESC LIMIT 30;",
-                    (now - BELL_ACTIVE_WINDOW_SEC,),
-                ).fetchall()
-                unclaimed_targets: List[str] = []
-                max_unclaimed_seq = 0
-                if recent_dms:
-                    cursors_map = {
-                        str(cr["session_id"]): int(cr["last_dm_seq"])
-                        for cr in conn.execute("SELECT session_id, last_dm_seq FROM delivery_cursors;").fetchall()
+        if eff_sid:
+            cur_row = conn.execute(
+                "SELECT last_dm_seq, recent_tools_json, peer_snapshot_sent FROM delivery_cursors WHERE session_id = ?;",
+                (eff_sid,),
+            ).fetchone()
+            recent_tools = _loads_list(cur_row["recent_tools_json"]) if cur_row is not None else []
+            if eff_tool and not is_mb_tool:
+                recent_tools.append(
+                    {
+                        "ts": round(now, 3),
+                        "iso": _utc_iso(now),
+                        "tool": str(eff_tool)[:64],
+                        "target": _redact(str(target_summary or "").strip(), guard)[:160],
                     }
-                    seen_t: Set[str] = set()
-                    for dr in recent_dms:
-                        seq = int(dr["seq"])
-                        for tid in _loads_list(dr["to_ids_json"]):
-                            ts = str(tid)
-                            if seq > cursors_map.get(ts, 0):
-                                max_unclaimed_seq = max(max_unclaimed_seq, seq)
-                                if ts not in seen_t:
-                                    seen_t.add(ts)
-                                    unclaimed_targets.append(ts)
-                if max_unclaimed_seq > 0 and unclaimed_targets:
-                    with _BELL_SEEN_LOCK:
-                        prev_bell_seq = _BELL_SEEN_SEQ_BY_CONN.get(conn_key, 0)
-                        if max_unclaimed_seq > prev_bell_seq:
-                            _BELL_SEEN_SEQ_BY_CONN[conn_key] = max_unclaimed_seq
-                            preview_ids = ", ".join(unclaimed_targets[:4])
-                            extra["_blackboard_bell"] = (
-                                f"当前有发给会话 [{preview_ids}] 的未读消息，请传入 `session_id`/`caller` 或调用 `blackboard` 查收。"
+                )
+                recent_tools = recent_tools[-MAX_RECENT_TOOLS:]
+
+            snap_sent = int(cur_row["peer_snapshot_sent"]) if cur_row is not None else 0
+            peers_snap: List[Dict[str, Any]] = []
+            if snap_sent == 0:
+                peer_rows = conn.execute(
+                    """
+                    SELECT *
+                    FROM sessions
+                    WHERE session_id != ? AND status NOT IN ('done', 'archived') AND updated_at >= ?
+                    ORDER BY updated_at DESC LIMIT 8;
+                    """,
+                    (eff_sid, now - PEER_SNAPSHOT_ACTIVE_WINDOW_SEC),
+                ).fetchall()
+                peer_act_map = {
+                    str(ar["session_id"]): _row_val(ar, "activity_json", "{}")
+                    for ar in conn.execute("SELECT session_id, activity_json FROM delivery_cursors;").fetchall()
+                }
+                for pr in peer_rows:
+                    p_sid = str(pr["session_id"])
+                    peers_snap.append(
+                        _session_row_to_agent_card_dict(
+                            pr,
+                            viewer_sid=eff_sid,
+                            activity_raw=peer_act_map.get(p_sid),
+                            now_ts=now,
+                        )
+                    )
+                snap_sent = 1
+
+            if cur_row is None:
+                conn.execute(
+                    """
+                    INSERT INTO delivery_cursors (
+                        session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
+                        recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at
+                    ) VALUES (?, 0, 0, 0, 0, ?, ?, '{}', ?);
+                    """,
+                    (eff_sid, json.dumps(recent_tools, ensure_ascii=False), snap_sent, now),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE delivery_cursors
+                    SET recent_tools_json = ?, peer_snapshot_sent = ?, last_seen_at = ?
+                    WHERE session_id = ?;
+                    """,
+                    (json.dumps(recent_tools, ensure_ascii=False), snap_sent, now, eff_sid),
+                )
+
+            if not is_mb_tool:
+                unread = _consume_unread_in_tx(
+                    conn,
+                    eff_sid,
+                    max_chars=max_piggyback_chars,
+                    wrap_untrusted=True,
+                )
+                if unread:
+                    peer_unread = [m for m in unread if not _is_human_message_row(m)]
+                    if peer_unread:
+                        senders_s = ", ".join(dict.fromkeys(str(m.get("from_id") or "") for m in peer_unread[:3]))
+                        seqs_s = ", ".join(f"#{m.get('seq')}" for m in peer_unread[:4])
+                        extra["_peer_inbox_alert"] = (
+                            f"[黑板收件提醒] 收到 {len(peer_unread)} 条来自 {senders_s} 的同伴消息 ({seqs_s})，"
+                            "详见顶部 `_incoming_messages` 或调用 `blackboard(action='inspect_board')` 查收。"
+                        )
+                    extra["_incoming_messages"] = unread
+            if peers_snap:
+                extra["_active_peers_snapshot"] = peers_snap
+        else:
+            recent_targeted = conn.execute(
+                "SELECT * FROM board_messages WHERE (to_ids_json != '[]' OR mentions_json != '[]') AND created_at >= ? ORDER BY seq DESC LIMIT 30;",
+                (now - BELL_ACTIVE_WINDOW_SEC,),
+            ).fetchall()
+            max_unclaimed_seq = 0
+            if recent_targeted:
+                cursors_map = {
+                    str(cr["session_id"]): max(
+                        int(_row_val(cr, "last_dm_seq", 0) or 0),
+                        int(_row_val(cr, "last_sideband_seq", 0) or 0),
+                        int(_row_val(cr, "last_board_seq", 0) or 0),
+                    )
+                    for cr in conn.execute(
+                        "SELECT session_id, last_dm_seq, last_sideband_seq, last_board_seq FROM delivery_cursors;"
+                    ).fetchall()
+                }
+                for dr in recent_targeted:
+                    seq = int(dr["seq"])
+                    cand_tids = [
+                        *(str(t) for t in _loads_list(dr["to_ids_json"]) if str(t)),
+                        *(str(m) for m in _loads_list(_row_val(dr, "mentions_json", "[]")) if str(m)),
+                    ]
+                    for ts in cand_tids:
+                        if ts == "human":
+                            continue
+                        if seq > cursors_map.get(ts, 0):
+                            max_unclaimed_seq = max(max_unclaimed_seq, seq)
+            if max_unclaimed_seq > 0:
+                with _BELL_SEEN_LOCK:
+                    prev_bell_seq = _BELL_SEEN_SEQ_BY_CONN.get(bell_bucket_key, 0)
+                    if max_unclaimed_seq > prev_bell_seq:
+                        _BELL_SEEN_SEQ_BY_CONN[bell_bucket_key] = max_unclaimed_seq
+                        extra["_blackboard_bell"] = (
+                            "当前黑板存在待认领的未读协作消息，请传入你本席固定的 `session_id`/`caller` 或调用 `blackboard` 查收。"
+                        )
+                        if is_nudge and conn_key not in _NUDGE_SEEN_CONNS and "_session_id_hint" not in extra:
+                            _NUDGE_SEEN_CONNS.add(conn_key)
+                            sug_b = _get_or_mint_conn_suggested_sid()
+                            extra["_session_id_hint"] = (
+                                f"Pass `session_id='{sug_b}'` (or `caller='{sug_b}'`) on tool calls to isolate scope "
+                                f"and receive peer notes; suggested new ID: `{sug_b}`."
                             )
+                            extra["suggested_session_id"] = sug_b
 
     return extra
+
+
+_PRIORITY_SIDEBAND_LEAD_KEYS: Tuple[str, ...] = (
+    "_peer_inbox_alert",
+    "_incoming_messages",
+    "_blackboard_bell",
+    "_session_id_hint",
+    "suggested_session_id",
+)
+
+
+def _merge_sideband_top_first(base_dict: Mapping[str, Any], sideband_fields: Mapping[str, Any]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for pk in _PRIORITY_SIDEBAND_LEAD_KEYS:
+        if pk in sideband_fields and pk not in base_dict:
+            out[pk] = sideband_fields[pk]
+    for bk, bv in base_dict.items():
+        out[bk] = bv
+    for sk, sv in sideband_fields.items():
+        if sk not in out:
+            out[sk] = sv
+    return out
 
 
 def attach_sideband_fields_to_result(result: Any, sideband_fields: Dict[str, Any]) -> Any:
     """
     Safely merge `sideband_fields` into either a `dict` payload or the leading JSON `text`
-    block of a multimodal block list (`ImageContent` / `EmbeddedResource` safe!).
+    block of a multimodal block list (`ImageContent` / `EmbeddedResource` safe!), placing
+    `_peer_inbox_alert` & `_incoming_messages` at the top so large payloads never bury alerts.
     """
     if not sideband_fields:
         return result
     if isinstance(result, dict):
-        merged = dict(result)
-        for k, v in sideband_fields.items():
-            if k not in merged:
-                merged[k] = v
-        return merged
+        return _merge_sideband_top_first(result, sideband_fields)
     if isinstance(result, list) and result:
-        first = result[0]
-        if isinstance(first, dict) and first.get("type") == "text" and isinstance(first.get("text"), str):
-            try:
-                parsed = json.loads(first["text"])
-                if isinstance(parsed, dict):
-                    changed = False
-                    for k, v in sideband_fields.items():
-                        if k not in parsed:
-                            parsed[k] = v
-                            changed = True
-                    if changed:
+        for idx, blk in enumerate(result):
+            if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
+                try:
+                    parsed = json.loads(blk["text"])
+                    if isinstance(parsed, dict):
+                        if all(k in parsed for k in sideband_fields):
+                            return result
+                        reordered = _merge_sideband_top_first(parsed, sideband_fields)
                         new_list = list(result)
-                        new_list[0] = {**first, "text": json.dumps(parsed, ensure_ascii=False)}
+                        new_list[idx] = {**blk, "text": json.dumps(reordered, ensure_ascii=False)}
                         return new_list
-            except Exception:
-                pass
+                except Exception:
+                    continue
     return result
 
 
@@ -1767,7 +3827,6 @@ def _cursor_row_to_synthetic_session_dict(cur_row: Union[sqlite3.Row, Mapping[st
     if full:
         return _session_row_to_full_dict(synth_row, include_scope_history=True)
     return _session_row_to_summary_dict(synth_row)
-
 
 def _normalize_and_validate_session_paths(
     *,
@@ -2570,6 +4629,8 @@ def render_snapshot_to_views_dir(snapshot: Dict[str, Any], views_dir: Path) -> i
 
 
 __all__ = [
+    "ACTIVITY_TTL_SEC",
+    "BOARD_VISIBILITY_MODES",
     "DEFAULT_BUSY_TIMEOUT_MS",
     "DEFAULT_PIGGYBACK_MAX_CHARS",
     "INSTRUCTIONS_MODES",
@@ -2578,8 +4639,11 @@ __all__ = [
     "MINDBOARD_MODES",
     "MINDBOARD_NEW_SESSION_PERMISSIONS",
     "MINDBOARD_PIGGYBACK_MODES",
+    "MINDBOARD_SCHEMA_VERSION",
     "MINDBOARD_SCOPE_GUARDS",
     "MINDBOARD_SESSION_ID_POLICIES",
+    "PAD_HISTORY_RING_CAP",
+    "PAD_VISIBILITY_MODES",
     "PIGGYBACK_MODES",
     "SCOPE_GUARD_MODES",
     "SESSION_ID_POLICIES",
@@ -2587,6 +4651,8 @@ __all__ = [
     "SESSION_LOCK_MODES",
     "SESSION_MAX_TIERS",
     "SessionPolicyError",
+    "THINK_ACTIONS",
+    "_session_row_to_full_dict",
     "_session_row_to_summary_dict",
     "attach_sideband_fields_to_result",
     "collect_sideband_piggyback",
@@ -2606,6 +4672,7 @@ __all__ = [
     "resolve_mindboard_db_path",
     "resolve_mindboard_dir",
     "run_blackboard",
+    "run_blackboard_with_wait_async",
     "run_think",
     "safe_view_filename",
     "unlock_session_scope",

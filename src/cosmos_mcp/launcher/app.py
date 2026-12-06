@@ -56,7 +56,7 @@ from cosmos_mcp.core import config as _core_cfg_mod
 from cosmos_mcp.core.fs_tx import atomic_write_json
 from cosmos_mcp.core.guard import WorkspaceGuard
 from cosmos_mcp.core.net_power import SleepInhibitor
-from cosmos_mcp.core.proc import ProcessManager, append_audit_log
+from cosmos_mcp.core.proc import DiskAuditSink, ProcessManager, append_audit_log
 from cosmos_mcp.protocol import tools as ct_mod
 from cosmos_mcp import packs as dp_mod
 from cosmos_mcp.protocol.dispatcher import KernelDispatcher, VPS_HUB_WORKSPACE_TOOL_BASES
@@ -1204,9 +1204,19 @@ def _mount_l1_capabilities(
             "version": PRODUCT_VERSION,
         }
 
+    if getattr(dispatcher, "_primary_audit_sink", None) is None and policy.state_root is not None:
+        sa_sink = DiskAuditSink(
+            Path(policy.state_root) / "logs" / "audit.jsonl",
+            error_ledger_path=Path(policy.state_root) / "state" / "error_ledger.jsonl",
+            node_layer=policy.eff_prefix or "pc",
+            error_layer="LOCAL_PC_MCP",
+        )
+        dispatcher.attach_disk_audit_sink(sa_sink, slot_id="persist_audit_jsonl")
+
     def _live_status_policy_snapshot() -> Dict[str, Any]:
         snap = _live_policy_snapshot()
         snap.update(_collect_skills_snapshot(policy))
+        snap.update(dispatcher.runtime_truth_fields())
         return snap
 
     core_specs, core_hooks = ct_mod.build_core_tools(
@@ -1218,29 +1228,6 @@ def _mount_l1_capabilities(
     dispatcher.register_tools(core_specs)
     for hk in core_hooks:
         dispatcher.add_execution_hook(hk)
-
-    def _persist_audit_event(ev: Any) -> None:
-        append_audit_log(
-            policy.state_root / "logs" / "audit.jsonl",
-            {
-                "call_id": ev.call_id,
-                "epoch_ts": ev.ts,
-                "caller": ev.caller,
-                "tool": ev.tool,
-                "resolved_tool": ev.resolved_tool,
-                "base_name": ev.base_name,
-                "safety_band": ev.safety_band,
-                "tier": ev.tier,
-                "ok": ev.ok,
-                "status": "ok" if ev.ok else "error",
-                "duration_ms": ev.duration_ms,
-                "target_path": getattr(ev, "target_path", ""),
-                "error": ev.error,
-                "blocked_reason": ev.blocked_reason,
-            },
-        )
-
-    dispatcher.register_audit_callback("persist_audit_jsonl", _persist_audit_event)
     if hasattr(policy, "set_busy_probe"):
         policy.set_busy_probe(
             lambda: {

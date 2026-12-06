@@ -7400,7 +7400,7 @@
           ? "隐藏思考与黑板工具及 session_id 参数，零额外上下文开销"
           : mb.mode === "collab"
           ? "开启 think + blackboard 跨会话黑板与全工具顺路收信，支持多窗口协同与人工批注"
-          : "开启 think 原地认知槽位，自动兜底会话 ID，按工作目录隔离，单人零打扰";
+          : "开启 think 协作名片与推理本（仅存已核实推理与契约，正文直写本地文件），自动兜底会话 ID，单人零打扰";
     }
 
     document.querySelectorAll("[data-mb-field]").forEach(function (btn) {
@@ -7698,6 +7698,15 @@
           qBadge.textContent = "待解问题 " + openCnt;
           badges.appendChild(qBadge);
 
+          var padIdx = sess.pads_index && typeof sess.pads_index === "object" ? sess.pads_index : null;
+          var padCnt = padIdx ? Object.keys(padIdx).length : 0;
+          if (padCnt > 0) {
+            var padBadge = document.createElement("span");
+            padBadge.className = "tag tag-muted mb-tabular-num";
+            padBadge.textContent = padCnt + " 本推理本";
+            badges.appendChild(padBadge);
+          }
+
           if (sess.scope_unlocked) {
             var ulTag = document.createElement("span");
             ulTag.className = "tag tag-muted";
@@ -7747,7 +7756,7 @@
 
           var scopeEl = document.createElement("div");
           scopeEl.className = "mb-session-scope";
-          scopeEl.textContent = scopePair || "未声明范围";
+          scopeEl.textContent = scopePair || String(sess.card || "").trim() || "未声明范围";
           row.appendChild(scopeEl);
 
           var lockBar = document.createElement("div");
