@@ -766,16 +766,53 @@ def _compute_pad_unified_diff(
     else:
         return None, cur_rev, avail
 
+    from cosmos_mcp.core.patch import format_long_line_inline_spans
+
+    base_ls = base_txt.splitlines()
+    cur_ls = cur_txt.splitlines()
     diff_lines = list(
         difflib.unified_diff(
-            base_txt.splitlines(),
-            cur_txt.splitlines(),
+            base_ls,
+            cur_ls,
             fromfile=f"{pad_name}@rev{from_rev}",
             tofile=f"{pad_name}@rev{cur_rev}",
             lineterm="",
         )
     )
+    inline_spans = format_long_line_inline_spans(base_ls, cur_ls)
+    if inline_spans:
+        diff_lines.extend(inline_spans)
     return "\n".join(diff_lines), cur_rev, avail
+
+
+def _query_session_pad_signoffs(
+    conn: sqlite3.Connection,
+    target_sid: str,
+    visible_pads: Mapping[str, str],
+) -> Dict[str, List[Dict[str, Any]]]:
+    if not visible_pads:
+        return {}
+    rows = conn.execute(
+        "SELECT seq, from_id, signoff_json, created_at FROM board_messages WHERE kind = 'signoff' AND signoff_json LIKE ? ORDER BY seq ASC;",
+        (f'%"{target_sid}"%',),
+    ).fetchall()
+    out: Dict[str, List[Dict[str, Any]]] = {}
+    for r in rows:
+        so = _loads_dict(_row_val(r, "signoff_json", "{}"))
+        if str(so.get("session_id") or "") != target_sid:
+            continue
+        p_nm = str(so.get("pad") or "")
+        if p_nm not in visible_pads:
+            continue
+        out.setdefault(p_nm, []).append(
+            {
+                "seq": int(r["seq"]),
+                "from_id": str(_row_val(r, "from_id", "") or ""),
+                "rev": int(so.get("rev") or 0),
+                "ack_challenges": list(so.get("ack_challenges") or []),
+            }
+        )
+    return out
 
 
 def _extract_user_pads(
@@ -1614,6 +1651,7 @@ def run_think(
     visibility: Optional[str] = None,
     caller_id: Optional[str] = None,
     diff_from_rev: Optional[int] = None,
+    include_content: bool = True,
     activity: Optional[str] = None,
     state_root: Optional[Union[Path, str]] = None,
     workspace_root: Optional[Union[Path, str]] = None,
@@ -1763,6 +1801,10 @@ def run_think(
             "pads_index": peer_pads_idx,
             "pad_revs": peer_pad_revs,
         }
+        if eff_action == "list":
+            peer_resp["pad_visibilities"] = {k: "shared" for k in peer_pads_idx}
+            with _managed_mindboard_db(eff_db).read_conn() as conn_ps:
+                peer_resp["pad_signoffs"] = _query_session_pad_signoffs(conn_ps, tid_clean, visible_peer_pads)
         if eff_action == "read":
             req_pads_peer = _parse_pad_names_arg(pad, split_commas=True)
             for rp in req_pads_peer:
@@ -1777,20 +1819,24 @@ def run_think(
                     return {
                         "ok": False,
                         "error_code": "ERR_PAD_PRIVATE",
+                        "fault_kind": "permission_denied",
+                        "retryable": False,
                         "target_id": tid_clean,
                         "pad": rp,
                         "caller_id": eff_caller_sid,
-                        "error": f"Pad `{rp}` on `{tid_clean}` has visibility='private' and cannot be read by peer `{eff_caller_sid or 'anonymous'}`.",
+                        "error": f"Pad `{rp}` on `{tid_clean}` has visibility='private' and cannot be read by peer `{eff_caller_sid or 'anonymous'}` (permanent isolation — do not retry).",
                     }
-            peer_resp["pads"] = {p: visible_peer_pads[p] for p in req_pads_peer if p in visible_peer_pads}
+            matched_peer_pads = {p: visible_peer_pads[p] for p in req_pads_peer if p in visible_peer_pads}
+            if include_content or eff_diff_rev is None:
+                peer_resp["pads"] = matched_peer_pads
             if len(req_pads_peer) == 1 and req_pads_peer[0] in peer_pad_revs:
                 peer_resp["pad_rev"] = peer_pad_revs[req_pads_peer[0]]
             missing_peer = [p for p in req_pads_peer if p not in visible_peer_pads]
             if missing_peer:
                 peer_resp["missing_pads"] = missing_peer
-            if eff_diff_rev is not None and peer_resp["pads"]:
+            if eff_diff_rev is not None and matched_peer_pads:
                 diffs_peer: Dict[str, str] = {}
-                for p_nm in peer_resp["pads"]:
+                for p_nm in matched_peer_pads:
                     d_str, cur_pr, avail_pr = _compute_pad_unified_diff(peer_slots, p_nm, eff_diff_rev)
                     if d_str is None:
                         return {
@@ -1806,7 +1852,8 @@ def run_think(
                     diffs_peer[p_nm] = d_str
                     peer_resp["pad_rev"] = cur_pr
                 peer_resp["diff_from_rev"] = eff_diff_rev
-                peer_resp["diffs"] = diffs_peer
+                if len(matched_peer_pads) > 1:
+                    peer_resp["diffs"] = diffs_peer
                 peer_resp["unified_diff"] = "\n".join(v for v in diffs_peer.values() if v)
         return peer_resp
 
@@ -1856,6 +1903,7 @@ def run_think(
                 self_row = conn_sr.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
 
         self_slots = _loads_dict(_row_val(self_row, "slots_json", "{}")) if self_row is not None else {}
+        self_pads_meta = _extract_pads_meta(self_slots)
         self_pads = _extract_user_pads(self_slots, include_private=True)
         self_pads_idx = {k: len(v) for k, v in self_pads.items()}
         self_pad_revs = _extract_pad_revs(self_slots, include_private=True)
@@ -1876,16 +1924,22 @@ def run_think(
         }
         if minted:
             self_resp["minted_new_id"] = True
+        if eff_action == "list":
+            self_resp["pad_visibilities"] = {k: _get_pad_visibility(self_pads_meta, k) for k in self_pads_idx}
+            with _managed_mindboard_db(eff_db).read_conn() as conn_ss:
+                self_resp["pad_signoffs"] = _query_session_pad_signoffs(conn_ss, sid, self_pads)
         if eff_action == "read":
-            self_resp["pads"] = {p: self_pads[p] for p in req_pads_self if p in self_pads}
+            matched_self_pads = {p: self_pads[p] for p in req_pads_self if p in self_pads}
+            if include_content or eff_diff_rev is None:
+                self_resp["pads"] = matched_self_pads
             if len(req_pads_self) == 1 and req_pads_self[0] in self_pad_revs:
                 self_resp["pad_rev"] = self_pad_revs[req_pads_self[0]]
             missing_self = [p for p in req_pads_self if p not in self_pads]
             if missing_self:
                 self_resp["missing_pads"] = missing_self
-            if eff_diff_rev is not None and self_resp["pads"]:
+            if eff_diff_rev is not None and matched_self_pads:
                 diffs_self: Dict[str, str] = {}
-                for p_nm in self_resp["pads"]:
+                for p_nm in matched_self_pads:
                     d_str, cur_pr, avail_pr = _compute_pad_unified_diff(self_slots, p_nm, eff_diff_rev)
                     if d_str is None:
                         return {
@@ -1900,7 +1954,8 @@ def run_think(
                     diffs_self[p_nm] = d_str
                     self_resp["pad_rev"] = cur_pr
                 self_resp["diff_from_rev"] = eff_diff_rev
-                self_resp["diffs"] = diffs_self
+                if len(matched_self_pads) > 1:
+                    self_resp["diffs"] = diffs_self
                 self_resp["unified_diff"] = "\n".join(v for v in diffs_self.values() if v)
         return self_resp
 
@@ -2867,21 +2922,36 @@ def run_blackboard(
             if eff_sid and eff_sid != "human" and not (eff_before_seq is not None and eff_since_seq is None):
                 returned_max = max([prev_board_seq, *(int(m["seq"]) for m in all_to_enrich)])
                 target_board_seq = returned_max if has_more_newer else max(returned_max, latest_visible_seq)
-                if target_board_seq > prev_board_seq or eff_sid not in board_cur_by_sid:
+                seen_inbox_seq = max(
+                    [
+                        0,
+                        *(int(m["seq"]) for m in unread),
+                        *(int(m["seq"]) for m in all_to_enrich),
+                    ]
+                )
+                if target_board_seq > prev_board_seq or seen_inbox_seq > 0 or eff_sid not in board_cur_by_sid:
                     if eff_sid not in board_cur_by_sid:
                         conn.execute(
                             """
                             INSERT INTO delivery_cursors (
                                 session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
                                 recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at
-                            ) VALUES (?, 0, ?, ?, 0, '[]', 0, '{}', ?);
+                            ) VALUES (?, ?, ?, ?, ?, '[]', 0, '{}', ?);
                             """,
-                            (eff_sid, max_pub_view or max_pub_all, target_board_seq, now),
+                            (eff_sid, seen_inbox_seq, max_pub_view or max_pub_all, target_board_seq, seen_inbox_seq, now),
                         )
                     else:
                         conn.execute(
-                            "UPDATE delivery_cursors SET last_board_seq = ?, last_public_seq = MAX(last_public_seq, ?), last_seen_at = ? WHERE session_id = ?;",
-                            (target_board_seq, max_pub_view or max_pub_all, now, eff_sid),
+                            """
+                            UPDATE delivery_cursors
+                            SET last_board_seq = MAX(last_board_seq, ?),
+                                last_public_seq = MAX(last_public_seq, ?),
+                                last_dm_seq = MAX(last_dm_seq, ?),
+                                last_sideband_seq = MAX(last_sideband_seq, ?),
+                                last_seen_at = ?
+                            WHERE session_id = ?;
+                            """,
+                            (target_board_seq, max_pub_view or max_pub_all, seen_inbox_seq, seen_inbox_seq, now, eff_sid),
                         )
 
         if woke_activity:
@@ -3343,20 +3413,35 @@ def run_blackboard(
             if concurrent_msgs:
                 _enrich_reply_context_in_tx(conn, concurrent_msgs, sender)
 
+            ack_seen_seq = max(
+                [
+                    0,
+                    int(eff_reply or 0),
+                    *(int(x) for x in ack_challenge_set),
+                    *(int(m["seq"]) for m in concurrent_msgs),
+                ]
+            )
             if cur_sender_row is None:
                 conn.execute(
                     """
                     INSERT INTO delivery_cursors (
                         session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
                         recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at
-                    ) VALUES (?, 0, ?, ?, 0, '[]', 0, '{}', ?);
+                    ) VALUES (?, ?, ?, ?, ?, '[]', 0, '{}', ?);
                     """,
-                    (sender, new_seq if eff_visibility == "public" else 0, new_seq, now),
+                    (sender, ack_seen_seq, new_seq if eff_visibility == "public" else 0, new_seq, ack_seen_seq, now),
                 )
             else:
                 conn.execute(
-                    "UPDATE delivery_cursors SET last_board_seq = ?, last_seen_at = ? WHERE session_id = ?;",
-                    (new_seq, now, sender),
+                    """
+                    UPDATE delivery_cursors
+                    SET last_board_seq = MAX(last_board_seq, ?),
+                        last_dm_seq = MAX(last_dm_seq, ?),
+                        last_sideband_seq = MAX(last_sideband_seq, ?),
+                        last_seen_at = ?
+                    WHERE session_id = ?;
+                    """,
+                    (new_seq, ack_seen_seq, ack_seen_seq, now, sender),
                 )
             if activity is not None:
                 _update_session_activity_in_tx(conn, sender, activity, now, guard=guard)
@@ -3501,7 +3586,7 @@ async def run_blackboard_with_wait_async(**kwargs: Any) -> Dict[str, Any]:
                     got_msgs = bool(res.get("unread_messages")) or (
                         has_since and (bool(res.get("public_posts")) or bool(res.get("direct_messages")))
                     )
-                    if got_msgs or msg_changed:
+                    if got_msgs:
                         woke_early = True
                         break
     finally:

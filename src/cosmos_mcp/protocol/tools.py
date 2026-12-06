@@ -1354,6 +1354,7 @@ def build_core_tools(
         visibility: Optional[str] = None,
         caller_id: Optional[str] = None,
         diff_from_rev: Optional[int] = None,
+        include_content: bool = True,
         activity: Optional[str] = None,
         title: Optional[str] = None,
         scope: Optional[str] = None,
@@ -1404,6 +1405,7 @@ def build_core_tools(
             "visibility": visibility,
             "caller_id": eff_caller_id,
             "diff_from_rev": diff_from_rev,
+            "include_content": bool(include_content),
             "activity": activity,
             "title": title,
             "scope": scope,
@@ -2036,30 +2038,31 @@ def build_core_tools(
             base_name="think",
             handler=_h_think,
             safety_band=SafetyBand.READONLY,
-            title="Session Card & Verified Reasoning Pads (推理本)",
+            title="Session Card & Slow-Deduction Reasoning Pads (推理本)",
             description=(
-                "Session collaboration card and verified reasoning pads (推理本: write|append|read|list|delete, "
-                "visibility='shared'|'private', per-pad pad_rev & diff_from_rev). Local files are the sole carrier "
-                "for document and code bodies — record ONLY source-verified reasoning steps, structural invariants, "
-                "and interface contracts in pad (never store or churn pending text/code body drafts here), and pass "
-                "session_id ('new' once to mint, then reuse across all tools)."
+                "Session collaboration card and named reasoning pads (推理本: write|append|read|list|delete, "
+                "visibility='shared'|'private', per-pad pad_rev & diff_from_rev). Use `pad` proactively for multi-round "
+                "slow deduction grounded in source files (candidate concept exploration, structure & state truth-table "
+                "walkthroughs, `private` pre-write predictions, and concise shared contract slices for peer `signoff`); "
+                "write/edit full document or code bodies directly in local files (never churn full prose/code body drafts here). "
+                "Pass session_id ('new' once to mint, then reuse across all tools)."
             ),
             input_schema=_obj_schema(
                 {
                     "session_id": _prop("string", "Current session ID (reuse assigned `s-xxxxxx` or `c_xxx`, or 'new' on first call to mint).", default="new"),
                     "action": _prop(
                         "string",
-                        "Reasoning pad operation: 'write' (establish verified baseline), 'append' (append verified reasoning steps), 'read' (read named pad(s)), 'list' (list pads_index), or 'delete' (remove pad).",
+                        "Reasoning pad operation: 'write' (establish or update concise reasoning/slice baseline), 'append' (append multi-round slow-deduction steps), 'read' (read named pad(s) or `diff_from_rev`), 'list' (list pads_index, visibilities & signoffs), or 'delete' (remove pad). Omit `pad` to update `card`/`status` only.",
                         enum=["write", "append", "read", "list", "delete"],
                         default="write",
                     ),
                     "pad": _prop(
                         "string",
-                        "Reasoning pad name (`推理本`, e.g. '执行推演本', '立体反思', '接口契约') for verified deductions only (never body/code drafts); for action='read'/'delete', also accepts comma-separated names.",
+                        "Reasoning pad name (`推理本`, e.g. '慢推演本', '状态真值表', '写前预测底本', '核心契约切片') for multi-round deduction & contract slices (write full document/code bodies to local files); for action='read'/'delete', accepts comma-separated names.",
                     ),
                     "content": _prop(
                         "string",
-                        "Source-verified, high-certainty reasoning process or contract criteria to `write` or `append` into `pad` (write/edit actual document or code bodies directly in local files).",
+                        "Multi-round reasoning step (candidate concepts, structure/truth-table deduction, pre-write prediction, or concise contract slice) to `write` or `append` into `pad` (write full prose/code bodies directly in local files).",
                     ),
                     "target_id": _prop(
                         "string",
@@ -2076,7 +2079,12 @@ def build_core_tools(
                     ),
                     "diff_from_rev": _prop(
                         "integer",
-                        "Optional base `pad_rev` (0..current) when `action='read'` to return `unified_diff` from the 10-version ring buffer.",
+                        "Optional base `pad_rev` (0..current) when `action='read'` to return `unified_diff` (with inline word-spans on long lines) from the 10-version ring buffer.",
+                    ),
+                    "include_content": _prop(
+                        "boolean",
+                        "When `diff_from_rev` is set on `action='read'`, set `False` to return only `unified_diff` without repeating full pad text (default `True`).",
+                        default=True,
                     ),
                     "activity": _prop(
                         "string",

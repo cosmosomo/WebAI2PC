@@ -141,7 +141,7 @@ def test_mindboard_schema_annotations_modes_and_list_changed(
     solo_map = {t["name"]: t for t in solo_tools}
     think_doc = solo_map["pc_think"]
     assert think_doc["annotations"] == {
-        "title": "Session Card & Verified Reasoning Pads (推理本)",
+        "title": "Session Card & Slow-Deduction Reasoning Pads (推理本)",
         "readOnlyHint": True,
         "destructiveHint": False,
         "idempotentHint": True,

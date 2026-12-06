@@ -82,6 +82,51 @@ _INDENT_REBASE_STRATEGIES: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 
+def format_long_line_inline_spans(
+    old_lines: Sequence[str],
+    new_lines: Sequence[str],
+    *,
+    min_line_chars: int = 48,
+    min_similarity: float = 0.5,
+    context_chars: int = 20,
+    max_spans: int = 8,
+) -> List[str]:
+    """Extract compact `[-old-]{+new+}` inline spans when long prose/Markdown lines change locally."""
+    sm_lines = difflib.SequenceMatcher(a=list(old_lines), b=list(new_lines), autojunk=False)
+    span_lines: List[str] = []
+    for tag, i1, i2, j1, j2 in sm_lines.get_opcodes():
+        if tag != "replace":
+            continue
+        old_blk = "\n".join(old_lines[i1:i2])
+        new_blk = "\n".join(new_lines[j1:j2])
+        if max(len(old_blk), len(new_blk)) < min_line_chars:
+            continue
+        sm_ch = difflib.SequenceMatcher(a=old_blk, b=new_blk, autojunk=False)
+        if sm_ch.quick_ratio() < min_similarity or sm_ch.ratio() < min_similarity:
+            continue
+        fragments: List[str] = []
+        for ctag, a1, a2, b1, b2 in sm_ch.get_opcodes():
+            if ctag == "equal":
+                continue
+            pre = new_blk[max(0, b1 - context_chars) : b1].replace("\n", "↵")
+            post = new_blk[b2 : min(len(new_blk), b2 + context_chars)].replace("\n", "↵")
+            del_s = old_blk[a1:a2].replace("\n", "↵")
+            ins_s = new_blk[b1:b2].replace("\n", "↵")
+            if len(del_s) > 80:
+                del_s = del_s[:38] + "…" + del_s[-38:]
+            if len(ins_s) > 80:
+                ins_s = ins_s[:38] + "…" + ins_s[-38:]
+            body = (f"[-{del_s}-]" if del_s else "") + (f"{{+{ins_s}+}}" if ins_s else "")
+            fragments.append(f"…{pre}{body}{post}…")
+            if len(fragments) >= max_spans:
+                break
+        if fragments:
+            span_lines.append(f"@@ inline-spans (-L{i1 + 1}..{i2} / +L{j1 + 1}..{j2}) @@ " + " | ".join(fragments))
+        if len(span_lines) >= max_spans:
+            break
+    return span_lines
+
+
 def make_compact_diff(
     old_content: str,
     new_content: str,
@@ -89,11 +134,13 @@ def make_compact_diff(
     max_lines: int = 60,
     context_lines: int = 2,
 ) -> str:
-    """Build a compact unified diff capped at `max_lines`."""
+    """Build a compact unified diff capped at `max_lines`, appending inline word-spans on long lines."""
+    old_ls = old_content.splitlines()
+    new_ls = new_content.splitlines()
     diff_lines = list(
         difflib.unified_diff(
-            old_content.splitlines(),
-            new_content.splitlines(),
+            old_ls,
+            new_ls,
             fromfile=f"a/{filename}",
             tofile=f"b/{filename}",
             lineterm="",
@@ -103,6 +150,9 @@ def make_compact_diff(
     preview = "\n".join(diff_lines[:max_lines])
     if len(diff_lines) > max_lines:
         preview += f"\n... ({len(diff_lines) - max_lines} more diff lines)"
+    inline_spans = format_long_line_inline_spans(old_ls, new_ls)
+    if inline_spans:
+        preview = (preview + "\n" if preview else "") + "\n".join(inline_spans)
     return preview
 
 

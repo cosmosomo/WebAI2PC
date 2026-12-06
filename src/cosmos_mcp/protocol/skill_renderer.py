@@ -414,7 +414,7 @@ def render_skill_markdown(
     if "think" in by_name:
         th_sp = by_name["think"]
         optional_zh_lines.append(
-            f"- 协作名片与多本推理本：`{p}think`{_format_action_clause_zh(th_sp, tier_allow_edit=tier_allow_edit)}（首次传 `session_id=\"new\"` 签发短 ID；本地文件是唯一正文/代码载体，命名 `pad` 推理本仅记录经真源核实有把握的推理过程与接口契约，禁存待落盘草稿；可通过 `target_id` 只读查阅同伴共享推理本）。"
+            f"- 协作名片与多本推理本：`{p}think`{_format_action_clause_zh(th_sp, tier_allow_edit=tier_allow_edit)}（首次传 `session_id=\"new\"` 签发短 ID；面对多源冲突、存量重构或复杂状态设计时，用命名 `pad` 推理本分轮展开面向真源的慢推演［候选概念梳理、内在结构与状态组合真值表走查、`visibility=\"private\"` 写前预测及跨席会签切片］，正式长文档与代码正文直接落本地文件；可通过 `target_id` 只读查阅同伴共享推理本）。"
         )
     if "blackboard" in by_name:
         bb_sp = by_name["blackboard"]
@@ -499,7 +499,7 @@ def render_skill_markdown(
     if "think" in by_name:
         th_sp = by_name["think"]
         optional_en_lines.append(
-            f"- Session card & verified reasoning pads: `{p}think`{_format_action_clause_en(th_sp, tier_allow_edit=tier_allow_edit)} (pass `session_id=\"new\"` to mint a short ID; local files are the sole carrier for document/code bodies — use named `pad` reasoning notebooks strictly for source-verified deductions & contracts, never pending body drafts; read a peer's shared pad via `target_id`)."
+            f"- Session card & slow-deduction reasoning pads: `{p}think`{_format_action_clause_en(th_sp, tier_allow_edit=tier_allow_edit)} (pass `session_id=\"new\"` to mint a short ID; use named `pad` reasoning notebooks proactively for multi-round slow deduction grounded in source files — candidate concepts, structure & state truth tables, `private` predictions, and concise contract slices for peer `signoff` — while writing full document/code bodies directly in local files; read a peer's shared pad via `target_id`)."
         )
     if "blackboard" in by_name:
         bb_sp = by_name["blackboard"]
