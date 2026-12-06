@@ -49,6 +49,11 @@ from cosmos_mcp.core.guard import (
     get_stripped_host_path,
 )
 from cosmos_mcp.core.net_power import SleepInhibitor
+from cosmos_mcp.core.os_proc_inspect import (
+    TH32CS_SNAPPROCESS,
+    _PROCESSENTRY32W,
+    collect_descendant_pids_win32,
+)
 from cosmos_mcp.core.path_heal import is_link_or_junction
 from cosmos_mcp.core.sandbox_hook import (
     BATCH_PROBE_RUNNER_SCRIPT,
@@ -64,7 +69,6 @@ SEM_NO_CRASH_POPUP_MASK = 0x8003
 JOB_OBJECT_LIMIT_PROCESS_MEMORY = 0x00000100
 JOB_OBJECT_LIMIT_BREAKAWAY_OK = 0x00000800
 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
-TH32CS_SNAPPROCESS = 0x00000002
 STILL_ACTIVE_WIN32 = 259
 
 MAX_OUTPUT_CHARS = 24000
@@ -129,20 +133,6 @@ if sys.platform == "win32":
             ("JobMemoryLimit", ctypes.c_size_t),
             ("PeakProcessMemoryUsed", ctypes.c_size_t),
             ("PeakJobMemoryUsed", ctypes.c_size_t),
-        ]
-
-    class _PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.c_size_t),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", wintypes.LONG),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
         ]
 
 
@@ -502,57 +492,11 @@ def verify_pid_alive(pid: int, expected_create_token: Optional[str] = None) -> T
 
 def _collect_descendant_pids_win32(root_pid: int, root_create_token: Optional[str] = None) -> List[int]:
     """Snapshot Win32 process table and return verified child/grandchild PIDs of `root_pid`."""
-    if sys.platform != "win32" or root_pid <= 0:
-        return []
-    try:
-        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        kernel32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-        kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-        kernel32.Process32FirstW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-        kernel32.Process32FirstW.restype = wintypes.BOOL
-        kernel32.Process32NextW.argtypes = [wintypes.HANDLE, ctypes.POINTER(_PROCESSENTRY32W)]
-        kernel32.Process32NextW.restype = wintypes.BOOL
-        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-        kernel32.CloseHandle.restype = wintypes.BOOL
-
-        snap = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
-        invalid_handle = ctypes.c_void_p(-1).value
-        if not snap or int(snap) == invalid_handle:
-            return []
-        children_map: Dict[int, List[int]] = {}
-        try:
-            pe = _PROCESSENTRY32W()
-            pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-            ok = bool(kernel32.Process32FirstW(snap, ctypes.byref(pe)))
-            while ok:
-                cpid = int(pe.th32ProcessID)
-                ppid = int(pe.th32ParentProcessID)
-                if cpid > 4 and cpid != ppid:
-                    children_map.setdefault(ppid, []).append(cpid)
-                ok = bool(kernel32.Process32NextW(snap, ctypes.byref(pe)))
-        finally:
-            kernel32.CloseHandle(snap)
-
-        root_ticks = int(root_create_token) if (root_create_token and str(root_create_token).isdigit()) else 0
-        self_pid = os.getpid()
-        descendants: List[int] = []
-        seen: Set[int] = {int(root_pid), 0, 4, self_pid}
-        queue: List[int] = [int(root_pid)]
-        while queue:
-            cur = queue.pop(0)
-            for child in children_map.get(cur, ()):
-                if child in seen:
-                    continue
-                seen.add(child)
-                if root_ticks > 0:
-                    ctok = get_process_create_token(child)
-                    if ctok and ctok.isdigit() and (int(ctok) + 500_000) < root_ticks:
-                        continue
-                descendants.append(child)
-                queue.append(child)
-        return descendants
-    except Exception:
-        return []
+    return collect_descendant_pids_win32(
+        root_pid,
+        root_create_token,
+        create_token_fn=get_process_create_token,
+    )
 
 
 def _terminate_single_pid_win32(pid: int) -> bool:

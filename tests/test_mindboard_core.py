@@ -723,6 +723,8 @@ def test_pure_stdlib_imports_and_zero_private_layer_coupling() -> None:
     stdlib_names = set(sys.stdlib_module_names) | {"__future__", "cosmos_mcp"}
     for rel in (
         "src/cosmos_mcp/core/mindboard.py",
+        "src/cosmos_mcp/core/sqlite_wal.py",
+        "src/cosmos_mcp/core/os_proc_inspect.py",
         "src/cosmos_mcp/core/config.py",
         "src/cosmos_mcp/core/__init__.py",
     ):
@@ -750,7 +752,16 @@ def test_pure_stdlib_imports_and_zero_private_layer_coupling() -> None:
             sys.executable,
             "-B",
             "-c",
-            "import cosmos_mcp.core.mindboard as mb; assert callable(mb.run_think); assert callable(mb.extract_usable_caller_id); print('MB_STDLIB_OK')",
+            (
+                "import cosmos_mcp.core.mindboard as mb; "
+                "import cosmos_mcp.core.sqlite_wal as sw; "
+                "import cosmos_mcp.core.os_proc_inspect as opi; "
+                "assert callable(mb.run_think); "
+                "assert callable(mb.extract_usable_caller_id); "
+                "assert callable(sw.ManagedWalDatabase); "
+                "assert callable(opi.get_process_cmdline); "
+                "print('MB_STDLIB_OK')"
+            ),
         ],
         cwd=str(REPO_ROOT),
         env=env,
@@ -763,3 +774,196 @@ def test_pure_stdlib_imports_and_zero_private_layer_coupling() -> None:
     )
     assert proc.returncode == 0, proc.stderr
     assert "MB_STDLIB_OK" in proc.stdout
+
+
+def test_managed_wal_database_pragmas_rollback_and_strict_no_fallback(tmp_path: Path) -> None:
+    import sqlite3
+
+    from cosmos_mcp.core.sqlite_wal import (
+        ManagedWalDatabase,
+        is_shared_memory_fallback_active,
+        is_sqlite_locked_or_busy,
+    )
+
+    class _CustomBusyError(sqlite3.OperationalError):
+        pass
+
+    db_file = tmp_path / "wal_unit.sqlite3"
+    managed = ManagedWalDatabase(
+        db_file,
+        schema_init=lambda conn: conn.execute("CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT);"),
+        busy_timeout_ms=5000,
+        allow_shared_memory_fallback=False,
+        busy_error_cls=_CustomBusyError,
+        backoff_base_sec=0.005,
+    )
+
+    with managed.immediate_tx() as conn:
+        jmode = str(conn.execute("PRAGMA journal_mode;").fetchone()[0]).lower()
+        mmap_sz = int(conn.execute("PRAGMA mmap_size;").fetchone()[0])
+        btime = int(conn.execute("PRAGMA busy_timeout;").fetchone()[0])
+        assert jmode == "wal"
+        assert mmap_sz == 0
+        assert btime == 5000
+        conn.execute("INSERT INTO kv (k, v) VALUES ('a', '1');")
+
+    with pytest.raises(RuntimeError, match="abort-tx"):
+        with managed.immediate_tx() as conn:
+            conn.execute("INSERT INTO kv (k, v) VALUES ('rolled_back', '2');")
+            raise RuntimeError("abort-tx")
+
+    with managed.read_conn(readonly=True) as ro:
+        rows = dict(ro.execute("SELECT k, v FROM kv;").fetchall())
+    assert rows == {"a": "1"}
+    assert managed.degraded_in_memory is False
+
+    # Verify bounded retry exhaustion wraps with custom `busy_error_cls`
+    attempts = 0
+
+    class _AlwaysBusyConn:
+        in_transaction = False
+
+        def execute(self, sql: str) -> None:
+            nonlocal attempts
+            if sql.startswith("BEGIN"):
+                attempts += 1
+                raise sqlite3.OperationalError("database is locked")
+
+        def close(self) -> None:
+            pass
+
+    assert is_sqlite_locked_or_busy(sqlite3.OperationalError("database is locked")) is True
+    with pytest.raises(_CustomBusyError, match="busy in transaction"):
+        with managed.immediate_tx(max_attempts=3, connect_fn=lambda: _AlwaysBusyConn()):  # type: ignore[arg-type]
+            pass
+    assert attempts == 3
+
+    # Strictly forbid shared-memory fallback when `allow_shared_memory_fallback=False` (e.g. OAuth store)
+    blocked_dir_db = tmp_path / "dir_as_db.sqlite3"
+    blocked_dir_db.mkdir()
+    strict_db = ManagedWalDatabase(
+        blocked_dir_db,
+        schema_init=lambda conn: conn.execute("CREATE TABLE IF NOT EXISTS t (x INT);"),
+        allow_shared_memory_fallback=False,
+    )
+    with pytest.raises((sqlite3.Error, OSError)):
+        strict_db.connect()
+    assert is_shared_memory_fallback_active(blocked_dir_db) is False
+
+
+def test_mindboard_shared_memory_degradation_full_parity(tmp_path: Path) -> None:
+    from cosmos_mcp.core.mindboard import get_mindboard_overview
+    from cosmos_mcp.core.sqlite_wal import is_shared_memory_fallback_active
+
+    ws_dir = tmp_path / "unwritable_mb_ws"
+    st_dir = tmp_path / "state"
+    ws_dir.mkdir(parents=True)
+    # Force `mindboard.sqlite3` to fail disk open by creating a directory at the exact DB file path
+    db_blocker = resolve_mindboard_db_path(
+        workspace_root=ws_dir,
+        state_root=st_dir,
+        isolation="per_workspace",
+    )
+    db_blocker.mkdir(parents=True)
+
+    t1 = run_think(
+        session_id="new",
+        title="Diskless SharedMem Session",
+        scope="src/cosmos_mcp/core/sqlite_wal.py",
+        thought="verifying full SQLite parity in shared memory",
+        open_questions=["Does CAS and board query work without disk?"],
+        scope_guard="lock_initial",
+        workspace_root=ws_dir,
+        state_root=st_dir,
+        isolation="per_workspace",
+    )
+    assert t1["ok"] is True
+    assert is_shared_memory_fallback_active(db_blocker) is True
+    sid = t1["session_id"]
+    assert t1["rev"] == 1
+
+    # CAS optimistic concurrency check works identically in shared memory
+    t_cas = run_think(
+        session_id=sid,
+        expected_rev=99,
+        thought="stale rev",
+        db_path=db_blocker,
+    )
+    assert t_cas["ok"] is False
+    assert t_cas["error_code"] == "ERR_REV_CONFLICT"
+
+    # Initial scope guard + unlock_session_scope works identically
+    t_drift = run_think(
+        session_id=sid,
+        scope="src/cosmos_mcp/packs/desktop.py",
+        scope_guard="lock_initial",
+        db_path=db_blocker,
+    )
+    assert t_drift["ok"] is False
+    assert t_drift["error_code"] == "ERR_SCOPE_LOCKED"
+
+    unl = unlock_session_scope(db_blocker, sid)
+    assert unl["ok"] is True
+    assert unl["unlocked"] is True
+
+    # Blackboard post_board / inspect_board / inspect_session work identically
+    pb = run_blackboard(
+        action="post_board",
+        session_id=sid,
+        kind="finding",
+        content="Named shared-memory SQLite replaces 360-line fallback",
+        refs=["src/cosmos_mcp/core/sqlite_wal.py"],
+        db_path=db_blocker,
+    )
+    assert pb["ok"] is True
+
+    ib = run_blackboard(
+        action="inspect_board",
+        session_id="s-peer99",
+        db_path=db_blocker,
+    )
+    assert ib["ok"] is True
+    assert any(s["session_id"] == sid for s in ib["sessions"])
+    assert any("360-line fallback" in b["content"] for b in ib["public_posts"])
+
+    isess = run_blackboard(
+        action="inspect_session",
+        target_id=sid,
+        db_path=db_blocker,
+    )
+    assert isess["ok"] is True
+    assert isess["session"]["open_questions"] == ["Does CAS and board query work without disk?"]
+
+    # Human annotation + consume-once sideband piggyback work identically
+    ann = post_human_annotation(
+        db_blocker,
+        target_id=sid,
+        content="Keep OAuth strictly on disk",
+    )
+    assert ann["ok"] is True
+
+    piggy1 = collect_sideband_piggyback(
+        db_path=db_blocker,
+        session_id=sid,
+        tool_name="read_file",
+    )
+    incoming = piggy1.get("_incoming_messages") or []
+    assert any("Keep OAuth strictly on disk" in item["content"] for item in incoming)
+
+    piggy2 = collect_sideband_piggyback(
+        db_path=db_blocker,
+        session_id=sid,
+        tool_name="read_file",
+    )
+    assert piggy2 == {}
+
+    snap = export_mindboard_snapshot(db_blocker)
+    assert any(s["session_id"] == sid for s in snap["sessions"])
+
+    overview = get_mindboard_overview(
+        st_dir,
+        workspace_root=ws_dir,
+        isolation="per_workspace",
+    )
+    assert overview["degraded_in_memory"] is True
+    assert len(overview["active_sessions"]) >= 1

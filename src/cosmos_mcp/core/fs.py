@@ -22,13 +22,11 @@ import os
 from pathlib import Path
 import re
 import shutil
-import struct
-from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple, Union
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
 
-from cosmos_mcp.core import fs_io as _core_fs_io
 from cosmos_mcp.core.code import (
     extract_symbols_from_text,
     insert_after_symbol as _code_insert_after_symbol,
@@ -43,6 +41,7 @@ from cosmos_mcp.core.fs_io import (
     detect_and_decode_bytes,
     detect_image_magic,
     detect_known_binary_magic,
+    encode_rgb_png_stdlib as _io_encode_rgb_png_stdlib,
     encode_with_detected_encoding,
     parse_image_dimensions_stdlib,
     read_local_image_payload as _io_read_local_image_payload,
@@ -65,6 +64,18 @@ from cosmos_mcp.core.multimodal import (
     read_pdf_multimodal,
     read_svg_multimodal,
     read_video_multimodal,
+    try_bmp_to_png_stdlib,
+)
+from cosmos_mcp.core.ooxml_kit import (
+    MAX_OFFICE_ZIP_ENTRY_BYTES,
+    MAX_OFFICE_ZIP_TOTAL_UNCOMPRESSED_BYTES,
+    OfficeZipBombError,
+    SafeOoxmlArchive,
+    col_letters_to_index as _col_letters_to_index,
+    index_to_col_letters as _index_to_col_letters,
+    local_xml_tag as _local_xml_tag,
+    read_office_zip_member as _read_office_zip_member,
+    validate_office_zip_archive as _validate_office_zip_archive,
 )
 from cosmos_mcp.core.fs_tx import (
     MultiFileLock,
@@ -108,63 +119,6 @@ MAX_PIL_IMAGE_BYTES = 340 * 1024
 MAX_SMALL_LOSSLESS_PNG_BYTES = 160 * 1024
 MAX_PIL_LONG_EDGE = 1440
 MAX_DOC_EXTRACT_BYTES = 32 * 1024 * 1024
-MAX_OFFICE_ZIP_ENTRY_BYTES = 64 * 1024 * 1024
-MAX_OFFICE_ZIP_TOTAL_UNCOMPRESSED_BYTES = 128 * 1024 * 1024
-
-
-class OfficeZipBombError(ValueError):
-    """Raised when an OpenXML archive entry or cumulative uncompressed size exceeds safety limits."""
-
-
-def _validate_office_zip_archive(zf: zipfile.ZipFile, label: str = "") -> None:
-    disp = label or "Office archive"
-    total_declared = 0
-    for info in zf.infolist():
-        entry_sz = int(getattr(info, "file_size", 0) or 0)
-        if entry_sz > MAX_OFFICE_ZIP_ENTRY_BYTES:
-            raise OfficeZipBombError(
-                f"[ZIP BOMB GUARD]: Entry `{info.filename}` in `{disp}` declares {entry_sz} uncompressed bytes "
-                f"(exceeds {MAX_OFFICE_ZIP_ENTRY_BYTES} bytes per-entry limit)."
-            )
-        total_declared += max(0, entry_sz)
-        if total_declared > MAX_OFFICE_ZIP_TOTAL_UNCOMPRESSED_BYTES:
-            raise OfficeZipBombError(
-                f"[ZIP BOMB GUARD]: Cumulative uncompressed size in `{disp}` ({total_declared} bytes) "
-                f"exceeds {MAX_OFFICE_ZIP_TOTAL_UNCOMPRESSED_BYTES} bytes single-call limit."
-            )
-
-
-def _read_office_zip_member(
-    zf: zipfile.ZipFile,
-    name: str,
-    budget_state: List[int],
-    label: str = "",
-) -> bytes:
-    disp = label or "Office archive"
-    info = zf.getinfo(name)
-    if int(getattr(info, "file_size", 0) or 0) > MAX_OFFICE_ZIP_ENTRY_BYTES:
-        raise OfficeZipBombError(
-            f"[ZIP BOMB GUARD]: Entry `{name}` in `{disp}` exceeds {MAX_OFFICE_ZIP_ENTRY_BYTES} bytes per-entry limit."
-        )
-    chunks: List[bytes] = []
-    entry_read = 0
-    with zf.open(info, "r") as fh:
-        while True:
-            blk = fh.read(65536)
-            if not blk:
-                break
-            entry_read += len(blk)
-            budget_state[0] += len(blk)
-            if entry_read > MAX_OFFICE_ZIP_ENTRY_BYTES:
-                raise OfficeZipBombError(
-                    f"[ZIP BOMB GUARD]: Entry `{name}` in `{disp}` decompressed past {MAX_OFFICE_ZIP_ENTRY_BYTES} bytes limit."
-                )
-            if budget_state[0] > MAX_OFFICE_ZIP_TOTAL_UNCOMPRESSED_BYTES:
-                raise OfficeZipBombError(
-                    f"[ZIP BOMB GUARD]: Cumulative decompressed bytes in `{disp}` exceeded {MAX_OFFICE_ZIP_TOTAL_UNCOMPRESSED_BYTES} bytes limit."
-                )
-            chunks.append(blk)
-    return b"".join(chunks)
 
 READONLY_DOC_EXTRACT_EXTS = frozenset({".docx", ".xlsx", ".pdf", ".pptx", ".ipynb"})
 LEGACY_BINARY_OFFICE_EXTS = frozenset({".doc", ".xls", ".ppt"})
@@ -512,64 +466,14 @@ def save_undo_snapshot(
 # ---------------------------------------------------------------------------
 
 def encode_rgb_png_stdlib(width: int, height: int, rgb_bytes: bytes) -> bytes:
-    """Encode raw 24-bit RGB scanlines into a valid PNG image using only Python stdlib (`struct` + `zlib`)."""
-    io_enc = getattr(_core_fs_io, "encode_rgb_png_stdlib", None)
-    if callable(io_enc):
-        return io_enc(width, height, rgb_bytes)
-    w, h = int(width), int(height)
-    stride = w * 3
-    if len(rgb_bytes) != stride * h:
-        raise ValueError(f"Expected {stride * h} RGB bytes for {w}x{h}, got {len(rgb_bytes)}")
-
-    raw_rows = bytearray()
-    for row_idx in range(h):
-        raw_rows.append(0)
-        off = row_idx * stride
-        raw_rows.extend(rgb_bytes[off : off + stride])
-
-    def _chunk(tag: bytes, payload: bytes) -> bytes:
-        crc = zlib.crc32(tag + payload) & 0xFFFFFFFF
-        return struct.pack(">I", len(payload)) + tag + payload + struct.pack(">I", crc)
-
-    ihdr = struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)
-    idat = zlib.compress(bytes(raw_rows), level=6)
-    return b"\x89PNG\r\n\x1a\n" + _chunk(b"IHDR", ihdr) + _chunk(b"IDAT", idat) + _chunk(b"IEND", b"")
+    """Encode raw 24-bit RGB scanlines into a valid PNG image using Python stdlib (`fs_io`)."""
+    return _io_encode_rgb_png_stdlib(width, height, rgb_bytes)
 
 
 def _try_bmp_to_png_stdlib(raw_bmp: bytes) -> Optional[Tuple[bytes, int, int]]:
-    """Convert uncompressed 24-bit or 32-bit BMP bytes into compact stdlib PNG when Pillow is absent."""
-    if len(raw_bmp) < 54 or raw_bmp[:2] != b"BM":
-        return None
-    pixel_offset = struct.unpack("<I", raw_bmp[10:14])[0]
-    dib_size = struct.unpack("<I", raw_bmp[14:18])[0]
-    if dib_size < 40:
-        return None
-    width, raw_height = struct.unpack("<ii", raw_bmp[18:26])
-    bpp = struct.unpack("<H", raw_bmp[28:30])[0]
-    compression = struct.unpack("<I", raw_bmp[30:34])[0]
-    if width <= 0 or raw_height == 0 or compression != 0 or bpp not in (24, 32):
-        return None
-
-    top_down = raw_height < 0
-    height = abs(raw_height)
-    bytes_pp = bpp // 8
-    row_stride = ((width * bytes_pp + 3) // 4) * 4
-    if pixel_offset + row_stride * height > len(raw_bmp):
-        return None
-
-    rgb_out = bytearray(width * height * 3)
-    for out_y in range(height):
-        src_y = out_y if top_down else (height - 1 - out_y)
-        src_row = pixel_offset + src_y * row_stride
-        dst_row = out_y * width * 3
-        for x in range(width):
-            px_off = src_row + x * bytes_pp
-            b_v, g_v, r_v = raw_bmp[px_off], raw_bmp[px_off + 1], raw_bmp[px_off + 2]
-            dst_px = dst_row + x * 3
-            rgb_out[dst_px] = r_v
-            rgb_out[dst_px + 1] = g_v
-            rgb_out[dst_px + 2] = b_v
-    return encode_rgb_png_stdlib(width, height, bytes(rgb_out)), width, height
+    """Convert uncompressed 24-bit or 32-bit BMP bytes into compact stdlib PNG via `multimodal`."""
+    conv = try_bmp_to_png_stdlib(raw_bmp)
+    return (conv[0], conv[1], conv[2]) if conv is not None else None
 
 
 def read_image_as_mcp_blocks(
@@ -602,24 +506,12 @@ def read_image_as_mcp_blocks(
 # 2. Read-Only Office (`.docx`, `.xlsx`, `.pptx`), `.ipynb` & `.pdf` Plain-Text Extraction
 # ---------------------------------------------------------------------------
 
-def _local_xml_tag(tag: str) -> str:
-    return tag.rsplit("}", 1)[-1] if "}" in tag else tag
-
-
 def extract_docx_text_stdlib(file_path: Path) -> List[str]:
-    """Extract readable paragraphs and tables from `.docx` via Python stdlib `zipfile` + `ElementTree`."""
+    """Extract readable paragraphs and tables from `.docx` via `SafeOoxmlArchive` + `ElementTree`."""
     lines: List[str] = []
-    budget = [0]
-    with zipfile.ZipFile(file_path, "r") as zf:
-        _validate_office_zip_archive(zf, file_path.name)
-        names = set(zf.namelist())
-        part_order = [n for n in sorted(names) if re.fullmatch(r"word/header\d*\.xml", n)]
-        if "word/document.xml" in names:
-            part_order.append("word/document.xml")
-        part_order.extend(n for n in sorted(names) if re.fullmatch(r"word/footer\d*\.xml", n))
-
-        for part in part_order:
-            root = ET.fromstring(_read_office_zip_member(zf, part, budget, file_path.name))
+    with SafeOoxmlArchive(file_path) as arc:
+        for part in arc.resolve_docx_xml_parts():
+            root = arc.read_xml(part)
             body = next((el for el in root.iter() if _local_xml_tag(el.tag) == "body"), root)
             for child in list(body):
                 ctag = _local_xml_tag(child.tag)
@@ -651,16 +543,6 @@ def extract_docx_text_stdlib(file_path: Path) -> List[str]:
                         if any(row_cells):
                             lines.append(" | ".join(row_cells))
     return lines
-
-
-def _col_letters_to_index(cell_ref: str) -> int:
-    m = re.match(r"^([A-Za-z]+)", cell_ref or "")
-    if not m:
-        return -1
-    idx = 0
-    for ch in m.group(1).upper():
-        idx = idx * 26 + (ord(ch) - ord("A") + 1)
-    return idx - 1
 
 
 def _is_excel_date_format_code(fmt_code: str) -> bool:
@@ -752,117 +634,81 @@ def _excel_serial_to_iso_date(raw_v: str, *, date1904: bool = False) -> Optional
 
 
 def _extract_xlsx_lines_from_zf(zf: zipfile.ZipFile, label: str = "") -> List[str]:
-    _validate_office_zip_archive(zf, label)
-    budget = [0]
-    lines: List[str] = []
-    names = set(zf.namelist())
-    shared_strings: List[str] = []
-    if "xl/sharedStrings.xml" in names:
-        ss_root = ET.fromstring(_read_office_zip_member(zf, "xl/sharedStrings.xml", budget, label))
-        for si in ss_root.iter():
-            if _local_xml_tag(si.tag) == "si":
-                txt = "".join((t.text or "") for t in si.iter() if _local_xml_tag(t.tag) == "t")
-                shared_strings.append(txt)
+    with SafeOoxmlArchive(zf, label=label) as arc:
+        lines: List[str] = []
+        names = arc.names
+        shared_strings: List[str] = []
+        if "xl/sharedStrings.xml" in names:
+            ss_root = arc.read_xml("xl/sharedStrings.xml")
+            for si in ss_root.iter():
+                if _local_xml_tag(si.tag) == "si":
+                    txt = "".join((t.text or "") for t in si.iter() if _local_xml_tag(t.tag) == "t")
+                    shared_strings.append(txt)
 
-    xf_is_date = _parse_xlsx_date_styles(zf, names, budget, label)
+        xf_is_date = _parse_xlsx_date_styles(arc.zf, names, arc.budget, label)
+        sheet_specs, date1904 = arc.resolve_xlsx_sheets(strict_xml=True)
 
-    rels_map: Dict[str, str] = {}
-    if "xl/_rels/workbook.xml.rels" in names:
-        rel_root = ET.fromstring(_read_office_zip_member(zf, "xl/_rels/workbook.xml.rels", budget, label))
-        for rel in rel_root.iter():
-            if _local_xml_tag(rel.tag) == "Relationship":
-                rid = rel.attrib.get("Id", "")
-                tgt = rel.attrib.get("Target", "").lstrip("/")
-                if rid and tgt:
-                    rels_map[rid] = tgt if tgt.startswith("xl/") else f"xl/{tgt}"
+        for sname, sxml in sheet_specs:
+            lines.append(f"[Sheet: {sname}]")
+            sh_root = arc.read_xml(sxml)
+            shared_formulas: Dict[str, str] = {}
+            for row_idx_fallback, row_el in enumerate(
+                (el for el in sh_root.iter() if _local_xml_tag(el.tag) == "row"), start=1
+            ):
+                row_num_str = str(row_el.attrib.get("r") or row_idx_fallback).strip()
+                vals: List[str] = []
+                for c_pos, c_el in enumerate(list(row_el)):
+                    if _local_xml_tag(c_el.tag) != "c":
+                        continue
+                    cell_ref = str(c_el.attrib.get("r") or "").strip().upper()
+                    if not cell_ref:
+                        cell_ref = f"{_index_to_col_letters(c_pos)}{row_num_str}"
+                    ctype = c_el.attrib.get("t", "")
+                    s_attr = c_el.attrib.get("s", "")
+                    s_idx_style = int(s_attr) if s_attr.isdigit() else -1
 
-    date1904 = False
-    sheet_specs: List[Tuple[str, str]] = []
-    if "xl/workbook.xml" in names:
-        wb_root = ET.fromstring(_read_office_zip_member(zf, "xl/workbook.xml", budget, label))
-        for el in wb_root.iter():
-            ltag = _local_xml_tag(el.tag)
-            if ltag == "workbookPr":
-                d1904 = str(el.attrib.get("date1904", "")).strip().lower()
-                if d1904 in ("1", "true"):
-                    date1904 = True
-            elif ltag == "sheet":
-                sname = el.attrib.get("name", "Sheet")
-                rid = ""
-                for ak, av in el.attrib.items():
-                    if _local_xml_tag(ak) == "id":
-                        rid = av
-                        break
-                target_xml = rels_map.get(rid, "")
-                if target_xml in names:
-                    sheet_specs.append((sname, target_xml))
+                    f_el = next((ch for ch in list(c_el) if _local_xml_tag(ch.tag) == "f"), None)
+                    v_el = next((ch for ch in list(c_el) if _local_xml_tag(ch.tag) == "v"), None)
 
-    if not sheet_specs:
-        for nm in sorted(names):
-            if re.fullmatch(r"xl/worksheets/sheet\d+\.xml", nm):
-                sheet_specs.append((Path(nm).stem, nm))
+                    formula_txt = ""
+                    if f_el is not None:
+                        formula_txt = (f_el.text or "").strip()
+                        si_key = f_el.attrib.get("si", "")
+                        if formula_txt and si_key:
+                            shared_formulas[si_key] = formula_txt
+                        elif not formula_txt and si_key and si_key in shared_formulas:
+                            formula_txt = shared_formulas[si_key]
 
-    for sname, sxml in sheet_specs:
-        lines.append(f"[Sheet: {sname}]")
-        sh_root = ET.fromstring(_read_office_zip_member(zf, sxml, budget, label))
-        shared_formulas: Dict[str, str] = {}
-        for row_idx_fallback, row_el in enumerate(
-            (el for el in sh_root.iter() if _local_xml_tag(el.tag) == "row"), start=1
-        ):
-            row_num_str = str(row_el.attrib.get("r") or row_idx_fallback).strip()
-            vals: List[str] = []
-            for c_pos, c_el in enumerate(list(row_el)):
-                if _local_xml_tag(c_el.tag) != "c":
-                    continue
-                cell_ref = str(c_el.attrib.get("r") or "").strip().upper()
-                if not cell_ref:
-                    cell_ref = f"{_index_to_col_letters(c_pos)}{row_num_str}"
-                ctype = c_el.attrib.get("t", "")
-                s_attr = c_el.attrib.get("s", "")
-                s_idx_style = int(s_attr) if s_attr.isdigit() else -1
-
-                f_el = next((ch for ch in list(c_el) if _local_xml_tag(ch.tag) == "f"), None)
-                v_el = next((ch for ch in list(c_el) if _local_xml_tag(ch.tag) == "v"), None)
-
-                formula_txt = ""
-                if f_el is not None:
-                    formula_txt = (f_el.text or "").strip()
-                    si_key = f_el.attrib.get("si", "")
-                    if formula_txt and si_key:
-                        shared_formulas[si_key] = formula_txt
-                    elif not formula_txt and si_key and si_key in shared_formulas:
-                        formula_txt = shared_formulas[si_key]
-
-                cell_val = ""
-                norm_formula = (
-                    (formula_txt if formula_txt.startswith("=") else f"={formula_txt}")
-                    if formula_txt
-                    else ""
-                )
-                if ctype == "inlineStr":
-                    cell_val = "".join((t.text or "") for t in c_el.iter() if _local_xml_tag(t.tag) == "t")
-                else:
-                    raw_v = (v_el.text or "").strip() if v_el is not None else ""
-                    if not raw_v and norm_formula:
-                        cell_val = norm_formula
-                    elif ctype == "s" and raw_v.isdigit():
-                        ss_i = int(raw_v)
-                        cell_val = shared_strings[ss_i] if 0 <= ss_i < len(shared_strings) else raw_v
-                    elif ctype == "d" and raw_v:
-                        cell_val = raw_v[:10] if raw_v.endswith("T00:00:00") else raw_v
-                    elif ctype in ("", "n") and raw_v and 0 <= s_idx_style < len(xf_is_date) and xf_is_date[s_idx_style]:
-                        iso_d = _excel_serial_to_iso_date(raw_v, date1904=date1904)
-                        cell_val = iso_d if iso_d is not None else raw_v
+                    cell_val = ""
+                    norm_formula = (
+                        (formula_txt if formula_txt.startswith("=") else f"={formula_txt}")
+                        if formula_txt
+                        else ""
+                    )
+                    if ctype == "inlineStr":
+                        cell_val = "".join((t.text or "") for t in c_el.iter() if _local_xml_tag(t.tag) == "t")
                     else:
-                        cell_val = raw_v
-                    if raw_v and norm_formula:
-                        cell_val = f"{cell_val} [formula: {norm_formula}]"
-                clean_val = cell_val.strip()
-                if clean_val:
-                    vals.append(f"{cell_ref}: {clean_val}")
-            if vals:
-                lines.append(" | ".join(vals))
-    return lines
+                        raw_v = (v_el.text or "").strip() if v_el is not None else ""
+                        if not raw_v and norm_formula:
+                            cell_val = norm_formula
+                        elif ctype == "s" and raw_v.isdigit():
+                            ss_i = int(raw_v)
+                            cell_val = shared_strings[ss_i] if 0 <= ss_i < len(shared_strings) else raw_v
+                        elif ctype == "d" and raw_v:
+                            cell_val = raw_v[:10] if raw_v.endswith("T00:00:00") else raw_v
+                        elif ctype in ("", "n") and raw_v and 0 <= s_idx_style < len(xf_is_date) and xf_is_date[s_idx_style]:
+                            iso_d = _excel_serial_to_iso_date(raw_v, date1904=date1904)
+                            cell_val = iso_d if iso_d is not None else raw_v
+                        else:
+                            cell_val = raw_v
+                        if raw_v and norm_formula:
+                            cell_val = f"{cell_val} [formula: {norm_formula}]"
+                    clean_val = cell_val.strip()
+                    if clean_val:
+                        vals.append(f"{cell_ref}: {clean_val}")
+                if vals:
+                    lines.append(" | ".join(vals))
+        return lines
 
 
 def _extract_xlsx_lines_from_bytes(raw_bytes: bytes, label: str = "workbook.xlsx") -> List[str]:
@@ -873,21 +719,10 @@ def _extract_xlsx_lines_from_bytes(raw_bytes: bytes, label: str = "workbook.xlsx
 def extract_xlsx_text_stdlib(file_path: Path) -> List[str]:
     """
     Extract sheet names, cell values, `YYYY-MM-DD` date serials, and uncached `=<formula>` expressions
-    from `.xlsx` via Python stdlib `zipfile` + `ElementTree`.
+    from `.xlsx` via `SafeOoxmlArchive` + `ElementTree`.
     """
     with zipfile.ZipFile(file_path, "r") as zf:
         return _extract_xlsx_lines_from_zf(zf, file_path.name)
-
-
-def _index_to_col_letters(col_idx0: int) -> str:
-    n = int(col_idx0) + 1
-    if n <= 0:
-        return "A"
-    chars: List[str] = []
-    while n > 0:
-        n, rem = divmod(n - 1, 26)
-        chars.append(chr(ord("A") + rem))
-    return "".join(reversed(chars))
 
 
 def _format_openpyxl_cell_value(val: Any, *, number_format: str = "", date1904: bool = False) -> str:
@@ -987,49 +822,12 @@ def _extract_pptx_element_lines(el: ET.Element, out: List[str]) -> None:
 
 
 def extract_pptx_text_stdlib(file_path: Path) -> List[str]:
-    """Extract per-slide text and tables from `.pptx` via Python stdlib `zipfile` + `ElementTree`."""
+    """Extract per-slide text and tables from `.pptx` via `SafeOoxmlArchive` + `ElementTree`."""
     lines: List[str] = []
-    budget = [0]
-    with zipfile.ZipFile(file_path, "r") as zf:
-        _validate_office_zip_archive(zf, file_path.name)
-        names = set(zf.namelist())
-        rels_map: Dict[str, str] = {}
-        if "ppt/_rels/presentation.xml.rels" in names:
-            rel_root = ET.fromstring(_read_office_zip_member(zf, "ppt/_rels/presentation.xml.rels", budget, file_path.name))
-            for rel in rel_root.iter():
-                if _local_xml_tag(rel.tag) == "Relationship":
-                    rid = rel.attrib.get("Id", "")
-                    tgt = rel.attrib.get("Target", "").lstrip("/")
-                    if rid and tgt:
-                        norm_tgt = tgt if tgt.startswith("ppt/") else f"ppt/{tgt}"
-                        rels_map[rid] = os.path.normpath(norm_tgt).replace("\\", "/")
-
-        ordered_slides: List[str] = []
-        if "ppt/presentation.xml" in names and rels_map:
-            pres_root = ET.fromstring(_read_office_zip_member(zf, "ppt/presentation.xml", budget, file_path.name))
-            for el in pres_root.iter():
-                if _local_xml_tag(el.tag) == "sldId":
-                    rid = ""
-                    for ak, av in el.attrib.items():
-                        if _local_xml_tag(ak) == "id":
-                            rid = av
-                            break
-                    s_xml = rels_map.get(rid, "")
-                    if s_xml in names and s_xml not in ordered_slides:
-                        ordered_slides.append(s_xml)
-
-        if not ordered_slides:
-            numbered: List[Tuple[int, str]] = []
-            for nm in names:
-                m = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", nm)
-                if m:
-                    numbered.append((int(m.group(1)), nm))
-            numbered.sort(key=lambda item: item[0])
-            ordered_slides = [nm for _, nm in numbered]
-
-        for slide_idx, slide_xml in enumerate(ordered_slides, start=1):
+    with SafeOoxmlArchive(file_path) as arc:
+        for slide_idx, slide_xml in enumerate(arc.resolve_pptx_slides(), start=1):
             lines.append(f"[Slide {slide_idx}]")
-            s_root = ET.fromstring(_read_office_zip_member(zf, slide_xml, budget, file_path.name))
+            s_root = arc.read_xml(slide_xml)
             slide_lines: List[str] = []
             _extract_pptx_element_lines(s_root, slide_lines)
             lines.extend(slide_lines)
@@ -1425,8 +1223,11 @@ def _read_office_or_pdf_summary(
         )
 
     sha = hashlib.sha256(raw_bytes).hexdigest().lower()
+    office_meta: Dict[str, Any] = {}
     try:
         doc_lines = extract_document_lines(fp)
+        if ext in OFFICE_ZIP_EXTS:
+            office_meta = inspect_office_zip_metadata(raw_bytes, ext)
     except OfficeZipBombError as zb_exc:
         return {
             "ok": False,
@@ -1445,9 +1246,7 @@ def _read_office_or_pdf_summary(
             "error": f"Failed to extract plain text from `{fp.name}` ({type(exc).__name__}: {exc}).",
         }
 
-    office_meta: Dict[str, Any] = {}
-    if ext in OFFICE_ZIP_EXTS:
-        office_meta = inspect_office_zip_metadata(raw_bytes, ext)
+    if office_meta:
         if office_meta.get("print_area_warning"):
             doc_lines.append(f"[Print Area Warning] {office_meta['print_area_warning']}")
         media_items = list(office_meta.get("embedded_media") or [])
@@ -2043,16 +1842,9 @@ def _collect_docx_paragraph_atoms(
 
 def _extract_docx_lines_from_bytes(raw_bytes: bytes, label: str = "document.docx") -> List[str]:
     lines: List[str] = []
-    budget = [0]
-    with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
-        _validate_office_zip_archive(zf, label)
-        names = set(zf.namelist())
-        part_order = [n for n in sorted(names) if re.fullmatch(r"word/header\d*\.xml", n)]
-        if "word/document.xml" in names:
-            part_order.append("word/document.xml")
-        part_order.extend(n for n in sorted(names) if re.fullmatch(r"word/footer\d*\.xml", n))
-        for part in part_order:
-            root = ET.fromstring(_read_office_zip_member(zf, part, budget, label))
+    with SafeOoxmlArchive(raw_bytes, label=label) as arc:
+        for part in arc.resolve_docx_xml_parts():
+            root = arc.read_xml(part)
             for p_el in (el for el in root.iter() if _local_xml_tag(el.tag) == "p"):
                 txt, _, _ = _collect_docx_paragraph_atoms(p_el)
                 if txt.strip():
@@ -2069,30 +1861,21 @@ def _compute_docx_patched_bytes(
         return _build_legacy_office_error(fp, ".doc")
 
     try:
-        zf_probe = zipfile.ZipFile(io.BytesIO(raw_bytes), "r")
-    except Exception as exc:
-        return {"ok": False, "path": str(fp), "error": f"Invalid `.docx` ZIP archive `{fp.name}`: {exc}"}
-
-    try:
-        with zf_probe:
-            _validate_office_zip_archive(zf_probe, fp.name)
-            budget = [0]
-            names = set(zf_probe.namelist())
-            if "word/document.xml" not in names:
+        with SafeOoxmlArchive(raw_bytes, label=fp.name) as arc_probe:
+            if "word/document.xml" not in arc_probe.names:
                 return {"ok": False, "path": str(fp), "error": f"`{fp.name}` is missing `word/document.xml`."}
-            part_order = [n for n in sorted(names) if re.fullmatch(r"word/header\d*\.xml", n)]
-            part_order.append("word/document.xml")
-            part_order.extend(n for n in sorted(names) if re.fullmatch(r"word/footer\d*\.xml", n))
-
+            part_order = arc_probe.resolve_docx_xml_parts()
             part_roots: Dict[str, ET.Element] = {}
             for part in part_order:
-                p_bytes = _read_office_zip_member(zf_probe, part, budget, fp.name)
+                p_bytes = arc_probe.read_member(part)
                 _register_xml_namespaces(p_bytes)
                 part_roots[part] = ET.fromstring(p_bytes)
     except OfficeZipBombError as zb_exc:
         return {"ok": False, "path": str(fp), "error_code": "ERR_OFFICE_ZIP_BOMB", "error": str(zb_exc)}
+    except Exception as exc:
+        return {"ok": False, "path": str(fp), "error": f"Invalid `.docx` ZIP archive `{fp.name}`: {exc}"}
 
-    before_lines = _extract_docx_lines_from_bytes(raw_bytes)
+    before_lines = _extract_docx_lines_from_bytes(raw_bytes, fp.name)
     dirty_parts: set[str] = set()
     total_replaced = 0
 
@@ -2197,13 +1980,11 @@ def _compute_docx_patched_bytes(
                 total_replaced += 1
 
     out_buf = io.BytesIO()
-    copy_budget = [0]
     try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf_src, zipfile.ZipFile(
+        with SafeOoxmlArchive(raw_bytes, label=fp.name) as arc_src, zipfile.ZipFile(
             out_buf, "w", compression=zipfile.ZIP_DEFLATED
         ) as zf_dst:
-            _validate_office_zip_archive(zf_src, fp.name)
-            for info in zf_src.infolist():
+            for info in arc_src.infolist():
                 new_info = zipfile.ZipInfo(filename=info.filename, date_time=info.date_time)
                 new_info.compress_type = info.compress_type
                 new_info.external_attr = info.external_attr
@@ -2214,7 +1995,7 @@ def _compute_docx_patched_bytes(
                     xml_payload = ET.tostring(part_roots[info.filename], encoding="utf-8", xml_declaration=True)
                     zf_dst.writestr(new_info, xml_payload)
                 else:
-                    zf_dst.writestr(new_info, _read_office_zip_member(zf_src, info.filename, copy_budget, fp.name))
+                    zf_dst.writestr(new_info, arc_src.read_member(info.filename))
     except OfficeZipBombError as zb_exc:
         return {"ok": False, "path": str(fp), "error_code": "ERR_OFFICE_ZIP_BOMB", "error": str(zb_exc)}
 
@@ -2226,8 +2007,10 @@ def _compute_docx_patched_bytes(
         for dp in dirty_parts:
             ET.fromstring(zf_chk.read(dp))
 
-    after_lines = _extract_docx_lines_from_bytes(final_bytes)
-    diff_txt = make_compact_diff("\n".join(before_lines), "\n".join(after_lines), filename=fp.name, max_lines=24)
+    after_lines = _extract_docx_lines_from_bytes(final_bytes, fp.name)
+    before_text = "\n".join(before_lines)
+    after_text = "\n".join(after_lines)
+    diff_txt = make_compact_diff(before_text, after_text, filename=fp.name, max_lines=24)
     return {
         "ok": True,
         "final_bytes": final_bytes,
@@ -2237,28 +2020,32 @@ def _compute_docx_patched_bytes(
         "start_line": 1,
         "end_line": max(1, len(after_lines)),
         "diff_preview": diff_txt,
+        "_before_text": before_text,
+        "_after_text": after_text,
     }
 
 
-def edit_docx_text_stdlib(
+def _execute_guarded_office_mutation(
     path: Union[Path, str],
     edits: Any = None,
     *,
+    document_format: str,
+    mutator_fn: Callable[[Path, bytes, Sequence[Dict[str, Any]]], Dict[str, Any]],
     old_text: str = "",
     new_text: str = "",
     replace_all: bool = False,
     expected_sha256: str = "",
     guard: Optional[WorkspaceGuard] = None,
 ) -> Dict[str, Any]:
-    """Safely replace run-split text inside `.docx` paragraphs and tables using Python stdlib only."""
+    """Shared guarded transaction shell for binary Office documents (`.docx` / `.xlsx`)."""
     g = _default_guard(guard)
     r_info = heal_and_resolve_path(str(path), g, mode="write", must_exist=True, tool_name="edit_file")
     if not r_info["ok"]:
         return {k: (str(v) if isinstance(v, Path) else v) for k, v in r_info.items() if v is not None}
     fp: Path = r_info["path"]
-    fp, lnk_err_d = _resolve_authorized_link_target(fp, g, mode="write", tool_name="edit_file")
-    if lnk_err_d is not None:
-        return lnk_err_d
+    fp, lnk_err = _resolve_authorized_link_target(fp, g, mode="write", tool_name="edit_file")
+    if lnk_err is not None:
+        return lnk_err
 
     with get_file_lock(fp):
         pre_lk = _with_office_lock_code(check_office_or_os_file_lock(fp, for_write=True))
@@ -2285,13 +2072,15 @@ def edit_docx_text_stdlib(
 
         parsed = _coerce_edits_list(edits) if edits is not None else None
         chunk_list = parsed if parsed is not None else [{"old_text": old_text, "new_text": new_text, "replace_all": replace_all}]
-        calc = _compute_docx_patched_bytes(fp, orig_bytes, chunk_list)
+        calc = mutator_fn(fp, orig_bytes, chunk_list)
         if not calc.get("ok"):
             return calc
 
-        orig_doc_txt = "\n".join(_extract_docx_lines_from_bytes(orig_bytes))
-        cand_doc_txt = "\n".join(_extract_docx_lines_from_bytes(calc["final_bytes"]))
-        red_err = _check_redacted_placeholder_writeback(fp, orig_doc_txt, cand_doc_txt)
+        red_err = _check_redacted_placeholder_writeback(
+            fp,
+            str(calc.get("_before_text") or ""),
+            str(calc.get("_after_text") or ""),
+        )
         if red_err is not None:
             return red_err
 
@@ -2313,19 +2102,48 @@ def edit_docx_text_stdlib(
         out: Dict[str, Any] = {
             "ok": True,
             "path": str(fp),
-            "document_format": "docx",
+            "document_format": document_format,
             "strategy_used": calc["strategy_used"],
             "replaced_count": calc["replaced_count"],
             "applied_count": len(chunk_list),
-            "modified_xml_parts": calc.get("modified_xml_parts", []),
-            "sha256": cm["sha256"],
-            "sha256_prefix": cm["sha256_prefix"],
-            "undo_snapshot": cm.get("undo_snapshot"),
-            "diff_preview": calc.get("diff_preview", ""),
         }
+        if "modified_xml_parts" in calc:
+            out["modified_xml_parts"] = calc["modified_xml_parts"]
+        out.update(
+            {
+                "sha256": cm["sha256"],
+                "sha256_prefix": cm["sha256_prefix"],
+                "undo_snapshot": cm.get("undo_snapshot"),
+                "diff_preview": calc.get("diff_preview", ""),
+            }
+        )
         if r_info.get("healed_note"):
             out["healed_note"] = r_info["healed_note"]
         return out
+
+
+def edit_docx_text_stdlib(
+    path: Union[Path, str],
+    edits: Any = None,
+    *,
+    old_text: str = "",
+    new_text: str = "",
+    replace_all: bool = False,
+    expected_sha256: str = "",
+    guard: Optional[WorkspaceGuard] = None,
+) -> Dict[str, Any]:
+    """Safely replace run-split text inside `.docx` paragraphs and tables using Python stdlib only."""
+    return _execute_guarded_office_mutation(
+        path,
+        edits,
+        document_format="docx",
+        mutator_fn=_compute_docx_patched_bytes,
+        old_text=old_text,
+        new_text=new_text,
+        replace_all=replace_all,
+        expected_sha256=expected_sha256,
+        guard=guard,
+    )
 
 
 def _coerce_excel_cell_value(new_text: str) -> Any:
@@ -2392,8 +2210,8 @@ def _compute_xlsx_patched_bytes(
         return _build_legacy_office_error(fp, ".xls")
 
     try:
-        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf_x_chk:
-            _validate_office_zip_archive(zf_x_chk, fp.name)
+        with SafeOoxmlArchive(raw_bytes, label=fp.name):
+            pass
     except OfficeZipBombError as zb_exc:
         return {"ok": False, "path": str(fp), "error_code": "ERR_OFFICE_ZIP_BOMB", "error": str(zb_exc)}
     except Exception as z_exc:
@@ -2569,82 +2387,17 @@ def edit_xlsx_cells(
     guard: Optional[WorkspaceGuard] = None,
 ) -> Dict[str, Any]:
     """Safely update `.xlsx` cells by coordinate (`Sheet1!B4` / `B4`) or text match with `~$` lock guard and undo snapshot."""
-    g = _default_guard(guard)
-    r_info = heal_and_resolve_path(str(path), g, mode="write", must_exist=True, tool_name="edit_file")
-    if not r_info["ok"]:
-        return {k: (str(v) if isinstance(v, Path) else v) for k, v in r_info.items() if v is not None}
-    fp: Path = r_info["path"]
-    fp, lnk_err_x = _resolve_authorized_link_target(fp, g, mode="write", tool_name="edit_file")
-    if lnk_err_x is not None:
-        return lnk_err_x
-
-    with get_file_lock(fp):
-        pre_lk = _with_office_lock_code(check_office_or_os_file_lock(fp, for_write=True))
-        if pre_lk is not None:
-            return pre_lk
-        try:
-            orig_bytes = fp.read_bytes()
-        except OSError as exc:
-            lk_e = _with_office_lock_code(check_office_or_os_file_lock(fp, exc=exc, for_write=True))
-            if lk_e is not None:
-                return lk_e
-            return {"ok": False, "path": str(fp), "error": f"{type(exc).__name__}: {exc}"}
-
-        if expected_sha256:
-            sha_err = verify_expected_sha256(orig_bytes, expected_sha256)
-            if sha_err:
-                return {
-                    "ok": False,
-                    "error_code": "ERR_EXPECTED_SHA256_MISMATCH",
-                    "optimistic_lock_conflict": True,
-                    "path": str(fp),
-                    "error": sha_err,
-                }
-
-        parsed = _coerce_edits_list(edits) if edits is not None else None
-        chunk_list = parsed if parsed is not None else [{"old_text": old_text, "new_text": new_text, "replace_all": replace_all}]
-        calc = _compute_xlsx_patched_bytes(fp, orig_bytes, chunk_list)
-        if not calc.get("ok"):
-            return calc
-
-        red_err = _check_redacted_placeholder_writeback(
-            fp,
-            str(calc.get("_before_text") or ""),
-            str(calc.get("_after_text") or ""),
-        )
-        if red_err is not None:
-            return red_err
-
-        cm = _call_with_ws_roots(
-            atomic_validate_and_replace,
-            fp,
-            calc["final_bytes"],
-            guard=g,
-            target_path=fp,
-            enforce_syntax=False,
-            save_snapshot=True,
-            workspace_root=_matching_ws_root(fp, g),
-        )
-        if not cm.get("ok"):
-            if cm.get("file_locked_by_external_app"):
-                return _with_office_lock_code(cm) or cm
-            return {"ok": False, "path": str(fp), **cm}
-
-        out: Dict[str, Any] = {
-            "ok": True,
-            "path": str(fp),
-            "document_format": "xlsx",
-            "strategy_used": calc["strategy_used"],
-            "replaced_count": calc["replaced_count"],
-            "applied_count": len(chunk_list),
-            "sha256": cm["sha256"],
-            "sha256_prefix": cm["sha256_prefix"],
-            "undo_snapshot": cm.get("undo_snapshot"),
-            "diff_preview": calc.get("diff_preview", ""),
-        }
-        if r_info.get("healed_note"):
-            out["healed_note"] = r_info["healed_note"]
-        return out
+    return _execute_guarded_office_mutation(
+        path,
+        edits,
+        document_format="xlsx",
+        mutator_fn=_compute_xlsx_patched_bytes,
+        old_text=old_text,
+        new_text=new_text,
+        replace_all=replace_all,
+        expected_sha256=expected_sha256,
+        guard=guard,
+    )
 
 
 def _coerce_edits_list(edits: Any) -> Optional[List[Dict[str, Any]]]:

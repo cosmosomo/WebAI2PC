@@ -1087,95 +1087,10 @@ def _is_python_executable_pid(pid: int) -> bool:
 
 
 def _read_process_cmdline(pid: int) -> str:
-    """Read command line of `pid` using pure stdlib (`NtQueryInformationProcess(60)` / `/proc/<pid>/cmdline`)."""
-    if pid <= 0:
-        return ""
-    if sys.platform == "win32":
-        try:
-            from ctypes import wintypes
+    """Read command line of `pid` using pure stdlib (`core.os_proc_inspect.get_process_cmdline`)."""
+    from cosmos_mcp.core.os_proc_inspect import get_process_cmdline
 
-            class _UNICODE_STRING(ctypes.Structure):
-                _fields_ = [
-                    ("Length", wintypes.USHORT),
-                    ("MaximumLength", wintypes.USHORT),
-                    ("Buffer", wintypes.LPWSTR),
-                ]
-
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            ntdll = ctypes.WinDLL("ntdll")
-            kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-            kernel32.OpenProcess.restype = wintypes.HANDLE
-            kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
-            kernel32.CloseHandle.restype = wintypes.BOOL
-            ntdll.NtQueryInformationProcess.argtypes = [
-                wintypes.HANDLE,
-                wintypes.ULONG,
-                ctypes.c_void_p,
-                wintypes.ULONG,
-                ctypes.POINTER(wintypes.ULONG),
-            ]
-            ntdll.NtQueryInformationProcess.restype = ctypes.c_long
-
-            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000, ProcessCommandLineInformation = 60
-            h_proc = kernel32.OpenProcess(0x1000, False, int(pid))
-            if h_proc:
-                try:
-                    ret_len = wintypes.ULONG(0)
-                    ntdll.NtQueryInformationProcess(h_proc, 60, None, 0, ctypes.byref(ret_len))
-                    alloc_sz = max(int(ret_len.value) + 64, 4096)
-                    buf = ctypes.create_string_buffer(alloc_sz)
-                    status = int(ntdll.NtQueryInformationProcess(h_proc, 60, buf, alloc_sz, ctypes.byref(ret_len)))
-                    if status == 0:
-                        ustr = _UNICODE_STRING.from_buffer_copy(buf)
-                        if ustr.Buffer and ustr.Length > 0:
-                            char_cnt = int(ustr.Length) // ctypes.sizeof(ctypes.c_wchar)
-                            addr = ctypes.cast(ustr.Buffer, ctypes.c_void_p).value
-                            if addr:
-                                return ctypes.wstring_at(addr, char_cnt)
-                finally:
-                    kernel32.CloseHandle(h_proc)
-        except Exception:
-            pass
-        pwsh = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
-        if pwsh:
-            with contextlib.suppress(Exception):
-                r_ps = subprocess.run(
-                    [
-                        pwsh,
-                        "-NoProfile",
-                        "-NonInteractive",
-                        "-Command",
-                        f"(Get-CimInstance Win32_Process -Filter 'ProcessId={int(pid)}').CommandLine",
-                    ],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=3.0,
-                    creationflags=CREATE_NO_WINDOW,
-                )
-                if r_ps.returncode == 0 and r_ps.stdout:
-                    return r_ps.stdout.strip()
-        return ""
-
-    cmdline_p = Path(f"/proc/{int(pid)}/cmdline")
-    if cmdline_p.is_file():
-        with contextlib.suppress(OSError):
-            raw_b = cmdline_p.read_bytes()
-            if raw_b:
-                return raw_b.replace(b"\x00", b" ").decode("utf-8", errors="replace").strip()
-    with contextlib.suppress(Exception):
-        r_px = subprocess.run(
-            ["ps", "-p", str(int(pid)), "-o", "args="],
-            stdin=subprocess.DEVNULL,
-            capture_output=True,
-            text=True,
-            timeout=2.0,
-        )
-        if r_px.returncode == 0:
-            return (r_px.stdout or "").strip()
-    return ""
+    return get_process_cmdline(pid)
 
 
 def _pid_cmdline_contains_cosmos_mcp(pid: int) -> bool:
@@ -2130,26 +2045,7 @@ class StandaloneSupervisorLoop:
             self._cf_quick_supervisor = value
 
     def _init_supervisor_logger(self) -> tuple[logging.Logger, RotatingFileHandler]:
-        class _WinSafeSupHandler(RotatingFileHandler):
-            def doRollover(self) -> None:
-                try:
-                    super().doRollover()
-                except OSError:
-                    pass
-
-            def emit(self, record: logging.LogRecord) -> None:
-                try:
-                    super().emit(record)
-                except OSError:
-                    pass
-                finally:
-                    if self.stream is not None:
-                        try:
-                            self.stream.flush()
-                            self.stream.close()
-                        except Exception:
-                            pass
-                        self.stream = None
+        from cosmos_mcp.core.os_proc_inspect import WinSafeRotatingFileHandler
 
         logs_dir = self.state_root / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
@@ -2157,7 +2053,7 @@ class StandaloneSupervisorLoop:
         lgr = logging.getLogger(f"cosmos_mcp.supervisor.{self.prefix}.{os.getpid()}.{id(self)}")
         lgr.setLevel(logging.INFO)
         lgr.propagate = False
-        fh = _WinSafeSupHandler(
+        fh = WinSafeRotatingFileHandler(
             str(sup_log),
             maxBytes=5 * 1024 * 1024,
             backupCount=3,

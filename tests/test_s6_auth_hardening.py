@@ -30,6 +30,7 @@ from typing import Any, Dict, Optional, Tuple
 from urllib.parse import parse_qs, urlsplit
 
 import httpx
+import pytest
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src"
@@ -550,6 +551,7 @@ def test_s6_full_production_asgi_auth_hardening_and_studio_revocation(tmp_path: 
             assert sibling_ok.status_code == 200
 
 
+@pytest.mark.browser
 def test_s6_headless_consent_csp_toggle_and_studio_per_client_kick_dom(tmp_path: Path) -> None:
     st_dir = tmp_path / "s6_dom_state"
     ws_dir = tmp_path / "s6_dom_ws"

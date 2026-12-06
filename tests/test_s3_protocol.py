@@ -146,18 +146,43 @@ def test_config_and_contracts_stdlib_source_of_truth(tmp_path: Path) -> None:
     assert MIXED_TOOL_READONLY_ACTIONS["undo_or_trash"] == ("list",)
     assert MIXED_TOOL_READONLY_ACTIONS["bg_command"] == ("status", "list", "check_update")
 
-    # Verify pure-stdlib imports in core/contracts.py and core/config.py
-    stdlib_names = set(sys.stdlib_module_names) | {"__future__", "cosmos_mcp"}
-    for rel in ("src/cosmos_mcp/core/contracts.py", "src/cosmos_mcp/core/config.py"):
-        tree = ast.parse((REPO_ROOT / rel).read_text(encoding="utf-8"), filename=rel)
-        for node in ast.walk(tree):
+    # Verify dynamic pure-stdlib top-level imports & POSIX/0x08000000 compatibility across ALL `src/cosmos_mcp/core/*.py`
+    sys.path.insert(0, str(REPO_ROOT / "scripts"))
+    from ci_preflight import check_python_source_compat
+
+    def _iter_top_scope_nodes(node: ast.AST):
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                for dec in child.decorator_list:
+                    yield dec
+                    yield from _iter_top_scope_nodes(dec)
+                continue
+            yield child
+            yield from _iter_top_scope_nodes(child)
+
+    stdlib_names = set(sys.stdlib_module_names) | {"__future__", "tomllib", "msvcrt", "fcntl", "winreg"}
+    core_py_files = sorted((REPO_ROOT / "src" / "cosmos_mcp" / "core").glob("*.py"))
+    assert len(core_py_files) >= 20, f"Expected >=20 modules under src/cosmos_mcp/core/, found {len(core_py_files)}"
+    for py_path in core_py_files:
+        rel = py_path.relative_to(REPO_ROOT).as_posix()
+        src = py_path.read_text(encoding="utf-8")
+        compat_issues = check_python_source_compat(src, rel)
+        assert not compat_issues, f"POSIX/Win32 source compat issues in {rel}: {compat_issues}"
+        tree = ast.parse(src, filename=rel)
+        for node in _iter_top_scope_nodes(tree):
             if isinstance(node, ast.Import):
                 for al in node.names:
                     top = al.name.split(".")[0]
-                    assert top in stdlib_names, f"Non-stdlib import `{al.name}` in {rel}"
-            elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    if top == "cosmos_mcp":
+                        assert al.name.startswith("cosmos_mcp.core"), f"Forbidden layer import `{al.name}` in {rel}"
+                    else:
+                        assert top in stdlib_names, f"Non-stdlib top-level import `{al.name}` in {rel}"
+            elif isinstance(node, ast.ImportFrom) and (node.level or 0) == 0 and node.module:
                 top = node.module.split(".")[0]
-                assert top in stdlib_names, f"Non-stdlib import `{node.module}` in {rel}"
+                if top == "cosmos_mcp":
+                    assert node.module.startswith("cosmos_mcp.core"), f"Forbidden layer import `{node.module}` in {rel}"
+                else:
+                    assert top in stdlib_names, f"Non-stdlib top-level import `{node.module}` in {rel}"
 
     # Verify default_user_state_dir smooth migration (%LOCALAPPDATA%\CosmosMCP / ~/.cosmos-mcp vs legacy config.json)
     win_local = tmp_path / "win_appdata"

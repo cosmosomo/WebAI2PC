@@ -462,6 +462,7 @@ def test_studio_session_lock_api_auth_csrf_mint_preset_and_toast(tmp_path: Path)
         assert err_read_out is True and res_read_out["error_code"] == "ERR_SESSION_DIRECTORY_LOCKED"
 
 
+@pytest.mark.browser
 @pytest.mark.skipif(
     not find_system_chromium_binary(),
     reason="Headless Chromium/Edge binary not available on this runner",

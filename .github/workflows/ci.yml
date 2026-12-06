@@ -88,7 +88,7 @@ jobs:
 
       - name: Run backend & contract test suite (Windows / Python 3.11)
         if: runner.os == 'Windows' && matrix.python-version != '3.12'
-        run: python -B -m pytest -p no:cacheprovider -ra -v --ignore=tests/test_studio_ui_hygiene.py -k "not headless and not login_window and not studio_ui_accordion and not workers_dev_synchronous_gemini_open and not chatgpt_assist_connect_copy and not settings_auth_pane_live_controls and not fix6_fix7_fix8_ui and not card1_bidirectional_switch and not consent_html_anti_double_click and not test_10_browser_singleton_lock_cleanup and not test_11_browser_subresource_ssrf" tests/
+        run: python -B -m pytest -p no:cacheprovider -ra -v -m "not browser" tests/
 
       - name: Run full test suite (POSIX / Python 3.12)
         if: runner.os != 'Windows' && matrix.python-version == '3.12'
@@ -96,7 +96,7 @@ jobs:
 
       - name: Run backend & contract test suite (POSIX / Python 3.11)
         if: runner.os != 'Windows' && matrix.python-version != '3.12'
-        run: python -B -m pytest -p no:cacheprovider -ra -v --ignore=tests/test_studio_ui_hygiene.py -k "not headless and not login_window and not studio_ui_accordion and not workers_dev_synchronous_gemini_open and not chatgpt_assist_connect_copy and not settings_auth_pane_live_controls and not fix6_fix7_fix8_ui and not card1_bidirectional_switch and not consent_html_anti_double_click and not test_10_browser_singleton_lock_cleanup and not test_11_browser_subresource_ssrf" tests/
+        run: python -B -m pytest -p no:cacheprovider -ra -v -m "not browser" tests/
 
   ci-gate:
     name: CI Gate

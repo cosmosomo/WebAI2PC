@@ -1155,7 +1155,6 @@ def _mount_l1_capabilities(
     def _live_policy_snapshot() -> Dict[str, Any]:
         policy.refresh()
         active_specs = dispatcher.active_tool_specs()
-        skills_snap = _collect_skills_snapshot(policy)
         raw_p = mcp_port() if callable(mcp_port) else mcp_port
         try:
             eff_port = int(raw_p or 0)
@@ -1203,13 +1202,18 @@ def _mount_l1_capabilities(
             "active_tool_count": len(active_specs),
             "exposed_tools": [sp.base_name for sp in active_specs],
             "version": PRODUCT_VERSION,
-            **skills_snap,
         }
+
+    def _live_status_policy_snapshot() -> Dict[str, Any]:
+        snap = _live_policy_snapshot()
+        snap.update(_collect_skills_snapshot(policy))
+        return snap
 
     core_specs, core_hooks = ct_mod.build_core_tools(
         guard=guard,
         proc_mgr=proc_mgr,
         policy_getter=_live_policy_snapshot,
+        status_policy_getter=_live_status_policy_snapshot,
     )
     dispatcher.register_tools(core_specs)
     for hk in core_hooks:
@@ -1302,20 +1306,7 @@ def _mount_l1_capabilities(
             dispatcher.register_pack(pk)
 
 
-class _WinSafeRotatingFileHandler(RotatingFileHandler):
-    """RotatingFileHandler that releases its OS file descriptor after each write to avoid WinError 32 locks."""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            super().emit(record)
-        finally:
-            if self.stream is not None:
-                try:
-                    self.stream.flush()
-                    self.stream.close()
-                except Exception:
-                    pass
-                self.stream = None
+from cosmos_mcp.core.os_proc_inspect import WinSafeRotatingFileHandler as _WinSafeRotatingFileHandler  # noqa: E402
 
 
 def _configure_server_file_logging(

@@ -51,6 +51,12 @@ from cosmos_mcp.core.guard import (
     normalize_tier,
     strip_file_uri,
 )
+from cosmos_mcp.core.os_proc_inspect import (
+    get_process_cmdline,
+    get_process_cwd,
+    get_process_exe_path,
+    snapshot_win32_parent_pids,
+)
 from cosmos_mcp.core.proc import (
     DEFAULT_PROCESS_MANAGER,
     ProcessManager,
@@ -839,34 +845,7 @@ def _expand_win32_long_path(p: str) -> str:
 
 
 def _query_process_full_path_win32(pid: int) -> str:
-    if sys.platform != "win32" or int(pid or 0) <= 0:
-        return ""
-    import ctypes
-    from ctypes import wintypes
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-    k32.OpenProcess.restype = wintypes.HANDLE
-    k32.QueryFullProcessImageNameW.argtypes = [
-        wintypes.HANDLE,
-        wintypes.DWORD,
-        wintypes.LPWSTR,
-        ctypes.POINTER(wintypes.DWORD),
-    ]
-    k32.QueryFullProcessImageNameW.restype = wintypes.BOOL
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    hproc = k32.OpenProcess(0x1000, False, int(pid))
-    if not hproc:
-        return ""
-    try:
-        pbuf = ctypes.create_unicode_buffer(2048)
-        sz = wintypes.DWORD(2048)
-        if k32.QueryFullProcessImageNameW(hproc, 0, pbuf, ctypes.byref(sz)):
-            return str(pbuf.value or "")
-        return ""
-    finally:
-        k32.CloseHandle(hproc)
+    return get_process_exe_path(pid) if sys.platform == "win32" else ""
 
 
 def _query_process_name_win32(pid: int) -> str:
@@ -874,248 +853,31 @@ def _query_process_name_win32(pid: int) -> str:
     return os.path.basename(full_p) if full_p else ""
 
 
-def _query_process_peb_cwd_and_cmdline_win32(pid: int) -> Tuple[str, str]:
-    """Read target 64-bit process PEB `ProcessParameters.CurrentDirectory` & `CommandLine` via `ntdll`."""
-    if sys.platform != "win32" or int(pid or 0) <= 4:
-        return "", ""
-    try:
-        import ctypes
-        from ctypes import wintypes
-
-        if ctypes.sizeof(ctypes.c_void_p) != 8:
-            return "", ""
-
-        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-        ntdll = ctypes.WinDLL("ntdll", use_last_error=True)
-        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
-        k32.OpenProcess.restype = wintypes.HANDLE
-        k32.CloseHandle.argtypes = [wintypes.HANDLE]
-        k32.CloseHandle.restype = wintypes.BOOL
-        k32.IsWow64Process.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.BOOL)]
-        k32.IsWow64Process.restype = wintypes.BOOL
-        k32.ReadProcessMemory.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_size_t,
-            ctypes.POINTER(ctypes.c_size_t),
-        ]
-        k32.ReadProcessMemory.restype = wintypes.BOOL
-        ntdll.NtQueryInformationProcess.argtypes = [
-            wintypes.HANDLE,
-            ctypes.c_int,
-            ctypes.c_void_p,
-            wintypes.ULONG,
-            ctypes.POINTER(wintypes.ULONG),
-        ]
-        ntdll.NtQueryInformationProcess.restype = ctypes.c_long
-
-        class _PROCESS_BASIC_INFORMATION(ctypes.Structure):
-            _fields_ = [
-                ("Reserved1", ctypes.c_void_p),
-                ("PebBaseAddress", ctypes.c_void_p),
-                ("Reserved2", ctypes.c_void_p * 2),
-                ("UniqueProcessId", ctypes.c_void_p),
-                ("Reserved3", ctypes.c_void_p),
-            ]
-
-        class _UNICODE_STRING(ctypes.Structure):
-            _fields_ = [
-                ("Length", wintypes.USHORT),
-                ("MaximumLength", wintypes.USHORT),
-                ("Buffer", ctypes.c_void_p),
-            ]
-
-        hproc = k32.OpenProcess(0x0410, False, int(pid))  # PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
-        if not hproc:
-            return "", ""
-        try:
-            wow64 = wintypes.BOOL(0)
-            if k32.IsWow64Process(hproc, ctypes.byref(wow64)) and wow64.value:
-                return "", ""
-            pbi = _PROCESS_BASIC_INFORMATION()
-            rlen = wintypes.ULONG(0)
-            if (
-                ntdll.NtQueryInformationProcess(
-                    hproc, 0, ctypes.byref(pbi), ctypes.sizeof(pbi), ctypes.byref(rlen)
-                )
-                != 0
-                or not pbi.PebBaseAddress
-            ):
-                return "", ""
-            params_ptr = ctypes.c_void_p(0)
-            nread = ctypes.c_size_t(0)
-            if not k32.ReadProcessMemory(
-                hproc,
-                ctypes.c_void_p(int(pbi.PebBaseAddress) + 0x20),
-                ctypes.byref(params_ptr),
-                ctypes.sizeof(params_ptr),
-                ctypes.byref(nread),
-            ) or not params_ptr.value:
-                return "", ""
-
-            flags = wintypes.ULONG(0)
-            k32.ReadProcessMemory(
-                hproc,
-                ctypes.c_void_p(int(params_ptr.value) + 0x08),
-                ctypes.byref(flags),
-                ctypes.sizeof(flags),
-                ctypes.byref(nread),
-            )
-
-            def _read_ustr(offset: int) -> str:
-                us = _UNICODE_STRING()
-                if not k32.ReadProcessMemory(
-                    hproc,
-                    ctypes.c_void_p(int(params_ptr.value) + offset),
-                    ctypes.byref(us),
-                    ctypes.sizeof(us),
-                    ctypes.byref(nread),
-                ):
-                    return ""
-                if not us.Length or not us.Buffer or us.Length > 65534:
-                    return ""
-                buf_addr = int(us.Buffer) if (int(flags.value) & 0x01) else (int(params_ptr.value) + int(us.Buffer))
-                raw_buf = ctypes.create_string_buffer(int(us.Length))
-                if not k32.ReadProcessMemory(
-                    hproc,
-                    ctypes.c_void_p(buf_addr),
-                    raw_buf,
-                    int(us.Length),
-                    ctypes.byref(nread),
-                ):
-                    return ""
-                return raw_buf.raw.decode("utf-16-le", errors="replace").strip("\x00").strip()
-
-            return _read_ustr(0x38), _read_ustr(0x70)
-        finally:
-            k32.CloseHandle(hproc)
-    except Exception:
-        return "", ""
-
-
 def _snapshot_win32_parent_pids() -> Dict[int, int]:
     """Return `{pid: parent_pid}` across Win32 processes via `CreateToolhelp32Snapshot` (zero subprocess)."""
-    if sys.platform != "win32":
-        return {}
-    import ctypes
-    from ctypes import wintypes
-
-    class _PROCESSENTRY32W(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.c_size_t),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", wintypes.LONG),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
-    k32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    k32.CloseHandle.argtypes = [wintypes.HANDLE]
-    k32.CloseHandle.restype = wintypes.BOOL
-    snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
-    invalid_h = wintypes.HANDLE(-1).value
-    if not snap or snap == invalid_h:
-        return {}
-    out: Dict[int, int] = {}
-    try:
-        pe = _PROCESSENTRY32W()
-        pe.dwSize = ctypes.sizeof(_PROCESSENTRY32W)
-        if k32.Process32FirstW(snap, ctypes.byref(pe)):
-            while True:
-                out[int(pe.th32ProcessID)] = int(pe.th32ParentProcessID)
-                if not k32.Process32NextW(snap, ctypes.byref(pe)):
-                    break
-    finally:
-        k32.CloseHandle(snap)
-    return out
+    return snapshot_win32_parent_pids()
 
 
 def _prefetch_process_cmdlines_win32(pids: Iterable[int]) -> None:
-    """Populate PEB `(cwd, cmdline)` fast-path cache first, falling back to batched WMI only when needed."""
+    """Populate 15s cmdline cache in microseconds via `0x1000` + `ProcessCommandLineInformation(60)`."""
     if sys.platform != "win32":
         return
     now = time.monotonic()
-    missing_peb: List[int] = []
+    missing: List[int] = []
     with _CMDLINE_CACHE_LOCK:
         for raw_p in pids:
             p = int(raw_p or 0)
             if p <= 4:
                 continue
             cached = _CMDLINE_CACHE.get((p, ""))
-            cwd_cached = _PROC_CWD_CACHE.get(p)
-            if not cached or (now - cached[0]) >= 15.0 or not cwd_cached or (now - cwd_cached[0]) >= 15.0:
-                if p not in missing_peb:
-                    missing_peb.append(p)
-    if not missing_peb:
-        return
-
-    still_missing_wmi: List[int] = []
-    for p in missing_peb:
-        ctok = get_process_create_token(p)
-        peb_cwd, peb_cmd = _query_process_peb_cwd_and_cmdline_win32(p)
-        ts_peb = time.monotonic()
-        with _CMDLINE_CACHE_LOCK:
-            if peb_cwd:
-                _PROC_CWD_CACHE[p] = (ts_peb, ctok, peb_cwd)
-            if peb_cmd:
-                _CMDLINE_CACHE[(p, "")] = (ts_peb, peb_cmd)
-        if not peb_cmd:
-            exe_p = _query_process_full_path_win32(p)
-            exe_low = os.path.normcase(exe_p)
-            if not exe_low.startswith(r"c:\windows\system32\\"):
-                still_missing_wmi.append(p)
-            else:
-                with _CMDLINE_CACHE_LOCK:
-                    _CMDLINE_CACHE[(p, "")] = (ts_peb, "")
-
-    if not still_missing_wmi:
-        return
-    pwsh = shutil.which("powershell.exe") or shutil.which("pwsh.exe")
-    if not pwsh:
-        return
-    for idx in range(0, len(still_missing_wmi), 40):
-        chunk = still_missing_wmi[idx : idx + 40]
-        or_clause = " OR ".join(f"ProcessId={p}" for p in chunk)
-        ps_script = (
-            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; "
-            f"$ items = @(Get-CimInstance Win32_Process -Filter '{or_clause}' -ErrorAction SilentlyContinue | "
-            "ForEach-Object { @{ p = [int]$_.ProcessId; c = [string]$_.CommandLine } }); "
-            "[Console]::Out.Write(($items | ConvertTo-Json -Compress))".replace("$ items", "$items")
-        )
-        enc = base64.b64encode(ps_script.encode("utf-16le")).decode("ascii")
-        fetched: Dict[int, str] = {}
-        with contextlib.suppress(Exception):
-            r = subprocess.run(
-                [pwsh, "-NoProfile", "-NonInteractive", "-EncodedCommand", enc],
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                timeout=4.5,
-                creationflags=win32_no_window_flags(),
-            )
-            raw_out = (r.stdout or "").strip()
-            if raw_out:
-                parsed = json.loads(raw_out)
-                if isinstance(parsed, dict):
-                    parsed = [parsed]
-                if isinstance(parsed, list):
-                    for row in parsed:
-                        if isinstance(row, dict) and row.get("p"):
-                            fetched[int(row["p"])] = str(row.get("c") or "").strip()
+            if not cached or (now - cached[0]) >= 15.0:
+                if p not in missing:
+                    missing.append(p)
+    for p in missing:
+        cmd_val = get_process_cmdline(p)
         ts_done = time.monotonic()
         with _CMDLINE_CACHE_LOCK:
-            for p in chunk:
-                _CMDLINE_CACHE[(p, "")] = (ts_done, fetched.get(p, ""))
+            _CMDLINE_CACHE[(p, "")] = (ts_done, cmd_val)
 
 
 def _query_process_cwd_win32(pid: int) -> str:
@@ -1128,30 +890,29 @@ def _query_process_cwd_win32(pid: int) -> str:
         cached = _PROC_CWD_CACHE.get(p)
         if cached and (now - cached[0]) < 15.0 and cached[1] == ctok:
             return cached[2]
-    peb_cwd, peb_cmd = _query_process_peb_cwd_and_cmdline_win32(p)
+    peb_cwd = get_process_cwd(p)
     ts_done = time.monotonic()
     with _CMDLINE_CACHE_LOCK:
         _PROC_CWD_CACHE[p] = (ts_done, ctok, peb_cwd)
-        if peb_cmd:
-            _CMDLINE_CACHE[(p, "")] = (ts_done, peb_cmd)
     return peb_cwd
 
 
 def _query_process_cmdline_win32(pid: int, exe_hint: str = "") -> str:
     _ = exe_hint
-    if sys.platform != "win32" or int(pid or 0) <= 0:
+    if sys.platform != "win32" or int(pid or 0) <= 4:
         return ""
-    key = (int(pid), "")
+    p = int(pid)
+    key = (p, "")
     now = time.monotonic()
     with _CMDLINE_CACHE_LOCK:
         cached = _CMDLINE_CACHE.get(key)
         if cached and (now - cached[0]) < 15.0:
             return cached[1]
-    _prefetch_process_cmdlines_win32([int(pid)])
+    cmd_val = get_process_cmdline(p)
+    ts_done = time.monotonic()
     with _CMDLINE_CACHE_LOCK:
-        cached2 = _CMDLINE_CACHE.get(key)
-        return cached2[1] if cached2 else ""
-
+        _CMDLINE_CACHE[key] = (ts_done, cmd_val)
+    return cmd_val
 
 def _split_win32_cmdline_tokens(cmdline: str) -> List[str]:
     s = (cmdline or "").strip()
@@ -3875,6 +3636,14 @@ class CuaWindowPackPlugin:
             doc["effective_delivery_mode"] = "background_zero_focus"
             return doc
 
+        def _done(
+            doc: Dict[str, Any],
+            target_h: int = 0,
+            settle_ms: int = 0,
+            image_payload: Optional[Tuple[str, str]] = None,
+        ) -> Tuple[Dict[str, Any], int, int, Optional[Tuple[str, str]]]:
+            return doc, target_h, settle_ms, image_payload
+
         enforce_l3_fence = bool(short_tier == "L3" or restrict_l3)
         seed_pids: Set[int] = set()
         ppid_map: Dict[int, int] = {}
@@ -3916,208 +3685,208 @@ class CuaWindowPackPlugin:
         eff_x: Optional[int] = int(x) if x is not None and int(x) >= 0 else None
         eff_y: Optional[int] = int(y) if y is not None and int(y) >= 0 else None
 
-        # 1. `list_windows` (with full L3 window fence!)
-        if act == "list_windows":
-            if enforce_l3_fence and int(hwnd or 0) > 0:
-                _, h_pid = _read_hwnd_class_and_pid(int(hwnd))
-                if not _win_ok_l3(int(hwnd), h_pid):
-                    return _attach_zero_focus_proof(
+        def _dispatch_zero_focus_action() -> Tuple[Dict[str, Any], int, int, Optional[Tuple[str, str]]]:
+            # 1. `list_windows` (with full L3 window fence!)
+            if act == "list_windows":
+                if enforce_l3_fence and int(hwnd or 0) > 0:
+                    _, h_pid = _read_hwnd_class_and_pid(int(hwnd))
+                    if not _win_ok_l3(int(hwnd), h_pid):
+                        return _done(
+                            self._build_l3_scope_block_dict(
+                                action="list_windows",
+                                target_hwnd=int(hwnd),
+                                owner_pid=h_pid,
+                                short_tier=short_tier,
+                                workspace_roots=ws_roots,
+                                prefix=eff_prefix,
+                            )
+                        )
+                if enforce_l3_fence and int(pid or 0) > 0 and not _pid_ok_l3(int(pid)):
+                    return _done(
                         self._build_l3_scope_block_dict(
                             action="list_windows",
-                            target_hwnd=int(hwnd),
-                            owner_pid=h_pid,
+                            target_hwnd=int(hwnd or 0),
+                            owner_pid=int(pid),
                             short_tier=short_tier,
                             workspace_roots=ws_roots,
                             prefix=eff_prefix,
                         )
                     )
-            if enforce_l3_fence and int(pid or 0) > 0 and not _pid_ok_l3(int(pid)):
-                return _attach_zero_focus_proof(
-                    self._build_l3_scope_block_dict(
-                        action="list_windows",
-                        target_hwnd=int(hwnd or 0),
-                        owner_pid=int(pid),
-                        short_tier=short_tier,
-                        workspace_roots=ws_roots,
-                        prefix=eff_prefix,
-                    )
+
+                raw_wins = _enum_windows_zero_focus(
+                    on_screen_only=bool(on_screen_only),
+                    include_minimized=bool(include_minimized),
+                    pid_filter=int(pid or 0),
+                    title_query=title_query or "",
                 )
+                if int(hwnd or 0) > 0:
+                    raw_wins = [w for w in raw_wins if int(w["hwnd"]) == int(hwnd)]
 
-            raw_wins = _enum_windows_zero_focus(
-                on_screen_only=bool(on_screen_only),
-                include_minimized=bool(include_minimized),
-                pid_filter=int(pid or 0),
-                title_query=title_query or "",
-            )
-            if int(hwnd or 0) > 0:
-                raw_wins = [w for w in raw_wins if int(w["hwnd"]) == int(hwnd)]
-
-            if enforce_l3_fence:
-                if ws_roots:
-                    cand_pids = [int(w["pid"]) for w in raw_wins if int(w["pid"]) not in seed_pids]
-                    if cand_pids:
-                        _prefetch_process_cmdlines_win32(cand_pids)
-                kept_wins: List[Dict[str, Any]] = []
-                blocked_first: Optional[Dict[str, Any]] = None
-                filtered_ext = 0
-                for w in raw_wins:
-                    if _win_ok_l3(int(w["hwnd"]), int(w["pid"])):
-                        kept_wins.append(w)
-                    else:
-                        filtered_ext += 1
-                        if blocked_first is None:
-                            blocked_first = w
-                has_explicit_target = bool((title_query or "").strip() or int(hwnd or 0) > 0 or int(pid or 0) > 0)
-                if not kept_wins and blocked_first is not None and has_explicit_target:
-                    return _attach_zero_focus_proof(
-                        self._build_l3_scope_block_dict(
-                            action="list_windows",
-                            target_hwnd=int(blocked_first["hwnd"]),
-                            owner_pid=int(blocked_first["pid"]),
-                            short_tier=short_tier,
-                            workspace_roots=ws_roots,
-                            prefix=eff_prefix,
+                if enforce_l3_fence:
+                    if ws_roots:
+                        cand_pids = [int(w["pid"]) for w in raw_wins if int(w["pid"]) not in seed_pids]
+                        if cand_pids:
+                            _prefetch_process_cmdlines_win32(cand_pids)
+                    kept_wins: List[Dict[str, Any]] = []
+                    blocked_first: Optional[Dict[str, Any]] = None
+                    filtered_ext = 0
+                    for w in raw_wins:
+                        if _win_ok_l3(int(w["hwnd"]), int(w["pid"])):
+                            kept_wins.append(w)
+                        else:
+                            filtered_ext += 1
+                            if blocked_first is None:
+                                blocked_first = w
+                    has_explicit_target = bool((title_query or "").strip() or int(hwnd or 0) > 0 or int(pid or 0) > 0)
+                    if not kept_wins and blocked_first is not None and has_explicit_target:
+                        return _done(
+                            self._build_l3_scope_block_dict(
+                                action="list_windows",
+                                target_hwnd=int(blocked_first["hwnd"]),
+                                owner_pid=int(blocked_first["pid"]),
+                                short_tier=short_tier,
+                                workspace_roots=ws_roots,
+                                prefix=eff_prefix,
+                            )
                         )
+                    return _done(
+                        {
+                            "ok": True,
+                            "pack": "cua",
+                            "action": "list_windows",
+                            "permission_tier": short_tier,
+                            "l3_window_fence": True,
+                            "external_windows_filtered": filtered_ext,
+                            "window_count": len(kept_wins),
+                            "windows": kept_wins[:120],
+                        }
                     )
-                return _attach_zero_focus_proof(
+
+                return _done(
                     {
                         "ok": True,
                         "pack": "cua",
                         "action": "list_windows",
                         "permission_tier": short_tier,
-                        "l3_window_fence": True,
-                        "external_windows_filtered": filtered_ext,
-                        "window_count": len(kept_wins),
-                        "windows": kept_wins[:120],
+                        "window_count": len(raw_wins),
+                        "windows": raw_wins[:120],
                     }
                 )
 
-            return _attach_zero_focus_proof(
-                {
-                    "ok": True,
-                    "pack": "cua",
-                    "action": "list_windows",
-                    "permission_tier": short_tier,
-                    "window_count": len(raw_wins),
-                    "windows": raw_wins[:120],
-                }
+            # 2. Resolve target HWND (forbidding full-desktop HWND 0 capture)
+            u32 = ctypes.WinDLL("user32", use_last_error=True)
+            u32.GetDesktopWindow.argtypes = []
+            u32.GetDesktopWindow.restype = wintypes.HWND
+            desktop_hwnd = int(u32.GetDesktopWindow() or 0)
+
+            eff_hwnd, err_h = _resolve_target_hwnd(
+                hwnd,
+                pid,
+                title_query,
+                prefer_authorized_fn=_pid_ok_l3 if enforce_l3_fence else None,
             )
+            if err_h or eff_hwnd <= 0:
+                if enforce_l3_fence and int(hwnd or 0) == 0 and int(pid or 0) == 0 and not (title_query or "").strip():
+                    return _done(
+                        {
+                            "ok": False,
+                            "pack": "cua",
+                            "action": act,
+                            "blocked_by_guardrail": True,
+                            "blocked_by_l3_window_scope": True,
+                            "error_code": ERR_L3_WINDOW_SCOPE_BLOCKED,
+                            "error": f"[LOCALPC L3 WINDOW SCOPE BLOCKED]: Full-desktop `{act}` without a workspace window `hwnd` is prohibited in L3.",
+                        }
+                    )
+                return _done({"ok": False, "pack": "cua", "action": act, "error": err_h or "Target window not found."})
 
-        # 2. Resolve target HWND (forbidding full-desktop HWND 0 capture)
-        u32 = ctypes.WinDLL("user32", use_last_error=True)
-        u32.GetDesktopWindow.argtypes = []
-        u32.GetDesktopWindow.restype = wintypes.HWND
-        desktop_hwnd = int(u32.GetDesktopWindow() or 0)
-
-        eff_hwnd, err_h = _resolve_target_hwnd(
-            hwnd,
-            pid,
-            title_query,
-            prefer_authorized_fn=_pid_ok_l3 if enforce_l3_fence else None,
-        )
-        if err_h or eff_hwnd <= 0:
-            if enforce_l3_fence and int(hwnd or 0) == 0 and int(pid or 0) == 0 and not (title_query or "").strip():
-                return _attach_zero_focus_proof(
-                    {
-                        "ok": False,
-                        "pack": "cua",
-                        "action": act,
-                        "blocked_by_guardrail": True,
-                        "blocked_by_l3_window_scope": True,
-                        "error_code": ERR_L3_WINDOW_SCOPE_BLOCKED,
-                        "error": f"[LOCALPC L3 WINDOW SCOPE BLOCKED]: Full-desktop `{act}` without a workspace window `hwnd` is prohibited in L3.",
-                    }
-                )
-            return _attach_zero_focus_proof({"ok": False, "pack": "cua", "action": act, "error": err_h or "Target window not found."})
-
-        if desktop_hwnd > 0 and eff_hwnd == desktop_hwnd:
-            return _attach_zero_focus_proof(
-                self._build_l3_scope_block_dict(
-                    action=act,
-                    target_hwnd=eff_hwnd,
-                    owner_pid=0,
-                    short_tier=short_tier,
-                    workspace_roots=ws_roots,
-                    prefix=eff_prefix,
-                )
-            )
-
-        # 3. Enforce L3 window fence across ALL remaining actions (`capture`, `screenshot`, `uia_tree`, `click`, `type_text`, `close_window`, etc.)
-        if enforce_l3_fence:
-            _, owner_pid = _read_hwnd_class_and_pid(eff_hwnd)
-            if not _win_ok_l3(eff_hwnd, owner_pid):
-                return _attach_zero_focus_proof(
+            if desktop_hwnd > 0 and eff_hwnd == desktop_hwnd:
+                return _done(
                     self._build_l3_scope_block_dict(
                         action=act,
                         target_hwnd=eff_hwnd,
-                        owner_pid=owner_pid,
+                        owner_pid=0,
                         short_tier=short_tier,
                         workspace_roots=ws_roots,
                         prefix=eff_prefix,
                     )
                 )
 
-        # 4. `restore` (non-activating `SW_SHOWNOACTIVATE = 4`)
-        if act == "restore":
-            h_arg = wintypes.HWND(eff_hwnd)
-            was_min = bool(u32.IsIconic(h_arg))
-            if was_min:
-                u32.ShowWindow(h_arg, 4)  # SW_SHOWNOACTIVATE
-                time.sleep(0.06)
-                if bool(u32.IsIconic(h_arg)):
-                    _send_int_msg_timeout_win32(eff_hwnd, 0x0112, 0xF120, 0, timeout_ms=200)
+            # 3. Enforce L3 window fence across ALL remaining actions (`capture`, `screenshot`, `uia_tree`, `click`, `type_text`, `close_window`, etc.)
+            if enforce_l3_fence:
+                _, owner_pid = _read_hwnd_class_and_pid(eff_hwnd)
+                if not _win_ok_l3(eff_hwnd, owner_pid):
+                    return _done(
+                        self._build_l3_scope_block_dict(
+                            action=act,
+                            target_hwnd=eff_hwnd,
+                            owner_pid=owner_pid,
+                            short_tier=short_tier,
+                            workspace_roots=ws_roots,
+                            prefix=eff_prefix,
+                        )
+                    )
+
+            # 4. `restore` (non-activating `SW_SHOWNOACTIVATE = 4`)
+            if act == "restore":
+                h_arg = wintypes.HWND(eff_hwnd)
+                was_min = bool(u32.IsIconic(h_arg))
+                if was_min:
+                    u32.ShowWindow(h_arg, 4)  # SW_SHOWNOACTIVATE
                     time.sleep(0.06)
-            now_min = bool(u32.IsIconic(h_arg))
-            return _attach_zero_focus_proof(
-                {
-                    "ok": not now_min,
-                    "pack": "cua",
-                    "action": "restore",
-                    "hwnd": eff_hwnd,
-                    "was_minimized": was_min,
-                    "window_minimized": now_min,
-                },
-                target_h=eff_hwnd,
-                settle_ms=30,
-            )
+                    if bool(u32.IsIconic(h_arg)):
+                        _send_int_msg_timeout_win32(eff_hwnd, 0x0112, 0xF120, 0, timeout_ms=200)
+                        time.sleep(0.06)
+                now_min = bool(u32.IsIconic(h_arg))
+                return _done(
+                    {
+                        "ok": not now_min,
+                        "pack": "cua",
+                        "action": "restore",
+                        "hwnd": eff_hwnd,
+                        "was_minimized": was_min,
+                        "window_minimized": now_min,
+                    },
+                    eff_hwnd,
+                    30,
+                )
 
-        # 6. `capture` / `screenshot` (with `Winlogon` / pure-black frame detection & `#32770` owned dialog metadata)
-        if act in ("capture", "screenshot"):
-            d_override = self._desktop_name_provider() if self._desktop_name_provider is not None else None
-            cap_res = _capture_hwnd_printwindow_offscreen(
-                eff_hwnd,
-                grid_step=int(grid_step or 0),
-                prefix=eff_prefix,
-                desktop_name_override=d_override,
-            )
-            if not cap_res.get("ok"):
-                return _attach_zero_focus_proof({"pack": "cua", "action": act, **cap_res})
+            # 6. `capture` / `screenshot` (with `Winlogon` / pure-black frame detection & `#32770` owned dialog metadata)
+            if act in ("capture", "screenshot"):
+                d_override = self._desktop_name_provider() if self._desktop_name_provider is not None else None
+                cap_res = _capture_hwnd_printwindow_offscreen(
+                    eff_hwnd,
+                    grid_step=int(grid_step or 0),
+                    prefix=eff_prefix,
+                    desktop_name_override=d_override,
+                )
+                if not cap_res.get("ok"):
+                    return _done({"pack": "cua", "action": act, **cap_res})
 
-            comp = compress_capture_bytes(cap_res["raw_png"], source_label=f"cua_window:PrintWindow(hwnd={eff_hwnd})")
-            saved_p, save_err = save_optional_capture(
-                comp["out_bytes"],
-                save_path,
-                self.guard,
-                workspace_root=ws_primary,
-                tool_name="cua_window",
-            )
-            if save_err:
-                return _attach_zero_focus_proof({"ok": False, "pack": "cua", "blocked_by_guardrail": True, "error": save_err})
+                comp = compress_capture_bytes(cap_res["raw_png"], source_label=f"cua_window:PrintWindow(hwnd={eff_hwnd})")
+                saved_p, save_err = save_optional_capture(
+                    comp["out_bytes"],
+                    save_path,
+                    self.guard,
+                    workspace_root=ws_primary,
+                    tool_name="cua_window",
+                )
+                if save_err:
+                    return _done({"ok": False, "pack": "cua", "blocked_by_guardrail": True, "error": save_err})
 
-            cap_sz = cap_res.get("captured_size") or [comp["meta"]["width"], comp["meta"]["height"]]
-            geom_now = _get_window_geometry_win32(eff_hwnd)
-            scale_rec = record_window_capture_scale(
-                eff_hwnd,
-                image_width=int(comp["meta"]["width"]),
-                image_height=int(comp["meta"]["height"]),
-                captured_width=int(cap_sz[0]),
-                captured_height=int(cap_sz[1]),
-                client_offset=cap_res.get("client_offset") or geom_now["client_offset"],
-                client_size=geom_now["client_size"],
-            )
+                cap_sz = cap_res.get("captured_size") or [comp["meta"]["width"], comp["meta"]["height"]]
+                geom_now = _get_window_geometry_win32(eff_hwnd)
+                scale_rec = record_window_capture_scale(
+                    eff_hwnd,
+                    image_width=int(comp["meta"]["width"]),
+                    image_height=int(comp["meta"]["height"]),
+                    captured_width=int(cap_sz[0]),
+                    captured_height=int(cap_sz[1]),
+                    client_offset=cap_res.get("client_offset") or geom_now["client_offset"],
+                    client_size=geom_now["client_size"],
+                )
 
-            meta = _attach_zero_focus_proof(
-                {
+                meta: Dict[str, Any] = {
                     **comp["meta"],
                     "pack": "cua",
                     "action": act,
@@ -4139,481 +3908,477 @@ class CuaWindowPackPlugin:
                     "coordinate_space": "image" if scale_rec["scale_factor"] < 0.9999 else "window_capture_px",
                     "capture_api": "PrintWindow(PW_RENDERFULLCONTENT=2)",
                 }
-            )
-            if saved_p:
-                meta["saved_path"] = saved_p
-                meta.setdefault("path", saved_p)
-            return build_mcp_image_blocks(meta, comp["b64_data"], comp["mime"])
+                if saved_p:
+                    meta["saved_path"] = saved_p
+                    meta.setdefault("path", saved_p)
+                return _done(meta, image_payload=(comp["b64_data"], comp["mime"]))
 
-        # 7. `uia_tree` (150% DPI calibrated to `window_capture_px` + owned `#32770` dialogs)
-        if act == "uia_tree":
-            tree_doc = extract_uia_tree(eff_hwnd, max_elements=int(max_elements or 60))
-            return _attach_zero_focus_proof({"pack": "cua", "action": "uia_tree", **tree_doc})
+            # 7. `uia_tree` (150% DPI calibrated to `window_capture_px` + owned `#32770` dialogs)
+            if act == "uia_tree":
+                tree_doc = extract_uia_tree(eff_hwnd, max_elements=int(max_elements or 60))
+                return _done({"pack": "cua", "action": "uia_tree", **tree_doc})
 
-        # 7b. `scroll` (background zero-focus `WM_MOUSEWHEEL`)
-        if act == "scroll":
-            sc_res = _scroll_window_offscreen(
-                eff_hwnd,
-                raw_x=eff_x,
-                raw_y=eff_y,
-                coord_space=coord_space,
-                direction=direction,
-                wheel_delta=int(wheel_delta or 0),
-                clicks=int(clicks or 3),
-                prefix=eff_prefix,
-            )
-            return _attach_zero_focus_proof({"pack": "cua", "action": "scroll", "hwnd": eff_hwnd, **sc_res}, target_h=eff_hwnd, settle_ms=35)
-
-        # 7c. `double_click` / `right_click`
-        if act in ("double_click", "right_click"):
-            btn_kind = "double" if act == "double_click" else "right"
-            tx, ty = eff_x, eff_y
-            eff_cs = coord_space
-            if (tx is None or ty is None) and ((control_name or "").strip() or (automation_id or "").strip()):
-                want_cn_m = (control_name or "").strip().lower()
-                want_aid_m = (automation_id or "").strip()
-                for ch in _enum_win32_child_controls(eff_hwnd, max_items=120):
-                    if (want_aid_m and ch["automation_id"] == want_aid_m) or (
-                        want_cn_m and want_cn_m in ch["text"].lower()
-                    ):
-                        tx, ty = int(ch["center"][0]), int(ch["center"][1])
-                        eff_cs = "window"
-                        break
-            if tx is None or ty is None:
-                return _attach_zero_focus_proof(
-                    {
-                        "ok": False,
-                        "pack": "cua",
-                        "action": act,
-                        "hwnd": eff_hwnd,
-                        "error": f"Provide `(x, y)` coordinates (or `control_name`/`automation_id`) for action='{act}'.",
-                    }
-                )
-            clk_m = _postmessage_click_offscreen(eff_hwnd, tx, ty, prefix=eff_prefix, button=btn_kind, coord_space=eff_cs)
-            return _attach_zero_focus_proof({"pack": "cua", "action": act, "hwnd": eff_hwnd, **clk_m}, target_h=eff_hwnd, settle_ms=45)
-
-        # 8. `invoke` / `click`
-        if act in ("invoke", "click"):
-            want_cn = (control_name or "").strip()
-            want_aid = (automation_id or "").strip()
-            want_ct = (control_type or "").strip().lower()
-
-            if eff_x is not None and eff_y is not None and not want_cn and not want_aid and not want_ct:
-                clk = _postmessage_click_offscreen(
+            # 7b. `scroll` (background zero-focus `WM_MOUSEWHEEL`)
+            if act == "scroll":
+                sc_res = _scroll_window_offscreen(
                     eff_hwnd,
-                    eff_x,
-                    eff_y,
-                    prefix=eff_prefix,
-                    button="left",
+                    raw_x=eff_x,
+                    raw_y=eff_y,
                     coord_space=coord_space,
+                    direction=direction,
+                    wheel_delta=int(wheel_delta or 0),
+                    clicks=int(clicks or 3),
+                    prefix=eff_prefix,
                 )
-                return _attach_zero_focus_proof({"pack": "cua", "action": act, **clk}, target_h=eff_hwnd, settle_ms=45)
+                return _done({"pack": "cua", "action": "scroll", "hwnd": eff_hwnd, **sc_res}, eff_hwnd, 35)
 
-            if want_ct in ("", "menuitem", "menubar") and (want_cn or want_aid):
-                menu_items = _enum_win32_menu_bar(eff_hwnd)
-                clean_want = _clean_menu_label(want_cn).lower()
-                for mi in menu_items:
-                    aid_match = bool(
-                        want_aid and (mi["automation_id"] == want_aid or (mi["menu_command_id"] > 0 and str(mi["menu_command_id"]) == want_aid))
-                    )
-                    nm_match = bool(
-                        want_cn
-                        and (
-                            mi["name"].lower() == want_cn.lower()
-                            or mi["clean_name"].lower() == clean_want
-                            or mi["menu_path"].lower().endswith(" > " + clean_want)
-                        )
-                    )
-                    if aid_match or nm_match:
-                        cmd_id = int(mi.get("menu_command_id") or 0)
-                        if cmd_id > 0:
-                            _post_message_64safe(eff_hwnd, 0x0111, cmd_id, 0)
-                            return _attach_zero_focus_proof(
-                                {
-                                    "ok": True,
-                                    "pack": "cua",
-                                    "action": act,
-                                    "hwnd": eff_hwnd,
-                                    "matched_name": mi["name"],
-                                    "matched_control_type": "MenuItem",
-                                    "menu_command_id": cmd_id,
-                                    "delivery": "PostMessageW(WM_COMMAND:MenuItem)",
-                                },
-                                target_h=eff_hwnd,
-                                settle_ms=45,
-                            )
-
-            if want_ct in ("", "button", "checkbox", "radiobutton", "splitbutton"):
-                children = _enum_win32_child_controls(eff_hwnd, max_items=120)
-                best_btn: Optional[Dict[str, Any]] = None
-                clean_want_btn = _clean_menu_label(want_cn).lower()
-                for ch in children:
-                    if not ch["enabled"]:
-                        continue
-                    ch_ct = ch["control_type"].lower()
-                    if ch_ct not in ("button", "checkbox", "radiobutton"):
-                        continue
-                    if want_ct and ch_ct != want_ct:
-                        continue
-                    aid_ok = bool(want_aid and ch["automation_id"] == want_aid)
-                    ch_txt = ch["text"]
-                    ch_clean = _clean_menu_label(ch_txt).lower()
-                    nm_exact = bool(want_cn and (ch_txt.lower() == want_cn.lower() or ch_clean == clean_want_btn))
-                    nm_sub = bool(want_cn and not nm_exact and clean_want_btn and clean_want_btn in ch_clean)
-                    if aid_ok or nm_exact or nm_sub:
-                        best_btn = ch
-                        if aid_ok or nm_exact:
+            # 7c. `double_click` / `right_click`
+            if act in ("double_click", "right_click"):
+                btn_kind = "double" if act == "double_click" else "right"
+                tx, ty = eff_x, eff_y
+                eff_cs = coord_space
+                if (tx is None or ty is None) and ((control_name or "").strip() or (automation_id or "").strip()):
+                    want_cn_m = (control_name or "").strip().lower()
+                    want_aid_m = (automation_id or "").strip()
+                    for ch in _enum_win32_child_controls(eff_hwnd, max_items=120):
+                        if (want_aid_m and ch["automation_id"] == want_aid_m) or (
+                            want_cn_m and want_cn_m in ch["text"].lower()
+                        ):
+                            tx, ty = int(ch["center"][0]), int(ch["center"][1])
+                            eff_cs = "window"
                             break
-                if best_btn is not None:
-                    trig = _trigger_win32_control_non_activating(eff_hwnd, int(best_btn["child_hwnd"]))
-                    return _attach_zero_focus_proof(
-                        {
-                            "pack": "cua",
-                            "action": act,
-                            "hwnd": eff_hwnd,
-                            "matched_name": best_btn["text"],
-                            "matched_aid": best_btn["automation_id"],
-                            "matched_control_type": best_btn["control_type"],
-                            **trig,
-                        },
-                        target_h=eff_hwnd,
-                        settle_ms=45,
-                    )
-
-            uia_inv = _run_uia_powershell_op(
-                eff_hwnd,
-                op="invoke",
-                control_name=want_cn,
-                automation_id=want_aid,
-                control_type=control_type,
-            )
-            if uia_inv.get("ok"):
-                return _attach_zero_focus_proof({"pack": "cua", "action": act, "hwnd": eff_hwnd, **uia_inv}, target_h=eff_hwnd, settle_ms=45)
-
-            cand_hw = int(uia_inv.get("native_hwnd") or 0)
-            if cand_hw > 0 and u32.IsWindow(wintypes.HWND(cand_hw)):
-                trig = _trigger_win32_control_non_activating(eff_hwnd, cand_hw)
-                return _attach_zero_focus_proof({"pack": "cua", "action": act, "hwnd": eff_hwnd, **trig}, target_h=eff_hwnd, settle_ms=45)
-
-            if eff_x is not None and eff_y is not None:
-                clk = _postmessage_click_offscreen(
-                    eff_hwnd,
-                    eff_x,
-                    eff_y,
-                    prefix=eff_prefix,
-                    button="left",
-                    coord_space=coord_space,
-                )
-                return _attach_zero_focus_proof({"pack": "cua", "action": act, **clk}, target_h=eff_hwnd, settle_ms=45)
-
-            return _attach_zero_focus_proof(
-                {
-                    "ok": False,
-                    "pack": "cua",
-                    "action": act,
-                    "hwnd": eff_hwnd,
-                    "error": uia_inv.get("error") or "Provide `control_name` / `automation_id` (optional `control_type`) or window-relative `(x, y)` coordinates.",
-                }
-            )
-
-        # 9. `set_value` / `type_text` (zero clipboard, zero focus steal, exact `(x, y)` ChildWindowFromPointEx targeting)
-        if act in ("set_value", "type_text"):
-            want_cn = (control_name or "").strip()
-            want_aid = (automation_id or "").strip()
-            want_ct = (control_type or "").strip().lower()
-            val_str = str(eff_val or "")
-
-            if eff_x is not None and eff_y is not None and not want_aid and not want_cn:
-                geom_t = _get_window_geometry_win32(eff_hwnd)
-                win_w_t, win_h_t = geom_t["window_size"]
-                coord_t = _resolve_cua_coordinates(eff_hwnd, eff_x, eff_y, coord_space=coord_space, geom=geom_t)
-                wx_t, wy_t = int(coord_t["wx"]), int(coord_t["wy"])
-                if wx_t < 0 or wy_t < 0 or (win_w_t > 0 and wx_t > win_w_t) or (win_h_t > 0 and wy_t > win_h_t):
-                    return _attach_zero_focus_proof(
+                if tx is None or ty is None:
+                    return _done(
                         {
                             "ok": False,
                             "pack": "cua",
                             "action": act,
                             "hwnd": eff_hwnd,
-                            "input_xy": coord_t["input_xy"],
-                            "window_xy": [wx_t, wy_t],
-                            "coord_space_used": coord_t["coord_space_used"],
-                            "scale_factor": coord_t["scale_factor"],
-                            "capture_size": [win_w_t, win_h_t],
-                            "error": f"Coordinates ({wx_t}, {wy_t}) are outside window bounds [0..{win_w_t}, 0..{win_h_t}].",
+                            "error": f"Provide `(x, y)` coordinates (or `control_name`/`automation_id`) for action='{act}'.",
                         }
                     )
-                hit_t = _hit_test_child_hwnd_win32(eff_hwnd, wx_t, wy_t, prefer_input=True)
-                hit_hwnd = int(hit_t["target_hwnd"])
-                hit_cls = str(hit_t["target_class"])
-                hit_cls_l = hit_cls.lower()
-                xy_meta = {
-                    "input_xy": coord_t["input_xy"],
-                    "window_xy": [wx_t, wy_t],
-                    "parent_client_xy": coord_t["parent_client_xy"],
-                    "client_xy": hit_t["client_xy"],
-                    "coord_space_used": coord_t["coord_space_used"],
-                    "scale_factor": coord_t["scale_factor"],
-                }
-                if hit_hwnd != eff_hwnd and ("edit" in hit_cls_l or "richedit" in hit_cls_l or "combobox" in hit_cls_l or act == "set_value"):
-                    sv_xy = _set_win32_control_value_64safe(eff_hwnd, hit_hwnd, val_str)
-                    return _attach_zero_focus_proof(
-                        {"pack": "cua", "action": act, "hwnd": eff_hwnd, **xy_meta, **sv_xy},
-                        target_h=eff_hwnd,
-                        settle_ms=35,
+                clk_m = _postmessage_click_offscreen(eff_hwnd, tx, ty, prefix=eff_prefix, button=btn_kind, coord_space=eff_cs)
+                return _done({"pack": "cua", "action": act, "hwnd": eff_hwnd, **clk_m}, eff_hwnd, 45)
+
+            # 8. `invoke` / `click`
+            if act in ("invoke", "click"):
+                want_cn = (control_name or "").strip()
+                want_aid = (automation_id or "").strip()
+                want_ct = (control_type or "").strip().lower()
+
+                if eff_x is not None and eff_y is not None and not want_cn and not want_aid and not want_ct:
+                    clk = _postmessage_click_offscreen(
+                        eff_hwnd,
+                        eff_x,
+                        eff_y,
+                        prefix=eff_prefix,
+                        button="left",
+                        coord_space=coord_space,
                     )
-                # Custom / canvas / non-Edit control at `(wx_t, wy_t)`: focus point locally and stream WM_CHAR to `hit_hwnd`
-                cx_h = max(0, int(hit_t["client_xy"][0]))
-                cy_h = max(0, int(hit_t["client_xy"][1]))
-                lp_h = ((cy_h & 0xFFFF) << 16) | (cx_h & 0xFFFF)
-                _post_message_64safe(hit_hwnd, 0x0201, 0x0001, lp_h)
-                _post_message_64safe(hit_hwnd, 0x0202, 0, lp_h)
-                for ch_c in val_str[:500]:
-                    _post_message_64safe(hit_hwnd, 0x0102, ord(ch_c), 1)
-                return _attach_zero_focus_proof(
-                    {
-                        "ok": True,
-                        "pack": "cua",
-                        "action": act,
-                        "hwnd": eff_hwnd,
-                        "target_hwnd": hit_hwnd,
-                        "target_class": hit_cls,
-                        "chars_posted": min(500, len(val_str)),
-                        "delivery": "PostMessageW(WM_CHAR:hit_hwnd)",
-                        **xy_meta,
-                    },
-                    target_h=eff_hwnd,
-                    settle_ms=35,
-                )
+                    return _done({"pack": "cua", "action": act, **clk}, eff_hwnd, 45)
 
-            children = _enum_win32_child_controls(eff_hwnd, max_items=120)
-            cand_win32 = 0
-            for ch in children:
-                ch_cls_l = ch["class_name"].lower()
-                ch_ct_l = ch["control_type"].lower()
-                if want_ct and ch_ct_l != want_ct and want_ct not in ch_cls_l:
-                    continue
-                if want_aid and ch["automation_id"] == want_aid and ("edit" in ch_cls_l or "combobox" in ch_cls_l):
-                    cand_win32 = int(ch["child_hwnd"])
-                    break
-                if want_cn and (want_cn.lower() == ch["text"].lower() or want_cn.lower() in ch_cls_l):
-                    cand_win32 = int(ch["child_hwnd"])
-                    break
-            if cand_win32 <= 0 and not want_aid and not want_cn:
-                self_cls, _ = _read_hwnd_class_and_pid(eff_hwnd)
-                if "edit" in self_cls.lower() or "combobox" in self_cls.lower():
-                    cand_win32 = eff_hwnd
-                else:
-                    for ch in children:
-                        if ch["visible"] and ("edit" in ch["class_name"].lower() or (want_ct == "combobox" and "combobox" in ch["class_name"].lower())):
-                            cand_win32 = int(ch["child_hwnd"])
-                            break
-
-            if act == "type_text" and cand_win32 <= 0 and not want_aid and not want_cn:
-                for ch_c in val_str[:500]:
-                    _post_message_64safe(eff_hwnd, 0x0102, ord(ch_c), 1)
-                return _attach_zero_focus_proof(
-                    {
-                        "ok": True,
-                        "pack": "cua",
-                        "action": "type_text",
-                        "hwnd": eff_hwnd,
-                        "target_hwnd": eff_hwnd,
-                        "chars_posted": min(500, len(val_str)),
-                        "delivery": "PostMessageW(WM_CHAR)",
-                    },
-                    target_h=eff_hwnd,
-                    settle_ms=35,
-                )
-
-            if cand_win32 > 0:
-                sv_res = _set_win32_control_value_64safe(eff_hwnd, cand_win32, val_str)
-                if sv_res.get("ok"):
-                    return _attach_zero_focus_proof({"pack": "cua", "action": act, "hwnd": eff_hwnd, **sv_res}, target_h=eff_hwnd, settle_ms=35)
-
-            uia_sv = _run_uia_powershell_op(
-                eff_hwnd,
-                op="set_value",
-                control_name=want_cn,
-                automation_id=want_aid,
-                control_type=control_type,
-                value=val_str,
-            )
-            if uia_sv.get("ok"):
-                return _attach_zero_focus_proof(
-                    {"pack": "cua", "action": act, "hwnd": eff_hwnd, "value_length": len(val_str), **uia_sv},
-                    target_h=eff_hwnd,
-                    settle_ms=35,
-                )
-
-            nat_hw = int(uia_sv.get("native_hwnd") or 0)
-            target_h = nat_hw if nat_hw > 0 else eff_hwnd
-            sv_fb = _set_win32_control_value_64safe(eff_hwnd, target_h, val_str)
-            return _attach_zero_focus_proof({"pack": "cua", "action": act, "hwnd": eff_hwnd, **sv_fb}, target_h=eff_hwnd, settle_ms=35)
-
-        # 10. `post_message` / `send_keys`
-        if act in ("post_message", "send_keys"):
-            if act == "post_message" and eff_x is not None and eff_y is not None:
-                clk = _postmessage_click_offscreen(
-                    eff_hwnd,
-                    eff_x,
-                    eff_y,
-                    prefix=eff_prefix,
-                    button="left",
-                    coord_space=coord_space,
-                )
-                return _attach_zero_focus_proof({"pack": "cua", "action": act, **clk}, target_h=eff_hwnd, settle_ms=40)
-
-            target_key_h = eff_hwnd
-            if (automation_id or "").strip() or (control_name or "").strip():
-                for ch in _enum_win32_child_controls(eff_hwnd, max_items=100):
-                    if (automation_id and ch["automation_id"] == automation_id.strip()) or (
-                        control_name and control_name.strip().lower() in ch["text"].lower()
-                    ):
-                        target_key_h = int(ch["child_hwnd"])
-                        break
-            elif eff_x is not None and eff_y is not None:
-                coord_k = _resolve_cua_coordinates(eff_hwnd, eff_x, eff_y, coord_space=coord_space)
-                hit_k = _hit_test_child_hwnd_win32(eff_hwnd, int(coord_k["wx"]), int(coord_k["wy"]), prefer_input=True)
-                target_key_h = int(hit_k["target_hwnd"])
-
-            eff_vk = int(vk or 0)
-            if eff_vk <= 0 and act == "send_keys" and str(eff_val or "").strip():
-                chord_parsed = parse_key_chord_spec(str(eff_val))
-                if chord_parsed is not None:
-                    if not chord_parsed.get("ok"):
-                        return _attach_zero_focus_proof(
-                            {
-                                "ok": False,
-                                "pack": "cua",
-                                "action": "send_keys",
-                                "hwnd": eff_hwnd,
-                                "error": str(chord_parsed.get("error") or "Invalid key combination."),
-                            }
+                if want_ct in ("", "menuitem", "menubar") and (want_cn or want_aid):
+                    menu_items = _enum_win32_menu_bar(eff_hwnd)
+                    clean_want = _clean_menu_label(want_cn).lower()
+                    for mi in menu_items:
+                        aid_match = bool(
+                            want_aid and (mi["automation_id"] == want_aid or (mi["menu_command_id"] > 0 and str(mi["menu_command_id"]) == want_aid))
                         )
-                    chord_res = _synthesize_key_chord_non_activating(target_key_h, chord_parsed)
-                    return _attach_zero_focus_proof(
-                        {
-                            "pack": "cua",
-                            "action": "send_keys",
-                            "hwnd": eff_hwnd,
-                            **chord_res,
-                        },
-                        target_h=eff_hwnd,
-                        settle_ms=35,
+                        nm_match = bool(
+                            want_cn
+                            and (
+                                mi["name"].lower() == want_cn.lower()
+                                or mi["clean_name"].lower() == clean_want
+                                or mi["menu_path"].lower().endswith(" > " + clean_want)
+                            )
+                        )
+                        if aid_match or nm_match:
+                            cmd_id = int(mi.get("menu_command_id") or 0)
+                            if cmd_id > 0:
+                                _post_message_64safe(eff_hwnd, 0x0111, cmd_id, 0)
+                                return _done(
+                                    {
+                                        "ok": True,
+                                        "pack": "cua",
+                                        "action": act,
+                                        "hwnd": eff_hwnd,
+                                        "matched_name": mi["name"],
+                                        "matched_control_type": "MenuItem",
+                                        "menu_command_id": cmd_id,
+                                        "delivery": "PostMessageW(WM_COMMAND:MenuItem)",
+                                    },
+                                    eff_hwnd,
+                                    45,
+                                )
+
+                if want_ct in ("", "button", "checkbox", "radiobutton", "splitbutton"):
+                    children = _enum_win32_child_controls(eff_hwnd, max_items=120)
+                    best_btn: Optional[Dict[str, Any]] = None
+                    clean_want_btn = _clean_menu_label(want_cn).lower()
+                    for ch in children:
+                        if not ch["enabled"]:
+                            continue
+                        ch_ct = ch["control_type"].lower()
+                        if ch_ct not in ("button", "checkbox", "radiobutton"):
+                            continue
+                        if want_ct and ch_ct != want_ct:
+                            continue
+                        aid_ok = bool(want_aid and ch["automation_id"] == want_aid)
+                        ch_txt = ch["text"]
+                        ch_clean = _clean_menu_label(ch_txt).lower()
+                        nm_exact = bool(want_cn and (ch_txt.lower() == want_cn.lower() or ch_clean == clean_want_btn))
+                        nm_sub = bool(want_cn and not nm_exact and clean_want_btn and clean_want_btn in ch_clean)
+                        if aid_ok or nm_exact or nm_sub:
+                            best_btn = ch
+                            if aid_ok or nm_exact:
+                                break
+                    if best_btn is not None:
+                        trig = _trigger_win32_control_non_activating(eff_hwnd, int(best_btn["child_hwnd"]))
+                        return _done(
+                            {
+                                "pack": "cua",
+                                "action": act,
+                                "hwnd": eff_hwnd,
+                                "matched_name": best_btn["text"],
+                                "matched_aid": best_btn["automation_id"],
+                                "matched_control_type": best_btn["control_type"],
+                                **trig,
+                            },
+                            eff_hwnd,
+                            45,
+                        )
+
+                uia_inv = _run_uia_powershell_op(
+                    eff_hwnd,
+                    op="invoke",
+                    control_name=want_cn,
+                    automation_id=want_aid,
+                    control_type=control_type,
+                )
+                if uia_inv.get("ok"):
+                    return _done({"pack": "cua", "action": act, "hwnd": eff_hwnd, **uia_inv}, eff_hwnd, 45)
+
+                cand_hw = int(uia_inv.get("native_hwnd") or 0)
+                if cand_hw > 0 and u32.IsWindow(wintypes.HWND(cand_hw)):
+                    trig = _trigger_win32_control_non_activating(eff_hwnd, cand_hw)
+                    return _done({"pack": "cua", "action": act, "hwnd": eff_hwnd, **trig}, eff_hwnd, 45)
+
+                if eff_x is not None and eff_y is not None:
+                    clk = _postmessage_click_offscreen(
+                        eff_hwnd,
+                        eff_x,
+                        eff_y,
+                        prefix=eff_prefix,
+                        button="left",
+                        coord_space=coord_space,
                     )
+                    return _done({"pack": "cua", "action": act, **clk}, eff_hwnd, 45)
 
-            if eff_vk > 0:
-                vk_code = eff_vk & 0xFF
-                chord_vk = _synthesize_key_chord_non_activating(
-                    target_key_h,
-                    {"ok": True, "modifiers": [], "vk": vk_code, "chord": f"vk:{vk_code}"},
-                )
-                return _attach_zero_focus_proof(
-                    {
-                        "ok": True,
-                        "pack": "cua",
-                        "action": act,
-                        "hwnd": eff_hwnd,
-                        "target_hwnd": target_key_h,
-                        "vk": vk_code,
-                        "delivery": chord_vk["delivery"],
-                    },
-                    target_h=eff_hwnd,
-                    settle_ms=35,
-                )
-            if eff_val:
-                for ch_c in str(eff_val)[:500]:
-                    _post_message_64safe(target_key_h, 0x0102, ord(ch_c), 1)  # WM_CHAR
-                return _attach_zero_focus_proof(
-                    {
-                        "ok": True,
-                        "pack": "cua",
-                        "action": act,
-                        "hwnd": eff_hwnd,
-                        "target_hwnd": target_key_h,
-                        "chars_posted": min(500, len(str(eff_val))),
-                        "delivery": "PostMessageW(WM_CHAR)",
-                    },
-                    target_h=eff_hwnd,
-                    settle_ms=35,
-                )
-            return _attach_zero_focus_proof(
-                {
-                    "ok": False,
-                    "pack": "cua",
-                    "action": act,
-                    "hwnd": eff_hwnd,
-                    "error": f"Provide `vk` keycode or `value` text (or `(x, y)` for post_message) when calling action='{act}'.",
-                }
-            )
-
-        # 11. `close` / `close_window` (with unsaved title `*`/`未保存`/`Modified` & save-confirmation dialog guard!)
-        if not force_discard_unsaved:
-            unsaved_pre = _detect_unsaved_window_state(eff_hwnd)
-            if unsaved_pre is not None:
-                return _attach_zero_focus_proof(
+                return _done(
                     {
                         "ok": False,
                         "pack": "cua",
                         "action": act,
                         "hwnd": eff_hwnd,
-                        "blocked_by_guardrail": True,
-                        "unsaved_changes_protected": True,
-                        "error_code": ERR_UNSAVED_DOCUMENT_PROTECTED,
-                        **unsaved_pre,
-                        "error": (
-                            f"[CUA UNSAVED GUARD] ({ERR_UNSAVED_DOCUMENT_PROTECTED}): Refused to close window HWND {eff_hwnd} "
-                            f"(`{unsaved_pre.get('title', '')}`) because unsaved changes were detected ({unsaved_pre['reason']}). "
-                            "Save the document first before closing."
-                        ),
+                        "error": uia_inv.get("error") or "Provide `control_name` / `automation_id` (optional `control_type`) or window-relative `(x, y)` coordinates.",
                     }
                 )
 
-        u32.IsWindow.argtypes = [wintypes.HWND]
-        u32.IsWindow.restype = wintypes.BOOL
-        pre_dialogs = {int(d["hwnd"]) for d in _enum_owned_dialogs_win32(eff_hwnd)}
-        _post_message_64safe(eff_hwnd, 0x0010, 0, 0)  # WM_CLOSE
-        time.sleep(0.08)
+            # 9. `set_value` / `type_text` (zero clipboard, zero focus steal, exact `(x, y)` ChildWindowFromPointEx targeting)
+            if act in ("set_value", "type_text"):
+                want_cn = (control_name or "").strip()
+                want_aid = (automation_id or "").strip()
+                want_ct = (control_type or "").strip().lower()
+                val_str = str(eff_val or "")
 
-        if not force_discard_unsaved and u32.IsWindow(wintypes.HWND(eff_hwnd)):
-            post_dialogs = [d for d in _enum_owned_dialogs_win32(eff_hwnd) if int(d["hwnd"]) not in pre_dialogs]
-            if post_dialogs:
-                dlg0 = post_dialogs[0]
-                return _attach_zero_focus_proof(
+                if eff_x is not None and eff_y is not None and not want_aid and not want_cn:
+                    geom_t = _get_window_geometry_win32(eff_hwnd)
+                    win_w_t, win_h_t = geom_t["window_size"]
+                    coord_t = _resolve_cua_coordinates(eff_hwnd, eff_x, eff_y, coord_space=coord_space, geom=geom_t)
+                    wx_t, wy_t = int(coord_t["wx"]), int(coord_t["wy"])
+                    if wx_t < 0 or wy_t < 0 or (win_w_t > 0 and wx_t > win_w_t) or (win_h_t > 0 and wy_t > win_h_t):
+                        return _done(
+                            {
+                                "ok": False,
+                                "pack": "cua",
+                                "action": act,
+                                "hwnd": eff_hwnd,
+                                "input_xy": coord_t["input_xy"],
+                                "window_xy": [wx_t, wy_t],
+                                "coord_space_used": coord_t["coord_space_used"],
+                                "scale_factor": coord_t["scale_factor"],
+                                "capture_size": [win_w_t, win_h_t],
+                                "error": f"Coordinates ({wx_t}, {wy_t}) are outside window bounds [0..{win_w_t}, 0..{win_h_t}].",
+                            }
+                        )
+                    hit_t = _hit_test_child_hwnd_win32(eff_hwnd, wx_t, wy_t, prefer_input=True)
+                    hit_hwnd = int(hit_t["target_hwnd"])
+                    hit_cls = str(hit_t["target_class"])
+                    hit_cls_l = hit_cls.lower()
+                    xy_meta = {
+                        "input_xy": coord_t["input_xy"],
+                        "window_xy": [wx_t, wy_t],
+                        "parent_client_xy": coord_t["parent_client_xy"],
+                        "client_xy": hit_t["client_xy"],
+                        "coord_space_used": coord_t["coord_space_used"],
+                        "scale_factor": coord_t["scale_factor"],
+                    }
+                    if hit_hwnd != eff_hwnd and ("edit" in hit_cls_l or "richedit" in hit_cls_l or "combobox" in hit_cls_l or act == "set_value"):
+                        sv_xy = _set_win32_control_value_64safe(eff_hwnd, hit_hwnd, val_str)
+                        return _done({"pack": "cua", "action": act, "hwnd": eff_hwnd, **xy_meta, **sv_xy}, eff_hwnd, 35)
+                    # Custom / canvas / non-Edit control at `(wx_t, wy_t)`: focus point locally and stream WM_CHAR to `hit_hwnd`
+                    cx_h = max(0, int(hit_t["client_xy"][0]))
+                    cy_h = max(0, int(hit_t["client_xy"][1]))
+                    lp_h = ((cy_h & 0xFFFF) << 16) | (cx_h & 0xFFFF)
+                    _post_message_64safe(hit_hwnd, 0x0201, 0x0001, lp_h)
+                    _post_message_64safe(hit_hwnd, 0x0202, 0, lp_h)
+                    for ch_c in val_str[:500]:
+                        _post_message_64safe(hit_hwnd, 0x0102, ord(ch_c), 1)
+                    return _done(
+                        {
+                            "ok": True,
+                            "pack": "cua",
+                            "action": act,
+                            "hwnd": eff_hwnd,
+                            "target_hwnd": hit_hwnd,
+                            "target_class": hit_cls,
+                            "chars_posted": min(500, len(val_str)),
+                            "delivery": "PostMessageW(WM_CHAR:hit_hwnd)",
+                            **xy_meta,
+                        },
+                        eff_hwnd,
+                        35,
+                    )
+
+                children = _enum_win32_child_controls(eff_hwnd, max_items=120)
+                cand_win32 = 0
+                for ch in children:
+                    ch_cls_l = ch["class_name"].lower()
+                    ch_ct_l = ch["control_type"].lower()
+                    if want_ct and ch_ct_l != want_ct and want_ct not in ch_cls_l:
+                        continue
+                    if want_aid and ch["automation_id"] == want_aid and ("edit" in ch_cls_l or "combobox" in ch_cls_l):
+                        cand_win32 = int(ch["child_hwnd"])
+                        break
+                    if want_cn and (want_cn.lower() == ch["text"].lower() or want_cn.lower() in ch_cls_l):
+                        cand_win32 = int(ch["child_hwnd"])
+                        break
+                if cand_win32 <= 0 and not want_aid and not want_cn:
+                    self_cls, _ = _read_hwnd_class_and_pid(eff_hwnd)
+                    if "edit" in self_cls.lower() or "combobox" in self_cls.lower():
+                        cand_win32 = eff_hwnd
+                    else:
+                        for ch in children:
+                            if ch["visible"] and ("edit" in ch["class_name"].lower() or (want_ct == "combobox" and "combobox" in ch["class_name"].lower())):
+                                cand_win32 = int(ch["child_hwnd"])
+                                break
+
+                if act == "type_text" and cand_win32 <= 0 and not want_aid and not want_cn:
+                    for ch_c in val_str[:500]:
+                        _post_message_64safe(eff_hwnd, 0x0102, ord(ch_c), 1)
+                    return _done(
+                        {
+                            "ok": True,
+                            "pack": "cua",
+                            "action": "type_text",
+                            "hwnd": eff_hwnd,
+                            "target_hwnd": eff_hwnd,
+                            "chars_posted": min(500, len(val_str)),
+                            "delivery": "PostMessageW(WM_CHAR)",
+                        },
+                        eff_hwnd,
+                        35,
+                    )
+
+                if cand_win32 > 0:
+                    sv_res = _set_win32_control_value_64safe(eff_hwnd, cand_win32, val_str)
+                    if sv_res.get("ok"):
+                        return _done({"pack": "cua", "action": act, "hwnd": eff_hwnd, **sv_res}, eff_hwnd, 35)
+
+                uia_sv = _run_uia_powershell_op(
+                    eff_hwnd,
+                    op="set_value",
+                    control_name=want_cn,
+                    automation_id=want_aid,
+                    control_type=control_type,
+                    value=val_str,
+                )
+                if uia_sv.get("ok"):
+                    return _done(
+                        {"pack": "cua", "action": act, "hwnd": eff_hwnd, "value_length": len(val_str), **uia_sv},
+                        eff_hwnd,
+                        35,
+                    )
+
+                nat_hw = int(uia_sv.get("native_hwnd") or 0)
+                target_h = nat_hw if nat_hw > 0 else eff_hwnd
+                sv_fb = _set_win32_control_value_64safe(eff_hwnd, target_h, val_str)
+                return _done({"pack": "cua", "action": act, "hwnd": eff_hwnd, **sv_fb}, eff_hwnd, 35)
+
+            # 10. `post_message` / `send_keys`
+            if act in ("post_message", "send_keys"):
+                if act == "post_message" and eff_x is not None and eff_y is not None:
+                    clk = _postmessage_click_offscreen(
+                        eff_hwnd,
+                        eff_x,
+                        eff_y,
+                        prefix=eff_prefix,
+                        button="left",
+                        coord_space=coord_space,
+                    )
+                    return _done({"pack": "cua", "action": act, **clk}, eff_hwnd, 40)
+
+                target_key_h = eff_hwnd
+                if (automation_id or "").strip() or (control_name or "").strip():
+                    for ch in _enum_win32_child_controls(eff_hwnd, max_items=100):
+                        if (automation_id and ch["automation_id"] == automation_id.strip()) or (
+                            control_name and control_name.strip().lower() in ch["text"].lower()
+                        ):
+                            target_key_h = int(ch["child_hwnd"])
+                            break
+                elif eff_x is not None and eff_y is not None:
+                    coord_k = _resolve_cua_coordinates(eff_hwnd, eff_x, eff_y, coord_space=coord_space)
+                    hit_k = _hit_test_child_hwnd_win32(eff_hwnd, int(coord_k["wx"]), int(coord_k["wy"]), prefer_input=True)
+                    target_key_h = int(hit_k["target_hwnd"])
+
+                eff_vk = int(vk or 0)
+                if eff_vk <= 0 and act == "send_keys" and str(eff_val or "").strip():
+                    chord_parsed = parse_key_chord_spec(str(eff_val))
+                    if chord_parsed is not None:
+                        if not chord_parsed.get("ok"):
+                            return _done(
+                                {
+                                    "ok": False,
+                                    "pack": "cua",
+                                    "action": "send_keys",
+                                    "hwnd": eff_hwnd,
+                                    "error": str(chord_parsed.get("error") or "Invalid key combination."),
+                                }
+                            )
+                        chord_res = _synthesize_key_chord_non_activating(target_key_h, chord_parsed)
+                        return _done(
+                            {"pack": "cua", "action": "send_keys", "hwnd": eff_hwnd, **chord_res},
+                            eff_hwnd,
+                            35,
+                        )
+
+                if eff_vk > 0:
+                    vk_code = eff_vk & 0xFF
+                    chord_vk = _synthesize_key_chord_non_activating(
+                        target_key_h,
+                        {"ok": True, "modifiers": [], "vk": vk_code, "chord": f"vk:{vk_code}"},
+                    )
+                    return _done(
+                        {
+                            "ok": True,
+                            "pack": "cua",
+                            "action": act,
+                            "hwnd": eff_hwnd,
+                            "target_hwnd": target_key_h,
+                            "vk": vk_code,
+                            "delivery": chord_vk["delivery"],
+                        },
+                        eff_hwnd,
+                        35,
+                    )
+                if eff_val:
+                    for ch_c in str(eff_val)[:500]:
+                        _post_message_64safe(target_key_h, 0x0102, ord(ch_c), 1)  # WM_CHAR
+                    return _done(
+                        {
+                            "ok": True,
+                            "pack": "cua",
+                            "action": act,
+                            "hwnd": eff_hwnd,
+                            "target_hwnd": target_key_h,
+                            "chars_posted": min(500, len(str(eff_val))),
+                            "delivery": "PostMessageW(WM_CHAR)",
+                        },
+                        eff_hwnd,
+                        35,
+                    )
+                return _done(
                     {
                         "ok": False,
                         "pack": "cua",
                         "action": act,
                         "hwnd": eff_hwnd,
-                        "blocked_by_guardrail": True,
-                        "unsaved_changes_protected": True,
-                        "error_code": ERR_UNSAVED_DOCUMENT_PROTECTED,
-                        "reason": "save_confirmation_dialog_popped",
-                        "save_dialog_hwnd": int(dlg0["hwnd"]),
-                        "save_dialog_title": dlg0.get("title", ""),
-                        "error": (
-                            f"[CUA UNSAVED GUARD] ({ERR_UNSAVED_DOCUMENT_PROTECTED}): Window HWND {eff_hwnd} opened a "
-                            f"confirmation dialog (HWND {dlg0['hwnd']}) upon close; aborted without discarding unsaved data."
-                        ),
-                    },
-                    target_h=eff_hwnd,
+                        "error": f"Provide `vk` keycode or `value` text (or `(x, y)` for post_message) when calling action='{act}'.",
+                    }
                 )
 
-        is_gone = not bool(u32.IsWindow(wintypes.HWND(eff_hwnd)))
-        return _attach_zero_focus_proof(
-            {
-                "ok": True,
-                "pack": "cua",
-                "action": act,
-                "hwnd": eff_hwnd,
-                "closed": is_gone,
-                "delivery": "PostMessageW(WM_CLOSE)",
-            },
-            target_h=eff_hwnd,
-            settle_ms=35,
-        )
+            # 11. `close` / `close_window` (with unsaved title `*`/`未保存`/`Modified` & save-confirmation dialog guard!)
+            if not force_discard_unsaved:
+                unsaved_pre = _detect_unsaved_window_state(eff_hwnd)
+                if unsaved_pre is not None:
+                    return _done(
+                        {
+                            "ok": False,
+                            "pack": "cua",
+                            "action": act,
+                            "hwnd": eff_hwnd,
+                            "blocked_by_guardrail": True,
+                            "unsaved_changes_protected": True,
+                            "error_code": ERR_UNSAVED_DOCUMENT_PROTECTED,
+                            **unsaved_pre,
+                            "error": (
+                                f"[CUA UNSAVED GUARD] ({ERR_UNSAVED_DOCUMENT_PROTECTED}): Refused to close window HWND {eff_hwnd} "
+                                f"(`{unsaved_pre.get('title', '')}`) because unsaved changes were detected ({unsaved_pre['reason']}). "
+                                "Save the document first before closing."
+                            ),
+                        }
+                    )
 
+            u32.IsWindow.argtypes = [wintypes.HWND]
+            u32.IsWindow.restype = wintypes.BOOL
+            pre_dialogs = {int(d["hwnd"]) for d in _enum_owned_dialogs_win32(eff_hwnd)}
+            _post_message_64safe(eff_hwnd, 0x0010, 0, 0)  # WM_CLOSE
+            time.sleep(0.08)
+
+            if not force_discard_unsaved and u32.IsWindow(wintypes.HWND(eff_hwnd)):
+                post_dialogs = [d for d in _enum_owned_dialogs_win32(eff_hwnd) if int(d["hwnd"]) not in pre_dialogs]
+                if post_dialogs:
+                    dlg0 = post_dialogs[0]
+                    return _done(
+                        {
+                            "ok": False,
+                            "pack": "cua",
+                            "action": act,
+                            "hwnd": eff_hwnd,
+                            "blocked_by_guardrail": True,
+                            "unsaved_changes_protected": True,
+                            "error_code": ERR_UNSAVED_DOCUMENT_PROTECTED,
+                            "reason": "save_confirmation_dialog_popped",
+                            "save_dialog_hwnd": int(dlg0["hwnd"]),
+                            "save_dialog_title": dlg0.get("title", ""),
+                            "error": (
+                                f"[CUA UNSAVED GUARD] ({ERR_UNSAVED_DOCUMENT_PROTECTED}): Window HWND {eff_hwnd} opened a "
+                                f"confirmation dialog (HWND {dlg0['hwnd']}) upon close; aborted without discarding unsaved data."
+                            ),
+                        },
+                        eff_hwnd,
+                        0,
+                    )
+
+            is_gone = not bool(u32.IsWindow(wintypes.HWND(eff_hwnd)))
+            return _done(
+                {
+                    "ok": True,
+                    "pack": "cua",
+                    "action": act,
+                    "hwnd": eff_hwnd,
+                    "closed": is_gone,
+                    "delivery": "PostMessageW(WM_CLOSE)",
+                },
+                eff_hwnd,
+                35,
+            )
+
+        out_doc, settle_hwnd, settle_ms, img_payload = _dispatch_zero_focus_action()
+        finalized = _attach_zero_focus_proof(out_doc, target_h=settle_hwnd, settle_ms=settle_ms)
+        if img_payload is not None:
+            return build_mcp_image_blocks(finalized, img_payload[0], img_payload[1])
+        return finalized
     def get_tools(self) -> Sequence[ToolSpec]:
         return (
             ToolSpec(

@@ -210,16 +210,17 @@ def test_dependency_alignment_zero_toplevel_imports_and_bootstrap_gate(monkeypat
     assert "av>=14.0.0" in pyproject_txt
     assert "lxml" not in pyproject_txt
 
-    # Verify `core/multimodal.py` has strictly zero top-level third-party imports
-    mm_src = (REPO_ROOT / "src" / "cosmos_mcp" / "core" / "multimodal.py").read_text(encoding="utf-8")
-    tree = ast.parse(mm_src)
+    # Verify `core/multimodal.py` and `core/ooxml_kit.py` have strictly zero top-level third-party imports
     forbidden_top = {"PIL", "pypdf", "pypdfium2", "resvg_py", "tinytag", "av", "openpyxl"}
-    for node in tree.body:
-        if isinstance(node, ast.Import):
-            for alias in node.names:
-                assert alias.name.split(".")[0] not in forbidden_top
-        elif isinstance(node, ast.ImportFrom) and node.module:
-            assert node.module.split(".")[0] not in forbidden_top
+    for core_mod_rel in ("multimodal.py", "ooxml_kit.py"):
+        mod_src = (REPO_ROOT / "src" / "cosmos_mcp" / "core" / core_mod_rel).read_text(encoding="utf-8")
+        tree = ast.parse(mod_src)
+        for node in tree.body:
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    assert alias.name.split(".")[0] not in forbidden_top
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                assert node.module.split(".")[0] not in forbidden_top
 
     # Verify `build_release.py` removed deadweight `lxml`/`docx`/`pptx` and checks new core packages
     spec_br = importlib.util.spec_from_file_location("build_release_mod", REPO_ROOT / "scripts" / "build_release.py")
@@ -232,9 +233,9 @@ def test_dependency_alignment_zero_toplevel_imports_and_bootstrap_gate(monkeypat
     for req_mod in ("PIL", "pypdf", "openpyxl", "pypdfium2", "resvg_py", "tinytag"):
         assert req_mod in br_mod.REQUIRED_EMBED_PACKAGES
 
-        # Verify `bootstrap.check_runtime_deps_ready` succeeds on current host Python and fails when a doc wheel is missing
-    assert bootstrap.check_runtime_deps_ready(Path(sys.executable)) is True
-    assert bootstrap.check_runtime_deps_ready(Path(sys.executable), extra_imports=["_missing_multimodal_wheel_xyz"]) is False
+    # Verify `bootstrap.check_runtime_deps_ready` succeeds on current host Python and fails when a doc wheel is missing
+    assert bootstrap.check_runtime_deps_ready(Path(sys.executable), timeout_sec=30.0) is True
+    assert bootstrap.check_runtime_deps_ready(Path(sys.executable), extra_imports=["_missing_multimodal_wheel_xyz"], timeout_sec=30.0) is False
 
     orig_subproc_run = bootstrap.subprocess.run
 
@@ -249,8 +250,8 @@ def test_dependency_alignment_zero_toplevel_imports_and_bootstrap_gate(monkeypat
         return orig_subproc_run(cmd, *args, **kwargs)
 
     monkeypatch.setattr(bootstrap.subprocess, "run", _fake_missing_resvg)
-    assert bootstrap.check_runtime_deps_ready(Path(sys.executable)) is False
-    assert bootstrap.check_runtime_deps_ready(Path(sys.executable), include_docs=False) is True
+    assert bootstrap.check_runtime_deps_ready(Path(sys.executable), timeout_sec=30.0) is False
+    assert bootstrap.check_runtime_deps_ready(Path(sys.executable), include_docs=False, timeout_sec=30.0) is True
 
 
 # ---------------------------------------------------------------------------
@@ -818,3 +819,130 @@ def test_l0_bare_stdlib_mode_degrades_cleanly(tmp_path: Path, monkeypatch: pytes
     mp4_l0 = file_ops.read_file(big_mp4, guard=g)
     assert isinstance(mp4_l0, list) and len(mp4_l0) == 1
     assert "optional_media_hint" in json.loads(mp4_l0[0]["text"])
+
+
+def test_ooxml_kit_zip_bomb_spoofed_ratio_capture_artifact_and_codex11_zero_json_loads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import pypdf
+    from PIL import Image
+
+    from cosmos_mcp.core import ooxml_kit
+
+    ws = tmp_path / "ws_w1b"
+    outside = tmp_path / "outside_w1b"
+    st = tmp_path / "state_w1b"
+    outside.mkdir(parents=True, exist_ok=True)
+    g = _make_guard(ws, st)
+
+    # 1) High-inflate-ratio >=16 MiB (20 MiB zeros -> <25 KiB compressed) caught by SafeOoxmlArchive & multimodal
+    ratio_buf = io.BytesIO()
+    with zipfile.ZipFile(ratio_buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+        zf.writestr("xl/media/image1.png", _make_tiny_rgb_png(4, 4))
+        zf.writestr("xl/worksheets/sheet1.xml", b"\x00" * (20 * 1024 * 1024))
+    ratio_bytes = ratio_buf.getvalue()
+    ratio_xlsx = ws / "ratio_bomb.xlsx"
+    ratio_xlsx.write_bytes(ratio_bytes)
+
+    with pytest.raises(file_ops.OfficeZipBombError):
+        multimodal.inspect_office_zip_metadata(ratio_bytes, ".xlsx")
+    assert file_ops.OfficeZipBombError is ooxml_kit.OfficeZipBombError
+
+    media_bomb_res = file_ops.read_file(ratio_xlsx, extract_media_index=0, guard=g)
+    assert isinstance(media_bomb_res, dict) and media_bomb_res["ok"] is False
+    assert media_bomb_res["error_code"] == "ERR_OFFICE_ZIP_BOMB"
+
+    # 2) OOXML relationship fan-out bomb (single 1.6 MiB sheet referenced by 90 <sheet> tags -> >128 MiB cumulative stream)
+    hex_blk = hashlib.sha512(b"cosmos-ooxml-fanout").hexdigest().encode("ascii") * 64  # 8 KiB
+    fanout_sheet = (
+        b'<?xml version="1.0"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        b'<sheetData><row r="1"><c r="A1"><v>1</v></c></row></sheetData><!-- ' + (hex_blk * 205) + b" --></worksheet>"
+    )
+    fanout_rels = (
+        b'<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        b'<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
+        b'Target="worksheets/sheet1.xml"/></Relationships>'
+    )
+    fanout_wb = (
+        b'<?xml version="1.0"?><workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+        b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets>'
+        + b"".join(f'<sheet name="S{i}" sheetId="{i}" r:id="rId1"/>'.encode("ascii") for i in range(1, 92))
+        + b"</sheets></workbook>"
+    )
+    fanout_buf = io.BytesIO()
+    with zipfile.ZipFile(fanout_buf, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=1) as zf:
+        zf.writestr("xl/_rels/workbook.xml.rels", fanout_rels)
+        zf.writestr("xl/workbook.xml", fanout_wb)
+        zf.writestr("xl/worksheets/sheet1.xml", fanout_sheet)
+    with pytest.raises(ooxml_kit.OfficeZipBombError, match="Cumulative decompressed bytes"):
+        multimodal.inspect_office_zip_metadata(fanout_buf.getvalue(), ".xlsx")
+
+    # 3) `finalize_captured_image_artifact`: downscale + guarded save_path + guardrail block outside workspace
+    buf_cap = io.BytesIO()
+    Image.new("RGB", (1920, 1080), (40, 90, 160)).save(buf_cap, format="PNG")
+    cap_saved = ws / "shots" / "window_1.jpg"
+    cap_blocks = multimodal.finalize_captured_image_artifact(
+        buf_cap.getvalue(),
+        source_label="cua_window:test",
+        save_path=str(cap_saved),
+        guard=g,
+        workspace_root=str(ws),
+        tool_name="cua_window",
+        extra_meta={"pack": "cua", "hwnd": 12345},
+    )
+    assert isinstance(cap_blocks, list) and len(cap_blocks) == 2
+    cap_meta = json.loads(cap_blocks[0]["text"])
+    assert cap_meta["ok"] is True and cap_meta["pack"] == "cua"
+    assert cap_meta["original_width"] == 1920 and max(cap_meta["width"], cap_meta["height"]) <= 1440
+    assert Path(cap_meta["saved_path"]).is_file()
+
+    blocked_cap = multimodal.finalize_captured_image_artifact(
+        buf_cap.getvalue(),
+        save_path=str(outside / "escape.png"),
+        guard=g,
+        workspace_root=str(ws),
+        tool_name="browser_use",
+        error_meta={"pack": "browser"},
+    )
+    assert isinstance(blocked_cap, dict) and blocked_cap["ok"] is False
+    assert blocked_cap["blocked_by_guardrail"] is True and blocked_cap["pack"] == "browser"
+
+    # 4) Codex-11: zero `json.loads` calls inside `process_fetched_http_media` & `inspect_skill_resource_multimodal`
+    scanned_buf = io.BytesIO()
+    pdf_w = pypdf.PdfWriter()
+    pdf_w.add_blank_page(width=400, height=400)
+    pdf_w.write(scanned_buf)
+    scanned_bytes = scanned_buf.getvalue()
+
+    svg_asset = ws / "diagram.svg"
+    svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg" width="120" height="80"><rect width="120" height="80" fill="#2563eb"/></svg>'
+    svg_asset.write_bytes(svg_bytes)
+    png_asset = ws / "icon.png"
+    png_bytes = _make_tiny_rgb_png(16, 16, (10, 200, 120))
+    png_asset.write_bytes(png_bytes)
+    pdf_asset = ws / "slide.pdf"
+    pdf_asset.write_bytes(scanned_bytes)
+
+    loads_calls: List[str] = []
+    real_loads = json.loads
+
+    def _spy_loads(s: Any, *a: Any, **kw: Any) -> Any:
+        if sys._getframe(1).f_globals.get("__name__") == "cosmos_mcp.core.multimodal":
+            loads_calls.append(str(s)[:60])
+        return real_loads(s, *a, **kw)
+
+    monkeypatch.setattr(multimodal.json, "loads", _spy_loads)
+    w_pdf = multimodal.process_fetched_http_media(
+        scanned_bytes,
+        content_type="application/pdf",
+        url="https://example.com/scanned.pdf",
+    )
+    assert isinstance(w_pdf, list) and len(w_pdf) == 2
+    s_svg = multimodal.inspect_skill_resource_multimodal(svg_asset, svg_bytes)
+    assert s_svg is not None and s_svg["ok"] is True and len(s_svg["content_blocks"]) == 2
+    s_png = multimodal.inspect_skill_resource_multimodal(png_asset, png_bytes)
+    assert s_png is not None and s_png["ok"] is True and s_png["image_meta"]["original_width"] == 16
+    s_pdf = multimodal.inspect_skill_resource_multimodal(pdf_asset, scanned_bytes)
+    assert s_pdf is not None and s_pdf["ok"] is True and len(s_pdf["content_blocks"]) == 2
+    assert loads_calls == [], f"Expected 0 internal json.loads round-trips (Codex-11), got {loads_calls}"
+

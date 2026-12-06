@@ -34,6 +34,20 @@ import urllib.request
 import uuid
 import zlib
 
+from cosmos_mcp.core.config import (
+    apply_endpoint_secret_to_url,
+    endpoint_secret_path,
+    load_endpoint_secret,
+    save_endpoint_secret,
+)
+from cosmos_mcp.core.crypto_box import (
+    CLOUDFLARE_API_TOKEN_SLOT,
+    VPS_NODE_SECRET_SLOT,
+    WORKERS_TUNNEL_SECRET_SLOT,
+    _atomic_write_secret_bytes,
+    shred_file_securely,
+)
+
 CLOUDFLARE_TOKEN_TEMPLATE_URL = (
     "https://dash.cloudflare.com/profile/api-tokens"
     "?permissionGroupKeys=%5B%7B%22key%22%3A%22workers_scripts%22%2C%22type%22%3A%22edit%22%7D"
@@ -870,81 +884,11 @@ def _norm_prefix(prefix: str) -> str:
 
 
 def _atomic_write_bytes(target: Path, data: bytes, *, mode_override: int = 0o600) -> None:
-    target = Path(target).expanduser().resolve()
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_p: Optional[Path] = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tf:
-            tf.write(data)
-            tf.flush()
-            with contextlib.suppress(OSError):
-                os.fsync(tf.fileno())
-            tmp_p = Path(tf.name)
-        if sys.platform != "win32" and mode_override is not None:
-            with contextlib.suppress(OSError):
-                os.chmod(tmp_p, mode_override)
-        for att in range(8):
-            try:
-                os.replace(str(tmp_p), str(target))
-                break
-            except PermissionError:
-                if sys.platform != "win32" or att >= 7:
-                    raise
-                time.sleep(0.015 * (att + 1))
-    finally:
-        if tmp_p is not None and tmp_p.exists():
-            with contextlib.suppress(OSError):
-                tmp_p.unlink()
-
-
-def _atomic_write_secret_text(target: Path, text: str) -> None:
-    try:
-        from cosmos_mcp.core.fs_tx import atomic_write_text
-
-        atomic_write_text(Path(target).expanduser().resolve(), text, mode_override=0o600)
-    except ImportError:
-        _atomic_write_bytes(target, text.encode("utf-8"), mode_override=0o600)
+    _atomic_write_secret_bytes(target, data, mode_override=mode_override)
 
 
 def _shred_secret_file(file_path: Path) -> bool:
-    """Zero-overwrite, fsync, truncate(0), and unlink a sensitive credential file."""
-    p = Path(file_path)
-    if not p.exists() and not p.is_symlink():
-        return False
-    try:
-        if p.is_symlink() or not p.is_file():
-            p.unlink(missing_ok=True)
-            return True
-        with contextlib.suppress(OSError):
-            os.chmod(p, 0o600)
-        size = max(int(p.stat().st_size), 128)
-        zeros = b"\x00" * min(size, 65536)
-        with p.open("r+b") as fh:
-            fh.seek(0)
-            rem = size
-            while rem > 0:
-                step = min(rem, len(zeros))
-                fh.write(zeros[:step])
-                rem -= step
-            fh.flush()
-            with contextlib.suppress(OSError):
-                os.fsync(fh.fileno())
-            fh.seek(0)
-            fh.truncate(0)
-            fh.flush()
-            with contextlib.suppress(OSError):
-                os.fsync(fh.fileno())
-        p.unlink(missing_ok=True)
-        return True
-    except OSError:
-        with contextlib.suppress(OSError):
-            p.unlink(missing_ok=True)
-        return True
+    return shred_file_securely(file_path, missing_ok=True)
 
 
 def _detect_system_proxy(scheme: str = "https", target_host: str = "") -> str:
@@ -1605,22 +1549,14 @@ def export_identity_recovery_png(
     master_seed = seed_p.read_bytes()
 
     wt_sec = ""
-    wt_p = workers_tunnel_secret_path(st_root, prefix=eff_prefix)
-    if wt_p.is_file():
-        with contextlib.suppress(OSError):
-            wt_sec = wt_p.read_text(encoding="utf-8", errors="replace").strip()
+    with contextlib.suppress(OSError, ValueError):
+        wt_sec = WORKERS_TUNNEL_SECRET_SLOT.load(st_root, prefix=eff_prefix)
 
     vps_sec = ""
-    vps_sec_fn = f"vps_node_secret_{eff_prefix}.txt" if eff_prefix != "pc" else "vps_node_secret.txt"
-    vps_sec_p = st_root / "secrets" / vps_sec_fn
-    if vps_sec_p.is_file():
-        with contextlib.suppress(OSError):
-            vps_sec = vps_sec_p.read_text(encoding="utf-8", errors="replace").strip()
+    with contextlib.suppress(OSError, ValueError):
+        vps_sec = VPS_NODE_SECRET_SLOT.load(st_root, prefix=eff_prefix)
 
-    from cosmos_mcp.core.config import load_endpoint_secret
-
-    ep_sec_clean = load_endpoint_secret(st_root, prefix=eff_prefix)
-    ep_sec_raw = ep_sec_clean
+    ep_sec_raw = load_endpoint_secret(st_root, prefix=eff_prefix)
     if not ep_sec_raw:
         ep_sec_p = endpoint_secret_path(st_root, prefix=eff_prefix)
         if ep_sec_p.is_file():
@@ -1773,19 +1709,11 @@ def import_identity_recovery_png(
 
     wt_sec = str(bundle.get("workers_tunnel_secret") or "").strip()
     if wt_sec:
-        wt_p = workers_tunnel_secret_path(st_root, prefix=eff_prefix)
-        _atomic_write_secret_text(wt_p, wt_sec + "\n")
+        WORKERS_TUNNEL_SECRET_SLOT.save(st_root, wt_sec, prefix=eff_prefix)
 
     vps_sec_restored = str(bundle.get("vps_node_secret") or "").strip()
     if vps_sec_restored:
-        vps_fn = f"vps_node_secret_{eff_prefix}.txt" if eff_prefix != "pc" else "vps_node_secret.txt"
-        _atomic_write_secret_text(st_root / "secrets" / vps_fn, vps_sec_restored + "\n")
-
-    from cosmos_mcp.core.config import (
-        apply_endpoint_secret_to_url,
-        load_endpoint_secret,
-        save_endpoint_secret,
-    )
+        VPS_NODE_SECRET_SLOT.save(st_root, vps_sec_restored, prefix=eff_prefix)
 
     has_endpoint_secret = False
     restored_ep_secret = ""
@@ -1797,8 +1725,6 @@ def import_identity_recovery_png(
         except ValueError:
             ep_dst = endpoint_secret_path(st_root, prefix=eff_prefix)
             _atomic_write_bytes(ep_dst, raw_ep_restored.encode("utf-8"), mode_override=0o600)
-            with contextlib.suppress(OSError):
-                os.chmod(ep_dst, 0o600)
             has_endpoint_secret = True
 
     srvus_obj = bundle.get("srvus_ed25519")
@@ -1934,71 +1860,38 @@ def import_identity_recovery_png(
 # Card 2A: Secret Helpers & Cloudflare v4 REST API 4-Step Idempotent Deployer
 # ---------------------------------------------------------------------------
 
-def endpoint_secret_path(state_root: Path, prefix: str = "pc") -> Path:
-    eff = _norm_prefix(prefix)
-    fn = f"endpoint_secret_{eff}.txt" if eff != "pc" else "endpoint_secret.txt"
-    return Path(state_root).expanduser().resolve() / "secrets" / fn
-
-
 def cloudflare_api_token_secret_path(state_root: Path, prefix: str = "pc") -> Path:
-    eff = _norm_prefix(prefix)
-    fn = f"cloudflare_api_token_{eff}.txt" if eff != "pc" else "cloudflare_api_token.txt"
-    return Path(state_root).expanduser().resolve() / "secrets" / fn
+    return CLOUDFLARE_API_TOKEN_SLOT.path(state_root, _norm_prefix(prefix))
 
 
 def workers_tunnel_secret_path(state_root: Path, prefix: str = "pc") -> Path:
-    eff = _norm_prefix(prefix)
-    fn = f"workers_tunnel_secret_{eff}.txt" if eff != "pc" else "workers_tunnel_secret.txt"
-    return Path(state_root).expanduser().resolve() / "secrets" / fn
+    return WORKERS_TUNNEL_SECRET_SLOT.path(state_root, _norm_prefix(prefix))
 
 
 def _normalize_api_token(raw: str) -> str:
-    s = (raw or "").strip().strip("\"'")
-    if s.lower().startswith("bearer "):
-        s = s[7:].strip()
-    return s
+    return CLOUDFLARE_API_TOKEN_SLOT.normalizer(raw or "")
 
 
 def shred_cloudflare_api_token(state_root: Path, prefix: str = "pc") -> bool:
-    """Zero-overwrite and delete any persisted `cloudflare_api_token[_<prefix>].txt` (burn-after-deploy)."""
-    st_root = Path(state_root).expanduser().resolve()
-    p = cloudflare_api_token_secret_path(st_root, prefix=prefix)
-    shredded = _shred_secret_file(p)
-    # Also purge any undo/trash copies of cloudflare_api_token for this prefix
-    for sub in (".undo_history", "trash", ".trash"):
-        v_dir = st_root / sub
-        if v_dir.is_dir():
-            for cand in list(v_dir.rglob("*cloudflare_api_token*")):
-                if cand.is_file() or cand.is_symlink():
-                    _shred_secret_file(cand)
-    return shredded
+    """Securely shred any persisted `cloudflare_api_token` vault/plaintext & trash copies."""
+    return CLOUDFLARE_API_TOKEN_SLOT.shred(
+        state_root,
+        _norm_prefix(prefix),
+        purge_trash_pattern="*cloudflare_api_token*",
+    )
 
 
-def purge_cloudflare_api_token(state_root: Path, prefix: str = "pc") -> bool:
-    """Alias for `shred_cloudflare_api_token` ensuring zero Cloudflare API token residue on disk."""
-    return shred_cloudflare_api_token(state_root, prefix=prefix)
+purge_cloudflare_api_token = shred_cloudflare_api_token
 
 
 def load_cloudflare_api_token(state_root: Path, prefix: str = "pc") -> str:
-    """Load Cloudflare API token from `<state_root>/secrets/cloudflare_api_token[_<prefix>].txt` if present."""
-    p = cloudflare_api_token_secret_path(state_root, prefix=prefix)
-    if p.is_file():
-        with contextlib.suppress(OSError):
-            return _normalize_api_token(p.read_text(encoding="utf-8", errors="replace"))
+    with contextlib.suppress(OSError, ValueError):
+        return CLOUDFLARE_API_TOKEN_SLOT.load(state_root, _norm_prefix(prefix))
     return ""
 
 
 def load_or_create_workers_tunnel_secret(state_root: Path, prefix: str = "pc") -> str:
-    """Load or generate 256-bit `secrets.token_hex(32)` in `workers_tunnel_secret[_<prefix>].txt`."""
-    p = workers_tunnel_secret_path(state_root, prefix=prefix)
-    if p.is_file():
-        with contextlib.suppress(OSError):
-            existing = p.read_text(encoding="utf-8", errors="replace").strip()
-            if len(existing) >= 32:
-                return existing
-    secret_val = secrets.token_hex(32)
-    _atomic_write_secret_text(p, secret_val + "\n")
-    return secret_val
+    return WORKERS_TUNNEL_SECRET_SLOT.get_or_create(state_root, _norm_prefix(prefix), min_length=32)
 
 
 def _build_cf_api_openers(api_base_url: str) -> List[urllib.request.OpenerDirector]:
@@ -2534,7 +2427,6 @@ def save_workers_custom_domain_local(
     """Bind or clear a custom domain locally on an already-deployed Cloudflare Worker without requiring an API token."""
     st_root = Path(state_root).expanduser().resolve()
     eff_prefix = _norm_prefix(prefix)
-    sec_p = workers_tunnel_secret_path(st_root, prefix=eff_prefix)
     existing_cfg = _read_merged_service_config(st_root, eff_prefix)
     wd_base = str(existing_cfg.get("workers_dev_url") or "").strip().rstrip("/")
     subd = str(existing_cfg.get("workers_subdomain") or existing_cfg.get("workers_dev_subdomain") or "").strip()
@@ -2542,7 +2434,7 @@ def save_workers_custom_domain_local(
     wd_host = (urlsplit(wd_base).hostname or "").strip().lower()
     if (not wd_base or not wd_host.endswith(".workers.dev")) and subd and sc_name:
         wd_base = f"https://{sc_name}.{subd}.workers.dev"
-    if not sec_p.is_file() or not wd_base:
+    if not WORKERS_TUNNEL_SECRET_SLOT.exists(st_root, prefix=eff_prefix) or not wd_base:
         return {
             "ok": False,
             "error": "workers_not_deployed",

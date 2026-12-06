@@ -165,6 +165,7 @@ def dirty_http_server() -> Tuple[str, ThreadingHTTPServer]:
         th.join(timeout=3.0)
 
 
+@pytest.mark.browser
 @pytest.mark.skipif(find_system_chromium_binary() is None, reason="Requires local Edge/Chrome/Chromium binary")
 def test_browser_pack_hidden_dom_filtering_scroll_select_tabs_download_and_login_window(
     tmp_path: Path,

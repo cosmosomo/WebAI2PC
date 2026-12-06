@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import secrets
 import ssl
+import stat
 import struct
 import subprocess
 import sys
@@ -26,7 +27,6 @@ import pytest
 from cosmos_mcp.core import config as core_config
 from cosmos_mcp.core import crypto_box
 from cosmos_mcp.core.config import (
-    _stdlib_vault_encrypt,
     dpapi_connection_vault_path,
     enc_connection_vault_path,
     generate_endpoint_secret,
@@ -39,24 +39,44 @@ from cosmos_mcp.core.config import (
 from cosmos_mcp.core.crypto_box import (
     AEAD_ALG_AES_GCM,
     AEAD_ALG_STDLIB_FALLBACK,
+    CLOUDFLARE_API_TOKEN_SLOT,
+    ENDPOINT_SECRET_SLOT,
     KEY_BACKEND_LOCAL_KEYFILE,
     KEY_BACKEND_MACOS_KEYCHAIN,
     KEY_BACKEND_WIN32_DPAPI,
     MACOS_KEYCHAIN_SERVICE,
+    TypedSecretSlot,
+    VPS_NODE_SECRET_SLOT,
+    WORKERS_TUNNEL_SECRET_SLOT,
     aead_decrypt_envelope,
     aead_encrypt_envelope,
     load_or_create_vault_root_key,
     local_vault_key_path,
     seal_secret_value,
     secret_vault_json_path,
+    shred_file_securely,
     unseal_secret_value,
     vault_root_dpapi_path,
     vault_salt_path,
 )
 from cosmos_mcp.core.fs_tx import atomic_write_json
 from cosmos_mcp.launcher import cf_workers_gateway as cfgw
+from cosmos_mcp.launcher import doctor, tunnels
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+
+# Frozen historical v1 (`pbkdf2-hmac-ctr-sha256`, 60,000 rounds, AAD `cosmos-vault-v1:pc`) vector
+# decoupling regression coverage from `config._stdlib_vault_encrypt` (retired in Wave 1 B3).
+_FROZEN_LEGACY_V1_SEED_HEX = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+_FROZEN_LEGACY_V1_PLAINTEXT = "98765-ZYXWV-UTSRQ-PNMLK"
+_FROZEN_LEGACY_V1_ENVELOPE: Dict[str, Any] = {
+    "v": 1,
+    "alg": "pbkdf2-hmac-ctr-sha256",
+    "salt": "oaKjpKWmp6ixsrO0tba3uA",
+    "nonce": "wcLDxMXGx8jR0tPU1dbX2A",
+    "ct": "pbwwTZx_1TYihePTYrhzLZVmxxXwy6g",
+    "tag": "98bfe2cbae94e73700edf574df53ca4f31a861ea5b4d19936e315b456af6598f",
+}
 
 
 def _extract_png_chunk_bytes(png_bytes: bytes, target_type: bytes) -> bytes:
@@ -89,6 +109,8 @@ def test_core_modules_zero_third_party_top_level_imports_and_ci_preflight() -> N
     checked_rels = (
         "src/cosmos_mcp/core/crypto_box.py",
         "src/cosmos_mcp/core/config.py",
+        "src/cosmos_mcp/launcher/doctor.py",
+        "src/cosmos_mcp/launcher/tunnels.py",
         "src/cosmos_mcp/launcher/cf_workers_gateway.py",
         "tests/test_crypto_vault_aead.py",
     )
@@ -357,6 +379,7 @@ def test_config_connection_password_v2_aead_and_legacy_v1_seamless_upgrade(tmp_p
     assert core_config._dpapi_protect_bytes is crypto_box._dpapi_protect_bytes
     assert core_config._dpapi_unprotect_bytes is crypto_box._dpapi_unprotect_bytes
     assert load_connection_password is load_encrypted_connection_password
+    assert not hasattr(core_config, "_stdlib_vault_encrypt")
 
     # 1) New writes always emit v=2 `aes-256-gcm` and stay independent of `master_seed.bin`
     st_new = tmp_path / "state_v2_pw"
@@ -382,15 +405,32 @@ def test_config_connection_password_v2_aead_and_legacy_v1_seamless_upgrade(tmp_p
     st_v1 = tmp_path / "state_legacy_v1"
     sec_v1 = st_v1 / "secrets"
     sec_v1.mkdir(parents=True)
-    legacy_seed = secrets.token_bytes(32)
+    legacy_seed = bytes.fromhex(_FROZEN_LEGACY_V1_SEED_HEX)
     (sec_v1 / "master_seed.bin").write_bytes(legacy_seed)
-    legacy_pw = "98765-ZYXWV-UTSRQ-PNMLK"
-    v1_doc = _stdlib_vault_encrypt(legacy_pw, legacy_seed, "cosmos-vault-v1:pc")
+    legacy_pw = _FROZEN_LEGACY_V1_PLAINTEXT
+    v1_doc = dict(_FROZEN_LEGACY_V1_ENVELOPE)
     assert v1_doc["v"] == 1 and v1_doc["alg"] == "pbkdf2-hmac-ctr-sha256"
     enc_v1_p = enc_connection_vault_path(st_v1, "pc")
     atomic_write_json(enc_v1_p, v1_doc, mode_override=0o600)
 
-    assert load_connection_password(st_v1, "pc") == legacy_pw
+    # 2a) Tampered ciphertext byte MUST be rejected by HMAC verification and NEVER upgrade corrupted data to v2
+    st_v1_tampered = tmp_path / "state_legacy_v1_tampered"
+    sec_v1_tampered = st_v1_tampered / "secrets"
+    sec_v1_tampered.mkdir(parents=True)
+    (sec_v1_tampered / "master_seed.bin").write_bytes(legacy_seed)
+    raw_v1_ct = bytearray(base64.urlsafe_b64decode(v1_doc["ct"] + "=" * (-len(v1_doc["ct"]) % 4)))
+    raw_v1_ct[0] ^= 0x01
+    tampered_v1_doc = {
+        **v1_doc,
+        "ct": base64.urlsafe_b64encode(bytes(raw_v1_ct)).decode("ascii").rstrip("="),
+    }
+    tampered_enc_p = enc_connection_vault_path(st_v1_tampered, "pc")
+    atomic_write_json(tampered_enc_p, tampered_v1_doc, mode_override=0o600)
+    assert load_encrypted_connection_password(st_v1_tampered, "pc") == ""
+    assert json.loads(tampered_enc_p.read_text(encoding="utf-8"))["v"] == 1
+
+    # 2b) Authentic frozen v1 envelope decrypts via public API and upgrades in-place to v2 AEAD
+    assert load_encrypted_connection_password(st_v1, "pc") == legacy_pw
 
     # Verify `connection.enc` was upgraded in-place to v=2 `aes-256-gcm` under `vault_root_key`
     upgraded_doc = json.loads(enc_v1_p.read_text(encoding="utf-8"))
@@ -564,3 +604,146 @@ def test_cf_workers_gateway_enforces_tls_1_2_minimum_on_all_ssl_contexts() -> No
                         f"Line {stmt.lineno} `ssl.create_default_context()` not followed by TLSv1_2 floor: {nxt_src}"
                     )
     assert found_calls >= 4
+
+
+def test_shred_file_securely_multipass_fsync_and_readonly_red_sample(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `shred_file_securely` strips read-only attributes, performs random+zero fsync passes, & truncates inode."""
+    missing_p = tmp_path / "does_not_exist.secret"
+    assert shred_file_securely(missing_p, missing_ok=True) is False
+    with pytest.raises(FileNotFoundError):
+        shred_file_securely(missing_p, missing_ok=False)
+
+    ro_secret = tmp_path / "readonly_token.secret"
+    marker = b"SUPER_SENSITIVE_READONLY_PAYLOAD_2026_" * 5
+    ro_secret.write_bytes(marker)
+    ro_hardlink = tmp_path / "readonly_token.hardlink"
+    os.link(ro_secret, ro_hardlink)
+
+    os.chmod(ro_secret, stat.S_IREAD)
+    if sys.platform == "win32":
+        import ctypes
+
+        ctypes.windll.kernel32.SetFileAttributesW(str(ro_secret), 0x1)  # FILE_ATTRIBUTE_READONLY
+
+    # Red-sample check: confirm OS genuinely blocks raw in-place `"r+b"` open while read-only bit is set
+    with pytest.raises(PermissionError):
+        with ro_secret.open("r+b"):
+            pass
+
+    fsync_passes: List[bytes] = []
+    real_fsync = os.fsync
+
+    def _record_fsync(fd: int) -> None:
+        if ro_hardlink.is_file():
+            snap = ro_hardlink.read_bytes()
+            if snap:
+                fsync_passes.append(snap)
+        real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", _record_fsync)
+    assert shred_file_securely(ro_secret, passes=2, missing_ok=False) is True
+    assert not ro_secret.exists()
+
+    # Pass 1 wrote random non-zero bytes != original marker; Pass 2 wrote 100% 0x00 bytes >= marker length; then truncate(0)
+    assert len(fsync_passes) >= 2
+    assert any(len(b) >= len(marker) and b != marker and set(b) != {0} for b in fsync_passes)
+    assert any(len(b) >= len(marker) and set(b) == {0} for b in fsync_passes)
+    assert ro_hardlink.stat().st_size == 0
+    assert ro_hardlink.read_bytes() == b""
+
+
+def test_typed_secret_slot_lifecycle_auto_upgrade_tamper_rejection_and_delegation(
+    tmp_path: Path,
+) -> None:
+    """Verify `TypedSecretSlot` sealing, legacy plaintext in-place upgrade, tamper rejection, & cross-module slots."""
+    st_root = tmp_path / "slot_state"
+    sec_dir = st_root / "secrets"
+    sec_dir.mkdir(parents=True)
+
+    slot = TypedSecretSlot(
+        "api_cred",
+        seal_at_rest=True,
+        legacy_filenames=("old_cred_{prefix}.txt",),
+        normalizer=lambda s: s.strip(),
+        validator=lambda s: len(s) >= 8,
+    )
+    assert slot.load(st_root, "work") == ""
+    with pytest.raises(ValueError):
+        slot.save(st_root, "short", "work")
+
+    # 1) Legacy plaintext file auto-seals into `.vault.json` on first `load()` and shreds plaintext inode
+    leg_p = sec_dir / "old_cred_work.txt"
+    leg_p.write_text("  legacy-secret-value-9988  \n", encoding="utf-8")
+    leg_hl = tmp_path / "old_cred_work.hl"
+    os.link(leg_p, leg_hl)
+
+    loaded = slot.load(st_root, "work")
+    assert loaded == "legacy-secret-value-9988"
+    vault_p = slot.vault_path(st_root, "work")
+    assert vault_p.is_file()
+    assert not leg_p.exists()
+    assert leg_hl.stat().st_size == 0
+    assert b"legacy-secret-value-9988" not in vault_p.read_bytes()
+    assert json.loads(vault_p.read_bytes().decode("utf-8"))["alg"] == AEAD_ALG_AES_GCM
+
+    # 2) Tampered `.vault.json` MUST raise ValueError and NEVER fall back to a planted decoy plaintext file
+    decoy_plain = slot.plaintext_path(st_root, "work")
+    decoy_plain.write_text("attacker-planted-plaintext-fallback\n", encoding="utf-8")
+
+    env_doc = json.loads(vault_p.read_text(encoding="utf-8"))
+    ct_mut = bytearray(base64.b64decode(env_doc["ct"]))
+    ct_mut[0] ^= 0x01
+    tampered_doc = {**env_doc, "ct": base64.b64encode(bytes(ct_mut)).decode("ascii")}
+    atomic_write_json(vault_p, tampered_doc, mode_override=0o600)
+
+    with pytest.raises(ValueError, match="AEAD"):
+        slot.load(st_root, "work")
+
+    # 3) `shred()` destroys both `.vault.json` and plaintext residue and resets `exists()` / cache
+    assert slot.shred(st_root, "work") is True
+    assert not vault_p.exists()
+    assert not decoy_plain.exists()
+    assert slot.exists(st_root, "work") is False
+    assert slot.load(st_root, "work") == ""
+
+    # 4) Verify canonical production slots across `config`, `tunnels`, `cf_workers_gateway`, and `doctor`
+    ep_val = save_endpoint_secret(st_root, generate_endpoint_secret(24), prefix="pc")
+    assert ENDPOINT_SECRET_SLOT.vault_path(st_root, "pc").is_file()
+    assert not ENDPOINT_SECRET_SLOT.plaintext_path(st_root, "pc").exists()
+    assert load_endpoint_secret(st_root, "pc") == ep_val
+    core_config.clear_endpoint_secret(st_root, "pc")
+    assert load_endpoint_secret(st_root, "pc") == ""
+
+    cf_named_tok = "eyJhIjoiY2YtbmFtZWQtdHVuLXRva2VuLXYyIn0="
+    assert tunnels.save_tunnel_token(st_root, f"cloudflared service install {cf_named_tok}", prefix="pc") == cf_named_tok
+    assert tunnels.TUNNEL_TOKEN_SLOT.vault_path(st_root, "pc").is_file()
+    assert tunnels.load_tunnel_token(st_root, prefix="pc") == cf_named_tok
+    assert tunnels.save_tunnel_token(st_root, "", prefix="pc") == ""
+    assert tunnels.load_tunnel_token(st_root, prefix="pc") == ""
+
+    wt_sec = cfgw.load_or_create_workers_tunnel_secret(st_root, prefix="pc")
+    assert len(wt_sec) == 64
+    assert WORKERS_TUNNEL_SECRET_SLOT.vault_path(st_root, "pc").is_file()
+    assert cfgw.workers_tunnel_secret_path(st_root, "pc") == WORKERS_TUNNEL_SECRET_SLOT.vault_path(st_root, "pc")
+    assert cfgw.load_or_create_workers_tunnel_secret(st_root, prefix="pc") == wt_sec
+
+    CLOUDFLARE_API_TOKEN_SLOT.save(st_root, "Bearer cf_burn_token_123456", prefix="pc")
+    trash_copy = st_root / ".undo_history" / "cloudflare_api_token_bak.txt"
+    trash_copy.parent.mkdir(parents=True, exist_ok=True)
+    trash_copy.write_text("cf_burn_token_123456\n", encoding="utf-8")
+    assert cfgw.load_cloudflare_api_token(st_root, "pc") == "cf_burn_token_123456"
+    assert cfgw.shred_cloudflare_api_token(st_root, "pc") is True
+    assert cfgw.load_cloudflare_api_token(st_root, "pc") == ""
+    assert not trash_copy.exists()
+
+    vps_sec = tunnels.load_or_create_vps_node_secret(st_root, prefix="pc")
+    assert len(vps_sec) == 64
+    assert VPS_NODE_SECRET_SLOT.plaintext_path(st_root, "pc").is_file()
+
+    doc_tmp = tmp_path / "doctor_shred_target.bin"
+    doc_tmp.write_bytes(b"SENSITIVE_DOCTOR_BYTES" * 8)
+    doctor._shred_file_in_place(doc_tmp)
+    assert not doc_tmp.exists()

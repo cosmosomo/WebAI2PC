@@ -608,6 +608,7 @@ def test_tri_layer_alignment_details_sessions_readonly_ws_ssh_key_secret_and_doc
 # ==============================================================================
 
 
+@pytest.mark.browser
 def test_headless_multigw_ui_antiflush_dual_ready_and_readonly_workspace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -815,6 +816,7 @@ def test_headless_multigw_ui_antiflush_dual_ready_and_readonly_workspace(
             assert diag["jsErrors"] == []
 
 
+@pytest.mark.browser
 def test_studio_ui_accordion_draft_survival_and_chatgpt_copy(tmp_path: Path) -> None:
     """Verify accordion draft survival across pollOnce, switch stopPropagation, style packs, and ChatGPT copy endpoints."""
     st_dir = tmp_path / "st_wave8_fused"
@@ -945,6 +947,7 @@ def test_studio_ui_accordion_draft_survival_and_chatgpt_copy(tmp_path: Path) -> 
             assert driver.get_runtime_diagnostics()["jsErrors"] == []
 
 
+@pytest.mark.browser
 def test_workers_dev_synchronous_gemini_open_and_proxy_alert_ui(tmp_path: Path) -> None:
     """Verify clicking Gemini connect opens synchronously (avoiding popup block) and surfaces proxy alert when workers.dev probe fails."""
     state_dir = tmp_path / "state_workers_open"
@@ -1043,6 +1046,7 @@ def test_workers_dev_synchronous_gemini_open_and_proxy_alert_ui(tmp_path: Path) 
             assert driver.get_runtime_diagnostics()["jsErrors"] == []
 
 
+@pytest.mark.browser
 def test_chatgpt_assist_connect_copy_gateway_ready_gate_and_zero_secrets(tmp_path: Path) -> None:
     """Verify ChatGPT one-click @Plugin Creator prompt copy with /c/ pre-authorized URL, UI subtraction, and /tutorials sync."""
     at_sym = chr(64)
@@ -1414,6 +1418,7 @@ def test_tools_pane_auto_inject_rules_and_i18n_alignment() -> None:
         assert f'"{phrase}":' in bp_txt
 
 
+@pytest.mark.browser
 def test_settings_auth_pane_live_controls_pat_state_revision_and_env_locks(tmp_path: Path) -> None:
     """Verify `#settings-pane-auth` live pair/verify codes, `reveal_password`/`rotate_password`,
     `rotate_pair_code`, inline PAT mint/revoke, and `pollOnce` `state_revision` + `env_locks` sync.

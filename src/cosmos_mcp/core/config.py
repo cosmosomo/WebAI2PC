@@ -21,13 +21,10 @@ from typing import Any, Callable, Dict, Iterable, List, Mapping, MutableMapping,
 from urllib.parse import urlsplit
 
 from cosmos_mcp.core.crypto_box import (
-    KEY_BACKEND_LOCAL_KEYFILE,
-    KEY_BACKEND_WIN32_DPAPI,
+    CONNECTION_PASSWORD_SLOT,
+    ENDPOINT_SECRET_SLOT,
     _dpapi_protect_bytes,
     _dpapi_unprotect_bytes,
-    aead_decrypt_envelope,
-    aead_encrypt_envelope,
-    load_or_create_vault_root_key,
 )
 from cosmos_mcp.core.fs_tx import (
     apply_current_user_only_acl,
@@ -1382,29 +1379,20 @@ def generate_readable_password(length: int = 20) -> str:
     return "-".join(raw_chars[idx : idx + 5] for idx in range(0, eff_len, 5))
 
 
-def dpapi_connection_vault_path(state_root: Path, prefix: str = "pc") -> Path:
-    eff_p = normalize_prefix(prefix)
-    fname = f"connection_{eff_p}.dpapi" if eff_p != "pc" else "connection.dpapi"
-    return Path(state_root) / "secrets" / fname
+def dpapi_connection_vault_path(state_root: Union[str, Path], prefix: str = "pc") -> Path:
+    dp = CONNECTION_PASSWORD_SLOT.dpapi_path(state_root, normalize_prefix(prefix))
+    assert dp is not None
+    return dp
 
 
-def enc_connection_vault_path(state_root: Path, prefix: str = "pc") -> Path:
-    eff_p = normalize_prefix(prefix)
-    fname = f"connection_{eff_p}.enc" if eff_p != "pc" else "connection.enc"
-    return Path(state_root) / "secrets" / fname
+def enc_connection_vault_path(state_root: Union[str, Path], prefix: str = "pc") -> Path:
+    return CONNECTION_PASSWORD_SLOT.vault_path(state_root, normalize_prefix(prefix))
 
 
 def plaintext_wiped_flag_path(state_root: Path, prefix: str = "pc") -> Path:
     eff_p = normalize_prefix(prefix)
     fname = f"plaintext_pw_wiped_{eff_p}.flag" if eff_p != "pc" else "plaintext_pw_wiped.flag"
     return Path(state_root) / "secrets" / fname
-
-
-def _load_or_create_local_vault_key(secrets_dir: Path, eff_prefix: str = "pc") -> bytes:
-    """Resolve dedicated 32-byte local vault key (`local_vault[_<prefix>].key`), never reusing `master_seed`."""
-    st_root = secrets_dir.parent
-    root_key, _ = load_or_create_vault_root_key(st_root, prefix=eff_prefix, force_stdlib_only=True)
-    return root_key
 
 
 def _iter_legacy_v1_vault_keys(secrets_dir: Path, eff_prefix: str = "pc") -> List[bytes]:
@@ -1422,10 +1410,7 @@ def _iter_legacy_v1_vault_keys(secrets_dir: Path, eff_prefix: str = "pc") -> Lis
         if kp.is_file():
             with contextlib.suppress(Exception):
                 kb = kp.read_bytes()
-                if len(kb) == 32:
-                    _push(kb)
-                elif len(kb) >= 64:
-                    _push(bytes.fromhex(kb.decode("ascii", errors="ignore").strip()[:64]))
+                _push(kb if len(kb) == 32 else bytes.fromhex(kb.decode("ascii", errors="ignore").strip()[:64]))
 
     seed_bins = [secrets_dir / "master_seed.bin"]
     if eff_prefix != "pc":
@@ -1444,58 +1429,27 @@ def _iter_legacy_v1_vault_keys(secrets_dir: Path, eff_prefix: str = "pc") -> Lis
     return out
 
 
-def _vault_ctr_stream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
-    out = bytearray()
-    counter = 0
-    while len(out) < length:
-        out.extend(hmac.new(enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest())
-        counter += 1
-    return bytes(out[:length])
-
-
-def _stdlib_vault_encrypt(plain_text: str, key_bytes: bytes, aad_str: str) -> Dict[str, Any]:
-    """Legacy `v=1` vault envelope constructor retained only for backward-compatibility regression tests."""
-    salt = secrets.token_bytes(16)
-    nonce = secrets.token_bytes(16)
-    dk = hashlib.pbkdf2_hmac("sha256", key_bytes, salt, 60000, dklen=64)
-    enc_key, mac_key = dk[:32], dk[32:]
-    pt_bytes = plain_text.encode("utf-8")
-    ks = _vault_ctr_stream(enc_key, nonce, len(pt_bytes))
-    ct = bytes(a ^ b for a, b in zip(pt_bytes, ks))
-    aad_b = aad_str.encode("utf-8")
-    mac = hmac.new(mac_key, aad_b + salt + nonce + ct, hashlib.sha256).hexdigest()
-    return {
-        "v": 1,
-        "alg": "pbkdf2-hmac-ctr-sha256",
-        "salt": base64.urlsafe_b64encode(salt).decode("ascii").rstrip("="),
-        "nonce": base64.urlsafe_b64encode(nonce).decode("ascii").rstrip("="),
-        "ct": base64.urlsafe_b64encode(ct).decode("ascii").rstrip("="),
-        "tag": mac,
-    }
-
-
 def _stdlib_vault_decrypt(doc: Mapping[str, Any], key_bytes: bytes, aad_str: str) -> str:
-    """Decrypt legacy `v=1` (`pbkdf2-hmac-ctr-sha256`) vault envelope during smooth v1 -> v2 upgrade."""
+    """Read-only decryptor for historical `v=1` (`pbkdf2-hmac-ctr-sha256`) vault envelopes."""
     def _b64d(val: str) -> bytes:
         s = str(val or "").strip()
-        pad = "=" * (-len(s) % 4)
-        return base64.urlsafe_b64decode(s + pad)
+        return base64.urlsafe_b64decode(s + ("=" * (-len(s) % 4)))
 
-    salt = _b64d(str(doc.get("salt") or ""))
-    nonce = _b64d(str(doc.get("nonce") or ""))
-    ct = _b64d(str(doc.get("ct") or ""))
+    salt, nonce, ct = _b64d(str(doc.get("salt") or "")), _b64d(str(doc.get("nonce") or "")), _b64d(str(doc.get("ct") or ""))
     tag = str(doc.get("tag") or "").strip()
     if len(salt) != 16 or len(nonce) != 16 or not tag:
         raise ValueError("Invalid vault envelope")
     dk = hashlib.pbkdf2_hmac("sha256", key_bytes, salt, 60000, dklen=64)
     enc_key, mac_key = dk[:32], dk[32:]
-    aad_b = aad_str.encode("utf-8")
-    exp_tag = hmac.new(mac_key, aad_b + salt + nonce + ct, hashlib.sha256).hexdigest()
+    exp_tag = hmac.new(mac_key, aad_str.encode("utf-8") + salt + nonce + ct, hashlib.sha256).hexdigest()
     if not hmac.compare_digest(tag, exp_tag):
         raise ValueError("Vault authentication tag mismatch")
-    ks = _vault_ctr_stream(enc_key, nonce, len(ct))
-    pt_bytes = bytes(a ^ b for a, b in zip(ct, ks))
-    return pt_bytes.decode("utf-8")
+    ks = bytearray()
+    ctr = 0
+    while len(ks) < len(ct):
+        ks.extend(hmac.new(enc_key, nonce + ctr.to_bytes(4, "big"), hashlib.sha256).digest())
+        ctr += 1
+    return bytes(a ^ b for a, b in zip(ct, ks)).decode("utf-8")
 
 
 def save_encrypted_connection_password(
@@ -1505,140 +1459,60 @@ def save_encrypted_connection_password(
     *,
     force_stdlib_enc: bool = False,
 ) -> Path:
-    """Persist `password_plain` via `load_or_create_vault_root_key` + v2 `aes-256-gcm` AEAD envelope."""
-    clean_pw = str(password_plain or "").strip()
-    if not clean_pw or clean_pw.startswith("("):
-        raise ValueError("Refusing to store empty or placeholder password in encrypted vault")
-    st_root = Path(state_root).expanduser().resolve()
-    eff_p = normalize_prefix(prefix)
-    sec_dir = st_root / "secrets"
-    sec_dir.mkdir(parents=True, exist_ok=True)
-    apply_current_user_only_acl(sec_dir)
-
-    root_key, key_backend = load_or_create_vault_root_key(
-        st_root,
-        prefix=eff_p,
+    """Persist `password_plain` via `CONNECTION_PASSWORD_SLOT` v2 `aes-256-gcm` AEAD envelope."""
+    return CONNECTION_PASSWORD_SLOT.save_envelope(
+        state_root,
+        password_plain,
+        prefix=normalize_prefix(prefix),
         force_stdlib_only=force_stdlib_enc,
     )
-    aad_v2 = f"cosmos-vault-v2:{eff_p}".encode("utf-8")
-    enc_doc = aead_encrypt_envelope(
-        root_key,
-        clean_pw.encode("utf-8"),
-        aad=aad_v2,
-        allow_stdlib_fallback=force_stdlib_enc,
-    )
-    enc_doc["key_backend"] = key_backend
-
-    dpapi_p = dpapi_connection_vault_path(st_root, eff_p)
-    enc_p = enc_connection_vault_path(st_root, eff_p)
-    if key_backend == KEY_BACKEND_WIN32_DPAPI and not force_stdlib_enc:
-        atomic_write_json(dpapi_p, enc_doc, mode_override=0o600)
-        apply_current_user_only_acl(dpapi_p)
-        if enc_p.exists():
-            with contextlib.suppress(OSError):
-                enc_p.unlink()
-        return dpapi_p
-
-    atomic_write_json(enc_p, enc_doc, mode_override=0o600)
-    apply_current_user_only_acl(enc_p)
-    if force_stdlib_enc and dpapi_p.exists():
-        with contextlib.suppress(OSError):
-            dpapi_p.unlink()
-    return enc_p
-
-
-def _upgrade_vault_envelope_in_place(
-    target_path: Path,
-    st_root: Path,
-    eff_p: str,
-    plain_pw: str,
-    *,
-    force_stdlib_only: bool = False,
-) -> None:
-    with contextlib.suppress(Exception):
-        root_key, key_backend = load_or_create_vault_root_key(
-            st_root,
-            prefix=eff_p,
-            force_stdlib_only=force_stdlib_only,
-        )
-        upgraded = aead_encrypt_envelope(
-            root_key,
-            plain_pw.encode("utf-8"),
-            aad=f"cosmos-vault-v2:{eff_p}".encode("utf-8"),
-            allow_stdlib_fallback=force_stdlib_only,
-        )
-        upgraded["key_backend"] = key_backend
-        atomic_write_json(target_path, upgraded, mode_override=0o600)
-        apply_current_user_only_acl(target_path)
 
 
 def load_encrypted_connection_password(state_root: Union[str, Path], prefix: str = "pc") -> str:
-    """Decrypt stored owner connection password (`v=2` `aes-256-gcm`, with seamless `v=1` DPAPI/PBKDF2 migration)."""
+    """Decrypt stored owner connection password (`v=2` `aes-256-gcm`, with seamless `v=1` DPAPI/PBKDF2 upgrade)."""
     st_root = Path(state_root).expanduser().resolve()
     eff_p = normalize_prefix(prefix)
-    sec_dir = st_root / "secrets"
-    aad_v2 = f"cosmos-vault-v2:{eff_p}".encode("utf-8")
-    entropy_v1 = f"cosmos-mcp:connection-password:v1:{eff_p}".encode("utf-8")
+    try:
+        v2_pw = CONNECTION_PASSWORD_SLOT.load_v2_or_none(st_root, eff_p)
+    except (OSError, ValueError):
+        return ""
+    if v2_pw is not None:
+        return v2_pw
 
     if sys.platform == "win32":
         cand_p = dpapi_connection_vault_path(st_root, eff_p)
         if cand_p.is_file():
-            try:
+            with contextlib.suppress(Exception):
                 raw_b = cand_p.read_bytes()
+                ct_b = raw_b
                 if raw_b.lstrip().startswith(b"{"):
                     parsed = json.loads(raw_b.decode("utf-8"))
-                    if isinstance(parsed, Mapping):
-                        ver = int(parsed.get("v") or 1)
-                        alg = str(parsed.get("alg") or "")
-                        if ver >= 2 and alg != KEY_BACKEND_WIN32_DPAPI:
-                            use_stdlib = parsed.get("key_backend") == KEY_BACKEND_LOCAL_KEYFILE
-                            rk, _ = load_or_create_vault_root_key(st_root, prefix=eff_p, force_stdlib_only=use_stdlib)
-                            pt = aead_decrypt_envelope(rk, parsed, aad=aad_v2).decode("utf-8").strip()
-                            if pt and not pt.startswith("("):
-                                return pt
-                        elif parsed.get("ct"):
-                            ct_b = base64.b64decode(str(parsed["ct"]))
-                            pt = _dpapi_unprotect_bytes(ct_b, entropy_v1).decode("utf-8").strip()
-                            if pt and not pt.startswith("("):
-                                _upgrade_vault_envelope_in_place(cand_p, st_root, eff_p, pt)
-                                return pt
-                else:
-                    pt = _dpapi_unprotect_bytes(raw_b, entropy_v1).decode("utf-8").strip()
+                    ct_b = base64.b64decode(str(parsed["ct"])) if isinstance(parsed, Mapping) and parsed.get("ct") else b""
+                if ct_b:
+                    pt = _dpapi_unprotect_bytes(ct_b, f"cosmos-mcp:connection-password:v1:{eff_p}".encode("utf-8")).decode("utf-8").strip()
                     if pt and not pt.startswith("("):
-                        _upgrade_vault_envelope_in_place(cand_p, st_root, eff_p, pt)
+                        with contextlib.suppress(Exception):
+                            CONNECTION_PASSWORD_SLOT.save_envelope(st_root, pt, prefix=eff_p, target_path=cand_p)
                         return pt
-            except Exception:
-                pass
 
     enc_p = enc_connection_vault_path(st_root, eff_p)
     if enc_p.is_file():
-        try:
+        with contextlib.suppress(Exception):
             doc = json.loads(enc_p.read_text(encoding="utf-8"))
-            if isinstance(doc, Mapping):
-                ver = int(doc.get("v") or 1)
-                if ver >= 2:
-                    use_stdlib = doc.get("key_backend") == KEY_BACKEND_LOCAL_KEYFILE
-                    rk, _ = load_or_create_vault_root_key(st_root, prefix=eff_p, force_stdlib_only=use_stdlib)
-                    pt = aead_decrypt_envelope(rk, doc, aad=aad_v2).decode("utf-8").strip()
-                    if pt and not pt.startswith("("):
-                        return pt
-                elif str(doc.get("alg") or "") == "pbkdf2-hmac-ctr-sha256":
-                    for leg_key in _iter_legacy_v1_vault_keys(sec_dir, eff_prefix=eff_p):
-                        try:
-                            pt = _stdlib_vault_decrypt(doc, leg_key, f"cosmos-vault-v1:{eff_p}").strip()
-                        except Exception:
-                            continue
+            if isinstance(doc, Mapping) and str(doc.get("alg") or "") == "pbkdf2-hmac-ctr-sha256":
+                for leg_key in _iter_legacy_v1_vault_keys(st_root / "secrets", eff_prefix=eff_p):
+                    with contextlib.suppress(Exception):
+                        pt = _stdlib_vault_decrypt(doc, leg_key, f"cosmos-vault-v1:{eff_p}").strip()
                         if pt and not pt.startswith("("):
-                            _upgrade_vault_envelope_in_place(
-                                enc_p,
-                                st_root,
-                                eff_p,
-                                pt,
-                                force_stdlib_only=(sys.platform != "win32"),
-                            )
+                            with contextlib.suppress(Exception):
+                                CONNECTION_PASSWORD_SLOT.save_envelope(
+                                    st_root,
+                                    pt,
+                                    prefix=eff_p,
+                                    force_stdlib_only=(sys.platform != "win32"),
+                                    target_path=enc_p,
+                                )
                             return pt
-        except Exception:
-            pass
     return ""
 
 
@@ -1654,12 +1528,9 @@ def is_plaintext_connection_password_wiped(state_root: Union[str, Path], prefix:
     sec_fn = f"connection_{eff_p}.txt" if eff_p != "pc" else "connection.txt"
     for fp in (st_root / conn_fn, st_root / "secrets" / sec_fn):
         if fp.is_file():
-            try:
-                txt = fp.read_text(encoding="utf-8", errors="replace")
-                if WIPED_PASSWORD_PLACEHOLDER_ZH in txt:
+            with contextlib.suppress(Exception):
+                if WIPED_PASSWORD_PLACEHOLDER_ZH in fp.read_text(encoding="utf-8", errors="replace"):
                     return True
-            except Exception:
-                pass
     return False
 
 
@@ -1672,10 +1543,8 @@ def wipe_plaintext_connection_password(state_root: Union[str, Path], prefix: str
     sec_fn = f"connection_{eff_p}.txt" if eff_p != "pc" else "connection.txt"
 
     cand_files = [st_root / conn_fn, sec_dir / sec_fn]
-    if eff_p == "pc":
-        legacy_f = st_root / "CONNECTION_INFO.txt"
-        if legacy_f.is_file():
-            cand_files.append(legacy_f)
+    if eff_p == "pc" and (st_root / "CONNECTION_INFO.txt").is_file():
+        cand_files.append(st_root / "CONNECTION_INFO.txt")
 
     vault_pw = load_encrypted_connection_password(st_root, prefix=eff_p)
     if not vault_pw:
@@ -1703,7 +1572,7 @@ def wipe_plaintext_connection_password(state_root: Union[str, Path], prefix: str
     for cf in cand_files:
         if not cf.is_file():
             continue
-        try:
+        with contextlib.suppress(Exception):
             old_txt = cf.read_text(encoding="utf-8", errors="replace")
             new_txt = re.sub(
                 r"(授权页连接口令\s*:\s*)([^\r\n]+)",
@@ -1714,91 +1583,34 @@ def wipe_plaintext_connection_password(state_root: Union[str, Path], prefix: str
                 atomic_write_text(cf, new_txt, mode_override=0o600)
                 apply_current_user_only_acl(cf)
             wiped_files.append(str(cf))
-        except Exception:
-            pass
 
-    return {
-        "ok": True,
-        "plaintext_password_wiped": True,
-        "wiped_files": wiped_files,
-    }
+    return {"ok": True, "plaintext_password_wiped": True, "wiped_files": wiped_files}
 
 
 def generate_endpoint_secret(length: int = 24) -> str:
     """Generate high-entropy lowercase alphanumeric endpoint secret (`>=124 bits` at default `length=24`)."""
-    eff_len = max(16, int(length))
-    return "".join(secrets.choice(ENDPOINT_SECRET_ALPHABET) for _ in range(eff_len))
+    return "".join(secrets.choice(ENDPOINT_SECRET_ALPHABET) for _ in range(max(16, int(length))))
 
 
-def endpoint_secret_path(state_root: Path, prefix: str = "pc") -> Path:
-    eff_p = normalize_prefix(prefix)
-    fname = f"endpoint_secret_{eff_p}.txt" if eff_p != "pc" else "endpoint_secret.txt"
-    return Path(state_root) / "secrets" / fname
+def endpoint_secret_path(state_root: Union[str, Path], prefix: str = "pc") -> Path:
+    return ENDPOINT_SECRET_SLOT.plaintext_path(state_root, normalize_prefix(prefix))
 
 
 def load_endpoint_secret(state_root: Union[str, Path], prefix: str = "pc") -> str:
-    st_root = Path(state_root)
-    ep_p = endpoint_secret_path(st_root, prefix=prefix)
-    norm_k = os.path.normcase(str(ep_p))
-    try:
-        st = ep_p.stat()
-    except OSError:
-        with _EP_SECRET_CACHE_LOCK:
-            _EP_SECRET_CACHE.pop(norm_k, None)
-        return ""
-    mtime_ns = int(getattr(st, "st_mtime_ns", 0))
-    fsize = int(st.st_size)
-    with _EP_SECRET_CACHE_LOCK:
-        cached = _EP_SECRET_CACHE.get(norm_k)
-        if cached is not None and cached[0] == mtime_ns and cached[1] == fsize:
-            return cached[2]
-    try:
-        raw_val = ep_p.read_text(encoding="utf-8", errors="replace").strip().lower()
-    except OSError:
-        return ""
-    clean_val = raw_val if _VALID_ENDPOINT_SECRET_RE.fullmatch(raw_val) else ""
-    with _EP_SECRET_CACHE_LOCK:
-        _EP_SECRET_CACHE[norm_k] = (mtime_ns, fsize, clean_val)
-    return clean_val
+    with contextlib.suppress(OSError, ValueError):
+        return ENDPOINT_SECRET_SLOT.load(state_root, normalize_prefix(prefix))
+    return ""
 
 
 def save_endpoint_secret(state_root: Union[str, Path], secret: str, prefix: str = "pc") -> str:
     clean = str(secret or "").strip().lower()
     if not _VALID_ENDPOINT_SECRET_RE.fullmatch(clean):
         raise ValueError("Invalid endpoint_secret: expected 16..64 lowercase [a-z0-9] characters")
-    st_root = Path(state_root).expanduser().resolve()
-    ep_p = endpoint_secret_path(st_root, prefix=prefix)
-    ep_p.parent.mkdir(parents=True, exist_ok=True)
-    apply_current_user_only_acl(ep_p.parent)
-    atomic_write_text(ep_p, clean + "\n", mode_override=0o600)
-    apply_current_user_only_acl(ep_p)
-    norm_k = os.path.normcase(str(ep_p))
-    try:
-        st = ep_p.stat()
-        with _EP_SECRET_CACHE_LOCK:
-            _EP_SECRET_CACHE[norm_k] = (int(getattr(st, "st_mtime_ns", 0)), int(st.st_size), clean)
-    except OSError:
-        with _EP_SECRET_CACHE_LOCK:
-            _EP_SECRET_CACHE.pop(norm_k, None)
-    return clean
+    return ENDPOINT_SECRET_SLOT.save(state_root, clean, normalize_prefix(prefix))
 
 
 def clear_endpoint_secret(state_root: Union[str, Path], prefix: str = "pc") -> None:
-    st_root = Path(state_root).expanduser().resolve()
-    ep_p = endpoint_secret_path(st_root, prefix=prefix)
-    norm_k = os.path.normcase(str(ep_p))
-    if ep_p.exists():
-        try:
-            sz = max(32, int(ep_p.stat().st_size))
-            ep_p.write_bytes(b"\x00" * sz)
-        except OSError:
-            pass
-        try:
-            ep_p.unlink()
-        except OSError:
-            pass
-    with _EP_SECRET_CACHE_LOCK:
-        _EP_SECRET_CACHE.pop(norm_k, None)
+    ENDPOINT_SECRET_SLOT.shred(state_root, normalize_prefix(prefix))
 
 
 def _is_ip_or_single_tenant_gateway_host(host: str) -> bool:

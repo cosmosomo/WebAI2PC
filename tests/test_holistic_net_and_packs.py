@@ -857,6 +857,7 @@ console.log(JSON.stringify({ status: resp.status, frameTypes, pendingLeft: relay
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.browser
 def test_10_browser_singleton_lock_cleanup_and_scoped_popen_and_port0_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -922,6 +923,7 @@ def test_10_browser_singleton_lock_cleanup_and_scoped_popen_and_port0_flags(
         assert flag in bp_src
 
 
+@pytest.mark.browser
 def test_11_browser_subresource_ssrf_interception_and_closure_ssrf_ctx_isolation(tmp_path: Path) -> None:
     ws_dir = tmp_path / "ws"
     st_dir = tmp_path / "st"

@@ -1208,84 +1208,45 @@ class OAuthStoreBusyError(sqlite3.OperationalError):
         self.retry_after = max(1, int(retry_after))
 
 
-def _is_sqlite_locked_or_busy(exc: BaseException) -> bool:
-    if not isinstance(exc, sqlite3.OperationalError):
-        return False
-    code = getattr(exc, "sqlite_errorcode", None)
-    if code in (getattr(sqlite3, "SQLITE_BUSY", 5), getattr(sqlite3, "SQLITE_LOCKED", 6)):
-        return True
-    low = str(exc).lower()
-    return "locked" in low or "busy" in low
+from cosmos_mcp.core.sqlite_wal import (  # noqa: E402
+    ManagedWalDatabase as _ManagedWalDatabase,
+    is_sqlite_locked_or_busy as _is_sqlite_locked_or_busy,
+)
 
 
 class OAuthSQLiteStore:
     """SQLite WAL (`busy_timeout=5000`, `mmap_size=0`) store for OAuth 2.1 tokens, DCR clients, and rate guards."""
 
+    @staticmethod
+    def _init_schema(conn: sqlite3.Connection) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS records (kind TEXT, key TEXT, value TEXT, expiry REAL, PRIMARY KEY(kind,key))"
+        )
+
     def __init__(self, path: Path, create: bool = True) -> None:
         self.path = Path(path)
+        self._wal_db = _ManagedWalDatabase(
+            self.path,
+            schema_init=self._init_schema,
+            busy_timeout_ms=5000,
+            allow_shared_memory_fallback=False,
+            busy_error_cls=OAuthStoreBusyError,
+        )
         if create:
             self.path.parent.mkdir(parents=True, exist_ok=True)
             with self._tx() as db:
-                db.execute(
-                    "CREATE TABLE IF NOT EXISTS records (kind TEXT, key TEXT, value TEXT, expiry REAL, PRIMARY KEY(kind,key))"
-                )
+                self._init_schema(db)
 
     def connect(self, readonly: bool = False) -> sqlite3.Connection:
-        if readonly and self.path.is_file():
-            uri = self.path.resolve().as_uri() + "?mode=ro"
-            conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
-            try:
-                conn.execute("PRAGMA busy_timeout = 5000")
-                conn.execute("PRAGMA mmap_size = 0")
-            except Exception:
-                pass
-            return conn
-
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.path), timeout=10.0, isolation_level=None)
-        try:
-            conn.execute("PRAGMA journal_mode = WAL")
-            conn.execute("PRAGMA synchronous = NORMAL")
-            conn.execute("PRAGMA busy_timeout = 5000")
-            conn.execute("PRAGMA mmap_size = 0")
-            conn.execute("PRAGMA journal_size_limit = 67108864")
-        except Exception:
-            pass
-        return conn
+        return self._wal_db.connect(readonly=readonly, ensure_schema=False)
 
     @contextmanager
     def _tx(self):
-        try:
-            conn = self.connect(readonly=False)
-        except sqlite3.OperationalError as exc:
-            if _is_sqlite_locked_or_busy(exc):
-                raise OAuthStoreBusyError(f"OAuth SQLite store busy on connect: {exc}", retry_after=1) from exc
-            raise
-        try:
-            for attempt in range(5):
-                try:
-                    conn.execute("BEGIN IMMEDIATE")
-                    break
-                except sqlite3.OperationalError as exc:
-                    if _is_sqlite_locked_or_busy(exc):
-                        if attempt < 4:
-                            time.sleep(0.05 * (2 ** attempt))
-                            continue
-                        raise OAuthStoreBusyError(
-                            f"OAuth SQLite store busy in transaction: {exc}",
-                            retry_after=1,
-                        ) from exc
-                    raise
+        with self._wal_db.immediate_tx(
+            max_attempts=5,
+            connect_fn=lambda: self.connect(readonly=False),
+        ) as conn:
             yield conn
-            conn.execute("COMMIT")
-        except Exception:
-            try:
-                conn.execute("ROLLBACK")
-            except Exception:
-                pass
-            raise
-        finally:
-            conn.close()
 
     @staticmethod
     def _candidate_keys(kind: str, raw_key: str) -> List[str]:
