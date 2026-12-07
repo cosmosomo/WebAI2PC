@@ -48,6 +48,7 @@ from cosmos_mcp.core.fs_io import encode_with_detected_encoding
 from cosmos_mcp.core.guard import WorkspaceGuard, _READONLY_CALL_CTX, normalize_tier
 from cosmos_mcp.core.path_heal import is_link_or_junction
 from cosmos_mcp.core.proc import ProcessManager
+from cosmos_mcp.protocol.dispatcher import get_active_dispatcher
 from cosmos_mcp.protocol.ergonomics import (
     DEFAULT_PUBLIC_MINDBOARD_POLICY,
     SessionSidebandTracker,
@@ -710,9 +711,12 @@ def build_core_tools(
         check_update: bool = False,
         rules_path: str = "",
         reset_rules_cache: Any = False,
+        reconcile_limit: int = 0,
+        recover_session: bool = False,
+        session_id: str = "",
         caller: str = "",
     ) -> Dict[str, Any]:
-        _ = (caller, rules_path, reset_rules_cache)
+        _ = rules_path
         is_ro_endpoint = bool(status_ro_var.get())
         is_remote_req = False
         try:
@@ -780,6 +784,69 @@ def build_core_tools(
                     st_root_u,
                     prefix=eff_pref_u,
                 )
+
+            try:
+                eff_rec_limit = 0 if isinstance(reconcile_limit, bool) else max(0, min(20, int(reconcile_limit or 0)))
+            except (TypeError, ValueError):
+                eff_rec_limit = 0
+
+            want_recover = bool(
+                recover_session is True
+                or (isinstance(recover_session, str) and recover_session.strip().lower() in ("1", "true", "yes", "on"))
+            ) or bool(
+                reset_rules_cache is True
+                or (isinstance(reset_rules_cache, str) and reset_rules_cache.strip().lower() in ("1", "true", "yes", "on"))
+            )
+
+            if eff_rec_limit > 0 or want_recover:
+                mb_mod = load_mindboard_module()
+                mb_pol_st = (
+                    eff_pol_dict.get("mindboard_policy")
+                    if isinstance(eff_pol_dict.get("mindboard_policy"), dict)
+                    else DEFAULT_PUBLIC_MINDBOARD_POLICY
+                )
+                ws_root_st = eff_pol_dict.get("workspace") or (str(g.workspace_roots[0]) if g.workspace_roots else None)
+                st_root_mb = eff_pol_dict.get("state_root") or str(g.effective_state_root())
+                iso_mode_st = str(mb_pol_st.get("isolation") or "per_workspace")
+
+                if eff_rec_limit > 0 and mb_mod is not None and callable(getattr(mb_mod, "reconcile_session_calls", None)):
+                    active_disp = get_active_dispatcher()
+                    recent_evs = active_disp.recent_audit_events(limit=60) if active_disp is not None else ()
+                    rec_calls = await asyncio.to_thread(
+                        mb_mod.reconcile_session_calls,
+                        st_root_mb,
+                        session_id=session_id,
+                        caller=caller,
+                        limit=eff_rec_limit,
+                        workspace_root=ws_root_st,
+                        guard=g,
+                        isolation=iso_mode_st,
+                        audit_tail_path=eff_pol_dict.get("audit_sink_path"),
+                        recent_audit_events=recent_evs,
+                    )
+                    res_out = {**res_out, "reconciliation": rec_calls}
+
+                if want_recover and mb_mod is not None and callable(getattr(mb_mod, "recover_session_state_explicit", None)):
+                    eff_rec_sid = mb_mod.extract_usable_caller_id(session_id, caller, allow_transport_fallback=False)
+                    if eff_rec_sid and not eff_rec_sid.startswith("s-conn-"):
+                        rec_sess = await asyncio.to_thread(
+                            mb_mod.recover_session_state_explicit,
+                            st_root_mb,
+                            session_id=session_id,
+                            caller=caller,
+                            tool_prefix=(g.tool_prefix if g.tool_prefix is not None else "pc"),
+                            workspace_root=ws_root_st,
+                            guard=g,
+                            isolation=iso_mode_st,
+                        )
+                        if rec_sess.get("session_registered"):
+                            lead_anchor: Dict[str, Any] = {"_session_recovery_anchor": rec_sess["_session_recovery_anchor"]}
+                            tail_fields: Dict[str, Any] = {"session_registered": True}
+                            if rec_sess.get("_active_peers_snapshot"):
+                                tail_fields["_active_peers_snapshot"] = rec_sess["_active_peers_snapshot"]
+                            res_out = {**lead_anchor, **res_out, **tail_fields}
+                        else:
+                            res_out = {**res_out, "session_registered": False}
         return res_out
 
     async def _h_find_files(
@@ -1371,7 +1438,8 @@ def build_core_tools(
         slots: Optional[Dict[str, Any]] = None,
         extra_slots: Optional[Dict[str, Any]] = None,
         refs: Optional[List[str]] = None,
-        expected_rev: Optional[int] = None,
+        expected_rev: Any = None,
+        expected_pad_rev: Any = None,
         return_full_state: bool = False,
         caller: str = "",
     ) -> Dict[str, Any]:
@@ -1423,6 +1491,7 @@ def build_core_tools(
             "extra_slots": extra_slots,
             "refs": refs,
             "expected_rev": expected_rev,
+            "expected_pad_rev": expected_pad_rev,
             "return_full_state": return_full_state,
             "state_root": st_root,
             "workspace_root": ws_root,
@@ -1674,7 +1743,13 @@ def build_core_tools(
             handler=_h_get_status,
             safety_band=SafetyBand.READONLY,
             title="Get Host & Workspace Status",
-            description="Read local OS, workspace roots, disk space, active tier, step-by-step setup guides (`guide`), open local Studio settings (`open_page`), or long-poll background `job_id` for 0 to 25s.",
+            description=(
+                "Read local OS, workspace roots, disk space, active tier, step-by-step setup guides (`guide`), "
+                "open local Studio settings (`open_page`), or long-poll background `job_id` for 0 to 25s. "
+                "Pass `caller`/`session_id` for isolation; pass `rules_path` to pull directory rules, "
+                "`reset_rules_cache=True` or `recover_session=True` to restore session state after compaction, "
+                "or `reconcile_limit=5` to verify unknown stream-interrupted calls."
+            ),
             input_schema=_obj_schema({
                 "job_id": _prop("string", "Background job ID or 'list'", default=""),
                 "wait_seconds": _prop("number", "Long-poll seconds (0 to 25)", default=0.0),
@@ -1702,8 +1777,18 @@ def build_core_tools(
                 "reset_rules_cache": {
                     "anyOf": [{"type": "boolean"}, {"type": "string"}],
                     "default": False,
-                    "description": "Optional: set true to reset the current session's project rules cursors (when caller/session_id is provided), or clear all sessions globally when caller/session_id is omitted or 'all'/'global' is passed.",
+                    "description": "Optional: set true to reset the current session's project rules cursors and restore `_session_recovery_anchor` (when caller/session_id is provided), or clear all sessions globally when caller/session_id is omitted or 'all'/'global' is passed.",
                 },
+                "reconcile_limit": _prop(
+                    "integer",
+                    "Optional: return last N (1..20) in-flight & completed tool call receipts (`NOT_REACHED_WORKER | INFLIGHT_ACTIVE | INFLIGHT_ZOMBIE_SUSPECT | ABORTED_BY_PROCESS_RESTART | TIMED_OUT | COMPLETED_OK | COMPLETED_FAILED`) for the current caller/session_id before retrying an interrupted call (0 = off).",
+                    default=0,
+                ),
+                "recover_session": _prop(
+                    "boolean",
+                    "Optional: set true after context compaction or reconnect to deterministically return `_session_recovery_anchor` (card, pads_index, pad_revs, open_questions & unresolved challenges) for the current session_id/caller.",
+                    default=False,
+                ),
             }),
             idempotent=True,
         ),
@@ -2041,11 +2126,11 @@ def build_core_tools(
             title="Session Card & Slow-Deduction Reasoning Pads (推理本)",
             description=(
                 "Session collaboration card and named reasoning pads (推理本: write|append|read|list|delete, "
-                "visibility='shared'|'private', per-pad pad_rev & diff_from_rev). Use `pad` proactively for multi-round "
-                "slow deduction grounded in source files (candidate concept exploration, structure & state truth-table "
-                "walkthroughs, `private` pre-write predictions, and concise shared contract slices for peer `signoff`); "
-                "write/edit full document or code bodies directly in local files (never churn full prose/code body drafts here). "
-                "Pass session_id ('new' once to mint, then reuse across all tools)."
+                "visibility='shared'|'private', per-pad `pad_rev`, `expected_pad_rev` & `diff_from_rev`). Use `pad` proactively "
+                "for multi-round slow deduction grounded in primary `file:line` `refs` (candidate concept exploration, "
+                "structure & multi-variable state truth-table walkthroughs, falsified paths, `private` pre-write predictions, "
+                "explicit `open_questions`, and concise contract slices for peer `signoff`); never state unverified guesses "
+                "as established facts, and write full prose/code bodies directly in local files."
             ),
             input_schema=_obj_schema(
                 {
@@ -2062,11 +2147,15 @@ def build_core_tools(
                     ),
                     "content": _prop(
                         "string",
-                        "Multi-round reasoning step (candidate concepts, structure/truth-table deduction, pre-write prediction, or concise contract slice) to `write` or `append` into `pad` (write full prose/code bodies directly in local files).",
+                        "Multi-round reasoning step (primary `file:line` criteria, multi-variable truth-table deduction, falsified paths, pre-write prediction, explicit open questions, or concise contract slice) to `write` or `append` into `pad` (never state unverified guesses as facts; write full prose/code bodies directly in local files).",
                     ),
                     "target_id": _prop(
                         "string",
                         "Optional peer `session_id` for cross-session read-only `read` or `list` of a peer's `card` and `shared` pads.",
+                    ),
+                    "caller_id": _prop(
+                        "string",
+                        "Optional caller `session_id` when inspecting a peer `target_id` (`private` pads reject cross-session reads with `ERR_PAD_PRIVATE`).",
                     ),
                     "card": _prop(
                         "string",
@@ -2099,13 +2188,25 @@ def build_core_tools(
                     "thought": _prop("string", "Current step reasoning note (overwrites in-place)."),
                     "associations": _prop("string", "Internal/external actors & causal dependency order."),
                     "assumptions": _prop("string", "Explicit/implicit assumptions & narrow-word audit."),
-                    "open_questions": _prop("array", "Neutral standalone questions awaiting verification.", items={"type": "string"}),
+                    "open_questions": _prop(
+                        "array",
+                        "Optional explicit unresolved verification points or falsifiable open questions for this session (never record unverified guesses as facts; pass `[]` to clear).",
+                        items={"type": "string"},
+                    ),
                     "reader_prediction": _prop("string", "Predicted reader context biases before handoff."),
                     "skeleton": _prop("string", "Distilled non-obvious project facts & architecture skeleton."),
                     "slots": _prop("object", "Custom key-value slots updated in-place."),
                     "extra_slots": _prop("object", "Alias of `slots` for named custom blocks."),
-                    "refs": _prop("array", "Concrete file paths, symbols, or peer session IDs.", items={"type": "string"}),
+                    "refs": _prop(
+                        "array",
+                        "Optional primary-source `file:line` or artifact paths grounding this pad/card update (scoped per `pad` and unioned into session `refs`; pass `[]` to clear current pad's refs).",
+                        items={"type": "string"},
+                    ),
                     "expected_rev": _prop("integer", "Optional CAS revision integer to prevent concurrent overwrite."),
+                    "expected_pad_rev": _prop(
+                        "integer",
+                        "Optional single-pad optimistic lock (`pad_rev` CAS) for `write`/`append`/`delete` on the target `pad`, unaffected by `card` or `activity` updates (`ERR_PAD_REV_CONFLICT` on mismatch).",
+                    ),
                     "return_full_state": _prop("boolean", "Return full session state instead of compact rev/scope receipt.", default=False),
                 }
             ),

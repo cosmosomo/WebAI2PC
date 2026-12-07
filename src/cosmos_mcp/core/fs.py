@@ -51,6 +51,7 @@ from cosmos_mcp.core.fs_io import (
 )
 from cosmos_mcp.core.multimodal import (
     AUDIO_EXTS,
+    MAX_SINGLE_READ_CHARS,
     OFFICE_ZIP_EXTS,
     RASTER_IMAGE_EXTS,
     RENDER_MODES,
@@ -64,6 +65,7 @@ from cosmos_mcp.core.multimodal import (
     read_pdf_multimodal,
     read_svg_multimodal,
     read_video_multimodal,
+    render_bounded_lines,
     try_bmp_to_png_stdlib,
 )
 from cosmos_mcp.core.ooxml_kit import (
@@ -1270,12 +1272,15 @@ def _read_office_or_pdf_summary(
         e_ln = min(total_lines, req_e if req_e > 0 else (s_ln + eff_max - 1))
 
     sliced = doc_lines[s_ln - 1 : e_ln] if total_lines > 0 and s_ln <= total_lines else []
-    if include_line_numbers:
-        rendered = "\n".join(f"{s_ln + idx}| {guard.redact_sensitive_output(ln)}" for idx, ln in enumerate(sliced))
-    else:
-        rendered = "\n".join(guard.redact_sensitive_output(ln) for ln in sliced)
-
-    truncated = e_ln < total_lines
+    rendered, actual_end_doc, char_trunc_doc = render_bounded_lines(
+        sliced,
+        start_line=s_ln,
+        include_line_numbers=include_line_numbers,
+        redact_fn=guard.redact_sensitive_output,
+        max_chars=MAX_SINGLE_READ_CHARS,
+    )
+    eff_e_ln = actual_end_doc if (sliced and char_trunc_doc) else (e_ln if total_lines > 0 else 0)
+    truncated = bool(eff_e_ln < total_lines or char_trunc_doc)
     out: Dict[str, Any] = {
         "ok": True,
         "path": str(fp),
@@ -1283,13 +1288,17 @@ def _read_office_or_pdf_summary(
         "read_only_extract": True,
         "document_format": ext.lstrip("."),
         "start_line": s_ln if total_lines > 0 else 1,
-        "end_line": e_ln if total_lines > 0 else 0,
+        "end_line": eff_e_ln,
         "total_lines": total_lines,
         "truncated": truncated,
         "sha256": sha,
         "sha256_prefix": sha[:12],
         "content": rendered,
     }
+    if char_trunc_doc:
+        out["truncated_by"] = "char_budget"
+        out["max_chars"] = MAX_SINGLE_READ_CHARS
+        out["returned_chars"] = len(rendered)
     if ext == ".pdf" and not any(str(ln).strip() for ln in doc_lines):
         out["is_scanned_or_empty_text"] = True
         out["warning"] = (
@@ -1303,8 +1312,8 @@ def _read_office_or_pdf_summary(
             out["print_area_warning"] = office_meta["print_area_warning"]
         if office_meta.get("formulas"):
             out["formulas"] = office_meta["formulas"]
-    if truncated:
-        out["next_start_line"] = e_ln + 1
+    if eff_e_ln < total_lines:
+        out["next_start_line"] = eff_e_ln + 1
     if healed_note:
         out["healed_note"] = healed_note
     return out
@@ -1523,6 +1532,101 @@ def read_file(
         }
 
     # 4) Negative `start_line` Streaming Tail Read (supports `>2MiB` logs)
+    def _bounded_oversized_line_fallback(
+        target_line_hint: int,
+        *,
+        target_end_hint: int = 0,
+        is_tail_mode: bool = False,
+    ) -> Optional[Dict[str, Any]]:
+        """Stream-hash `fp` in 64 KiB chunks while capturing a bounded prefix of an oversized (>2 MiB) line or window."""
+        cap_raw = MAX_SINGLE_READ_CHARS * 4 + 16384
+        h = hashlib.sha256()
+        nl_count = 0
+        ended_with_nl = False
+        has_any_bytes = False
+        cur_ln = 1
+        target_ln = max(1, int(target_line_hint or 1))
+        eff_end_ln = int(target_end_hint) if int(target_end_hint or 0) >= target_ln else target_ln
+        line_buf = bytearray()
+        tail_ring = bytearray()
+        with fp.open("rb") as fh_b:
+            while True:
+                chk = fh_b.read(65536)
+                if not chk:
+                    break
+                has_any_bytes = True
+                h.update(chk)
+                nl_count += chk.count(b"\n")
+                ended_with_nl = chk.endswith(b"\n")
+                if is_tail_mode:
+                    nl_pos = chk.rfind(b"\n", 0, len(chk) - 1 if chk.endswith(b"\n") else len(chk))
+                    if nl_pos >= 0:
+                        tail_ring.clear()
+                        tail_ring.extend(chk[nl_pos + 1 : nl_pos + 1 + cap_raw])
+                    elif len(tail_ring) < cap_raw:
+                        tail_ring.extend(chk[: cap_raw - len(tail_ring)])
+                else:
+                    if cur_ln <= eff_end_ln:
+                        rem_chk = chk
+                        while rem_chk and cur_ln < target_ln:
+                            p_nl = rem_chk.find(b"\n")
+                            if p_nl < 0:
+                                rem_chk = b""
+                                break
+                            cur_ln += 1
+                            rem_chk = rem_chk[p_nl + 1 :]
+                        while rem_chk and target_ln <= cur_ln <= eff_end_ln and len(line_buf) < cap_raw:
+                            p_end = rem_chk.find(b"\n")
+                            if p_end < 0:
+                                line_buf.extend(rem_chk[: cap_raw - len(line_buf)])
+                                break
+                            seg = rem_chk[: p_end + 1]
+                            line_buf.extend(seg[: cap_raw - len(line_buf)])
+                            cur_ln += 1
+                            rem_chk = rem_chk[p_end + 1 :]
+        total_lns = (nl_count if ended_with_nl else (nl_count + 1)) if has_any_bytes else 0
+        raw_sample = bytes(tail_ring if is_tail_mode else line_buf)
+        if b"\x00" in raw_sample[:4096]:
+            return None
+        dec_txt, enc_t = detect_and_decode_bytes(raw_sample, strict_for_edit=False)
+        if enc_t == "binary":
+            return None
+        eff_ln = max(1, total_lns) if is_tail_mode else min(max(1, target_ln), max(1, total_lns))
+        dec_lines = [ln.rstrip("\r\n") for ln in dec_txt.splitlines()] if dec_txt else [""]
+        if is_tail_mode:
+            dec_lines = dec_lines[:1]
+        rendered_fb, bounded_end_fb, _ = render_bounded_lines(
+            dec_lines,
+            start_line=eff_ln,
+            include_line_numbers=include_line_numbers,
+            redact_fn=g.redact_sensitive_output,
+            max_chars=MAX_SINGLE_READ_CHARS,
+        )
+        eff_end_fb = min(max(1, total_lns), max(eff_ln, bounded_end_fb))
+        sha_hex = h.hexdigest().lower()
+        out_fb: Dict[str, Any] = {
+            "ok": True,
+            "path": str(fp),
+            "encoding": enc_t,
+            "streamed_large_file": st_size > MAX_DEFAULT_READ_BYTES,
+            "start_line": eff_ln,
+            "end_line": eff_end_fb,
+            "total_lines": total_lns,
+            "total_bytes": st_size,
+            "truncated": True,
+            "truncated_by": "char_budget",
+            "max_chars": MAX_SINGLE_READ_CHARS,
+            "returned_chars": len(rendered_fb),
+            "sha256": sha_hex,
+            "sha256_prefix": sha_hex[:12],
+            "content": rendered_fb,
+        }
+        if eff_end_fb < total_lns:
+            out_fb["next_start_line"] = eff_end_fb + 1
+        if healed_note:
+            out_fb["healed_note"] = healed_note
+        return out_fb
+
     if int(start_line) < 0:
         with fp.open("rb") as _p_fh:
             _probe_8k = _p_fh.read(8192)
@@ -1533,26 +1637,38 @@ def read_file(
         try:
             tail_lines_list, enc_tag, total_lines, sha = stream_read_text_window(fp, tail_count=tail_n)
         except ValueError as exc:
+            if "exceeds max_slice_bytes" in str(exc):
+                fb_t = _bounded_oversized_line_fallback(1, is_tail_mode=True)
+                if fb_t is not None:
+                    return fb_t
             return {"ok": False, "path": str(fp), "error": str(exc)}
         actual_start = max(1, total_lines - len(tail_lines_list) + 1) if tail_lines_list else 1
         actual_end = total_lines
         clean_lines = [ln.rstrip("\r\n") for ln in tail_lines_list]
-        if include_line_numbers:
-            rendered = "\n".join(f"{actual_start + i}| {g.redact_sensitive_output(ln)}" for i, ln in enumerate(clean_lines))
-        else:
-            rendered = "\n".join(g.redact_sensitive_output(ln) for ln in clean_lines)
+        rendered, bounded_end_t, char_trunc_t = render_bounded_lines(
+            clean_lines,
+            start_line=actual_start,
+            include_line_numbers=include_line_numbers,
+            redact_fn=g.redact_sensitive_output,
+            max_chars=MAX_SINGLE_READ_CHARS,
+        )
+        eff_tail_end = bounded_end_t if (clean_lines and char_trunc_t) else actual_end
         out_tail: Dict[str, Any] = {
             "ok": True,
             "path": str(fp),
             "encoding": enc_tag,
             "start_line": actual_start,
-            "end_line": actual_end,
+            "end_line": eff_tail_end,
             "total_lines": total_lines,
-            "truncated": actual_start > 1,
+            "truncated": bool(actual_start > 1 or char_trunc_t),
             "sha256": sha,
             "sha256_prefix": sha[:12],
             "content": rendered,
         }
+        if char_trunc_t:
+            out_tail["truncated_by"] = "char_budget"
+            out_tail["max_chars"] = MAX_SINGLE_READ_CHARS
+            out_tail["returned_chars"] = len(rendered)
         if healed_note:
             out_tail["healed_note"] = healed_note
         return out_tail
@@ -1574,14 +1690,22 @@ def read_file(
                 fp, start_line=req_start, end_line=eff_end
             )
         except ValueError as exc:
+            if "exceeds max_slice_bytes" in str(exc):
+                fb_b = _bounded_oversized_line_fallback(req_start, target_end_hint=eff_end, is_tail_mode=False)
+                if fb_b is not None:
+                    return fb_b
             return {"ok": False, "path": str(fp), "error": str(exc)}
         slice_lines = [ln.rstrip("\r\n") for ln in decoded_lines]
-        actual_end = min(total_lines, req_start + len(slice_lines) - 1) if slice_lines else min(total_lines, req_start)
-        if include_line_numbers:
-            rendered = "\n".join(f"{req_start + i}| {g.redact_sensitive_output(ln)}" for i, ln in enumerate(slice_lines))
-        else:
-            rendered = "\n".join(g.redact_sensitive_output(ln) for ln in slice_lines)
-        truncated = actual_end < total_lines
+        raw_end_big = min(total_lines, req_start + len(slice_lines) - 1) if slice_lines else min(total_lines, req_start)
+        rendered, bounded_end_b, char_trunc_b = render_bounded_lines(
+            slice_lines,
+            start_line=req_start,
+            include_line_numbers=include_line_numbers,
+            redact_fn=g.redact_sensitive_output,
+            max_chars=MAX_SINGLE_READ_CHARS,
+        )
+        actual_end = bounded_end_b if (slice_lines and char_trunc_b) else raw_end_big
+        truncated = bool(actual_end < total_lines or char_trunc_b)
         out_big: Dict[str, Any] = {
             "ok": True,
             "path": str(fp),
@@ -1596,7 +1720,11 @@ def read_file(
             "sha256_prefix": sha[:12],
             "content": rendered,
         }
-        if truncated:
+        if char_trunc_b:
+            out_big["truncated_by"] = "char_budget"
+            out_big["max_chars"] = MAX_SINGLE_READ_CHARS
+            out_big["returned_chars"] = len(rendered)
+        if actual_end < total_lines:
             out_big["next_start_line"] = actual_end + 1
         if healed_note:
             out_big["healed_note"] = healed_note
@@ -1623,18 +1751,21 @@ def read_file(
     eff_end = min(total_lines, req_end if req_end > 0 else (req_start + eff_max_lines - 1))
     sliced = all_lines[req_start - 1 : eff_end] if total_lines > 0 and req_start <= total_lines else []
 
-    if include_line_numbers:
-        rendered = "\n".join(f"{req_start + i}| {g.redact_sensitive_output(ln)}" for i, ln in enumerate(sliced))
-    else:
-        rendered = "\n".join(g.redact_sensitive_output(ln) for ln in sliced)
-
-    truncated = eff_end < total_lines
+    rendered, bounded_end_s, char_trunc_s = render_bounded_lines(
+        sliced,
+        start_line=req_start,
+        include_line_numbers=include_line_numbers,
+        redact_fn=g.redact_sensitive_output,
+        max_chars=MAX_SINGLE_READ_CHARS,
+    )
+    actual_end_s = bounded_end_s if (sliced and char_trunc_s) else (eff_end if total_lines > 0 else 0)
+    truncated = bool(actual_end_s < total_lines or char_trunc_s)
     out: Dict[str, Any] = {
         "ok": True,
         "path": str(fp),
         "encoding": enc_tag,
         "start_line": req_start if total_lines > 0 else 1,
-        "end_line": eff_end if total_lines > 0 else 0,
+        "end_line": actual_end_s,
         "total_lines": total_lines,
         "total_bytes": len(raw_bytes),
         "truncated": truncated,
@@ -1642,8 +1773,12 @@ def read_file(
         "sha256_prefix": sha[:12],
         "content": rendered,
     }
-    if truncated:
-        out["next_start_line"] = eff_end + 1
+    if char_trunc_s:
+        out["truncated_by"] = "char_budget"
+        out["max_chars"] = MAX_SINGLE_READ_CHARS
+        out["returned_chars"] = len(rendered)
+    if actual_end_s < total_lines:
+        out["next_start_line"] = actual_end_s + 1
     if resolved_sym_meta is not None:
         out["resolved_symbol"] = resolved_sym_meta
     if healed_note:

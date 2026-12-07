@@ -1161,14 +1161,17 @@ def _bootstrap_probe():
         "remove", "unlink", "rmdir", "removedirs", "rename", "replace",
         "truncate", "ftruncate", "mkdir", "makedirs", "chmod", "chown", "link", "symlink",
     ))
-    _blocked_ev = frozenset({
-        "sys._current_frames", "_tkinter.", "tkinter.",
+    _blocked_ev_exact = frozenset({
+        "sys._getframe", "sys._current_frames", "sqlite3.connect",
+    })
+    _blocked_ev_prefix = (
+        "_tkinter.", "tkinter.",
         "subprocess.", "_posixsubprocess.", "shutil.",
         "socket.connect", "socket.bind", "socket.sendto", "socket.sendmsg",
         "winreg.CreateKey", "winreg.SetValue", "winreg.DeleteKey", "winreg.DeleteValue",
         "urllib.request", "http.client", "ftplib.", "smtplib.", "telnetlib.",
         "webbrowser.", "pty.",
-    } | set(_os_mut))
+    ) + _os_mut
     _blocked_imp = frozenset({
         "_tkinter", "tkinter",
         "ftplib", "smtplib", "telnetlib", "xmlrpc", "webbrowser", "pty", "tty", "termios",
@@ -1211,7 +1214,7 @@ def _bootstrap_probe():
             raise _PermErr(
                 "[COSMOS BATCH PROBE]: sqlite3.connect in read-only batch_probe requires ':memory:' or URI 'file:...?mode=ro' (with uri=True)."
             )
-        if _any(ev.startswith(bp) for bp in _blocked_ev):
+        if ev in _blocked_ev_exact or ev.startswith(_blocked_ev_prefix):
             raise _PermErr(f"[COSMOS BATCH PROBE]: {ev} is prohibited in read-only batch_probe.")
         if ev in ("object.__setattr__", "object.__delattr__"):
             tgt_o = args[0] if _len(args) > 0 else None

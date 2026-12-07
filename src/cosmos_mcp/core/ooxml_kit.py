@@ -6,14 +6,14 @@ import io
 from pathlib import Path
 import posixpath
 import re
-from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, Union
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union
 import xml.etree.ElementTree as ET
 import zipfile
 
 MAX_OFFICE_ZIP_ENTRY_BYTES: int = 64 * 1024 * 1024
 MAX_OFFICE_ZIP_TOTAL_UNCOMPRESSED_BYTES: int = 128 * 1024 * 1024
-MAX_OFFICE_ZIP_SUSPICIOUS_RATIO_MIN_BYTES: int = 16 * 1024 * 1024
-MAX_OFFICE_ZIP_INFLATE_RATIO: int = 1000
+MAX_OFFICE_ZIP_SUSPICIOUS_RATIO_MIN_BYTES: int = 2 * 1024 * 1024
+MAX_OFFICE_ZIP_INFLATE_RATIO: int = 250
 
 _MEDIA_MEMBER_RE = re.compile(r"^(?:word|xl|ppt)/media/[^/]+$", re.IGNORECASE)
 _DOCX_HEADER_RE = re.compile(r"word/header\d*\.xml")
@@ -172,7 +172,7 @@ class SafeOoxmlArchive:
 
         self.label = eff_label
         self.budget: List[int] = budget_state if budget_state is not None else [0]
-        self._names_cache: Optional[set[str]] = None
+        self._names_cache: Optional[Set[str]] = None
         try:
             validate_office_zip_archive(self.zf, self.label)
         except Exception:
@@ -191,7 +191,7 @@ class SafeOoxmlArchive:
             self.zf.close()
 
     @property
-    def names(self) -> set[str]:
+    def names(self) -> Set[str]:
         if self._names_cache is None:
             self._names_cache = set(self.zf.namelist())
         return self._names_cache
@@ -319,3 +319,20 @@ class SafeOoxmlArchive:
                 }
             )
         return media_items
+
+
+__all__ = [
+    "MAX_OFFICE_ZIP_ENTRY_BYTES",
+    "MAX_OFFICE_ZIP_INFLATE_RATIO",
+    "MAX_OFFICE_ZIP_SUSPICIOUS_RATIO_MIN_BYTES",
+    "MAX_OFFICE_ZIP_TOTAL_UNCOMPRESSED_BYTES",
+    "OfficeZipBombError",
+    "SafeOoxmlArchive",
+    "col_1based_to_letters",
+    "col_letters_to_1based",
+    "col_letters_to_index",
+    "index_to_col_letters",
+    "local_xml_tag",
+    "read_office_zip_member",
+    "validate_office_zip_archive",
+]

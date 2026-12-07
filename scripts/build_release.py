@@ -186,7 +186,13 @@ _PRIVATE_DEV_DRIVE_RE = re.compile(
     re.IGNORECASE,
 )
 _PRIVATE_PAD_PACK_RE = re.compile(
-    r"['\"]" + "pad" + r"['\"]\s*:\s*['\"(\[{]|\b" + "pad" + r"_(?:adb|fleet|gui_action|reverse_engineer)\b"
+    r"['\"]"
+    + "pad"
+    + r"['\"]\s*:\s*[\(\[]|\bpacks[./]"
+    + "pad"
+    + r"\b|\b"
+    + "pad"
+    + r"_(?:adb|fleet|gui_action|reverse_engineer|app_blueprint|app_icebox|cell_fleet|net_hub|power_control)\b"
 )
 
 # Constructed dynamically so this script file itself contains zero literal forbidden tokens

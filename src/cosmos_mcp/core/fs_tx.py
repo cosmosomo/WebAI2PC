@@ -1007,7 +1007,10 @@ def resolve_undo_dir(
         return exp_env
 
     sr = _effective_state_root(state_root=state_root, guard=guard)
+    default_sr = _effective_state_root(state_root=None, guard=None)
     scoped_state_dirs: List[Path] = [(sr / "history" / compute_workspace_hash(w)).resolve() for w in ws_roots]
+    if default_sr != sr:
+        scoped_state_dirs.extend((default_sr / "history" / compute_workspace_hash(w)).resolve() for w in ws_roots)
     scoped_state_dirs.append((sr / ".undo_history").resolve())
 
     if tp is None and not ws_roots:
@@ -1055,8 +1058,11 @@ def _candidate_undo_bases(
         eff_scoped = bool(explicit_roots) or bool(ws_roots)
 
     sr = _effective_state_root(state_root=state_root, guard=guard)
+    default_sr = _effective_state_root(state_root=None, guard=None)
     exp_cfg_u = _configured_explicit_undo_dir()
     scoped_state_dirs: List[Path] = [(sr / "history" / compute_workspace_hash(ws_p)).resolve() for ws_p in ws_roots]
+    if default_sr != sr:
+        scoped_state_dirs.extend((default_sr / "history" / compute_workspace_hash(ws_p)).resolve() for ws_p in ws_roots)
     if (sr / ".undo_history").is_dir():
         scoped_state_dirs.append((sr / ".undo_history").resolve())
 
@@ -1083,7 +1089,10 @@ def _candidate_undo_bases(
         return cands
 
     for ws_p in ws_roots:
-        _add(sr / "history" / compute_workspace_hash(ws_p))
+        ws_h = compute_workspace_hash(ws_p)
+        _add(sr / "history" / ws_h)
+        if default_sr != sr and (default_sr / "history" / ws_h).is_dir():
+            _add(default_sr / "history" / ws_h)
         _add(ws_p / ".undo_history")
     if target_p is not None:
         _add(

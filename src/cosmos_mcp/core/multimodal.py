@@ -54,6 +54,7 @@ MAX_SMALL_LOSSLESS_PNG_BYTES: int = 160 * 1024
 MAX_STORYBOARD_IMAGE_BYTES: int = 380 * 1024
 MAX_WAVEFORM_PNG_BYTES: int = 50 * 1024
 MAX_EMBEDDED_RESOURCE_RAW_BYTES: int = 700 * 1024
+MAX_SINGLE_READ_CHARS: int = 200_000
 MAX_RENDER_LONG_EDGE: int = 1440
 MAX_PDF_RENDER_PAGES: int = 6
 DEFAULT_PDF_RENDER_PAGES: int = 4
@@ -202,6 +203,45 @@ def _parsed_err(**fields: Any) -> ParsedMediaResult:
     return ParsedMediaResult({"ok": False, **fields})
 
 
+def render_bounded_lines(
+    lines_seq: Sequence[str],
+    *,
+    start_line: int,
+    include_line_numbers: bool,
+    redact_fn: Any,
+    max_chars: int = MAX_SINGLE_READ_CHARS,
+) -> Tuple[str, int, bool]:
+    """Render sliced lines with redaction while enforcing a hard `max_chars` single-read budget."""
+    cap = max(1, int(max_chars or MAX_SINGLE_READ_CHARS))
+    out_parts: List[str] = []
+    used = 0
+    char_truncated = False
+    last_idx = -1
+    for idx, raw_ln in enumerate(lines_seq):
+        sep_cost = 1 if out_parts else 0
+        rem = cap - used - sep_cost
+        if rem <= 0:
+            char_truncated = True
+            break
+        pfx = f"{start_line + idx}| " if include_line_numbers else ""
+        # Pre-slice multi-MB single lines before regex redaction while keeping a 4 KiB lookahead across the cut
+        was_presliced = len(raw_ln) > (rem + 4096)
+        cand_ln = raw_ln[: rem + 4096] if was_presliced else raw_ln
+        red_ln = redact_fn(cand_ln) if callable(redact_fn) else cand_ln
+        full_ln = pfx + red_ln
+        if len(full_ln) > rem or was_presliced:
+            out_parts.append(full_ln[:rem])
+            last_idx = idx
+            char_truncated = True
+            break
+        out_parts.append(full_ln)
+        used += sep_cost + len(full_ln)
+        last_idx = idx
+    rendered = "\n".join(out_parts)
+    actual_end = (start_line + last_idx) if last_idx >= 0 else max(0, start_line - 1)
+    return rendered, actual_end, char_truncated
+
+
 def _slice_doc_lines(
     all_lines: Sequence[str],
     start_line: int,
@@ -220,10 +260,15 @@ def _slice_doc_lines(
         req_e = int(end_line or 0)
         e_ln = min(total_lines, req_e if req_e > 0 else (s_ln + eff_max - 1))
     sliced = list(all_lines[s_ln - 1 : e_ln]) if total_lines > 0 and s_ln <= total_lines else []
-    if callable(redact_fn):
-        sliced = [redact_fn(ln) for ln in sliced]
-    rendered = "\n".join(f"{s_ln + i}| {ln}" for i, ln in enumerate(sliced)) if include_line_numbers else "\n".join(sliced)
-    return (s_ln if total_lines > 0 else 1), (e_ln if total_lines > 0 else 0), rendered, (e_ln < total_lines)
+    rendered, actual_end_ln, char_truncated = render_bounded_lines(
+        sliced,
+        start_line=s_ln,
+        include_line_numbers=include_line_numbers,
+        redact_fn=redact_fn,
+        max_chars=MAX_SINGLE_READ_CHARS,
+    )
+    eff_e_ln = actual_end_ln if (sliced and char_truncated) else (e_ln if total_lines > 0 else 0)
+    return (s_ln if total_lines > 0 else 1), eff_e_ln, rendered, bool(eff_e_ln < total_lines or char_truncated)
 
 
 def parse_crop_box(crop_box: Any) -> Optional[Tuple[int, int, int, int]]:
@@ -1515,9 +1560,10 @@ def _parse_pdf_structured(
                 )
 
         if rendered_pages:
-            preview_txt = "\n".join(doc_lines[:120])
+            preview_txt = "\n".join(doc_lines[:120])[: MAX_SINGLE_READ_CHARS + 4096]
             if callable(redact_fn) and preview_txt:
                 preview_txt = redact_fn(preview_txt)
+            preview_txt = preview_txt[:MAX_SINGLE_READ_CHARS]
             meta_img_pdf: Dict[str, Any] = {
                 "ok": True,
                 "path": eff_path,
@@ -1567,15 +1613,35 @@ def _parse_pdf_structured(
             ),
         )
 
-    s_ln, e_ln, rendered_text, truncated = _slice_doc_lines(
-        doc_lines, start_line, end_line, max_lines, include_line_numbers, redact_fn
+    total_pdf_lines = len(doc_lines)
+    eff_max_pdf = max(1, min(4000, int(max_lines or 800)))
+    if int(start_line) < 0:
+        tail_n_pdf = min(eff_max_pdf, abs(int(start_line)))
+        s_ln, raw_e_ln = max(1, total_pdf_lines - tail_n_pdf + 1), total_pdf_lines
+    else:
+        s_ln = max(1, int(start_line or 1))
+        req_e_pdf = int(end_line or 0)
+        raw_e_ln = min(total_pdf_lines, req_e_pdf if req_e_pdf > 0 else (s_ln + eff_max_pdf - 1))
+    sliced_pdf = list(doc_lines[s_ln - 1 : raw_e_ln]) if total_pdf_lines > 0 and s_ln <= total_pdf_lines else []
+    rendered_text, actual_e_pdf, char_trunc_pdf = render_bounded_lines(
+        sliced_pdf,
+        start_line=s_ln,
+        include_line_numbers=include_line_numbers,
+        redact_fn=redact_fn,
+        max_chars=MAX_SINGLE_READ_CHARS,
     )
+    e_ln = actual_e_pdf if (sliced_pdf and char_trunc_pdf) else (raw_e_ln if total_pdf_lines > 0 else 0)
+    truncated = bool(e_ln < total_pdf_lines or char_trunc_pdf)
     out_txt_pdf: Dict[str, Any] = {
         "ok": True, "path": eff_path, "is_document_extract": True, "read_only_extract": True,
         "document_format": "pdf", "total_pages": total_pages, "page_stats": page_stats[:20],
-        "start_line": s_ln, "end_line": e_ln, "total_lines": len(doc_lines),
+        "start_line": (s_ln if total_pdf_lines > 0 else 1), "end_line": e_ln, "total_lines": total_pdf_lines,
         "truncated": truncated, "sha256": sha, "sha256_prefix": sha[:12], "content": rendered_text,
     }
+    if char_trunc_pdf:
+        out_txt_pdf["truncated_by"] = "char_budget"
+        out_txt_pdf["max_chars"] = MAX_SINGLE_READ_CHARS
+        out_txt_pdf["returned_chars"] = len(rendered_text)
     if layout_warnings:
         out_txt_pdf["layout_hint"] = "; ".join(layout_warnings)
     if not any(str(ln).strip() for ln in doc_lines):
@@ -1584,7 +1650,7 @@ def _parse_pdf_structured(
             "Extracted PDF text is empty: this PDF appears to be a scanned image document without an OCR text layer. "
             "Install `pypdfium2>=5.0.0` or pass `render='image'` to inspect rendered page images."
         )
-    if truncated:
+    if e_ln < total_pdf_lines:
         out_txt_pdf["next_start_line"] = e_ln + 1
     if healed_note:
         out_txt_pdf["healed_note"] = healed_note

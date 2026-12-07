@@ -859,6 +859,86 @@ def compat_record_session_tool_activity(
         _save_fallback_profiles_unlocked(st_root, profiles)
 
 
+def compat_record_tool_call_start(
+    state_root: Any,
+    *,
+    call_id: str,
+    session_id: str = "",
+    conn_key: str = "",
+    tool_name: str = "",
+    tool_base_name: str = "",
+    target_path: str = "",
+    args_summary: str = "",
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    workspace_root: Any = None,
+) -> None:
+    """Delegate to `core.mindboard.record_tool_call_start` when available."""
+    mb_mod = load_mindboard_module()
+    fn = getattr(mb_mod, "record_tool_call_start", None) if mb_mod is not None else None
+    if not callable(fn):
+        return
+    st_root = _resolve_state_root_path(state_root, guard=guard)
+    with contextlib.suppress(Exception):
+        fn(
+            st_root,
+            call_id=call_id,
+            session_id=session_id,
+            conn_key=conn_key,
+            tool_name=tool_name,
+            tool_base_name=tool_base_name,
+            target_path=target_path,
+            args_summary=args_summary,
+            guard=guard,
+            isolation=isolation,
+            workspace_root=workspace_root,
+        )
+
+
+def compat_record_tool_call_finish(
+    state_root: Any,
+    *,
+    call_id: str,
+    session_id: str = "",
+    conn_key: str = "",
+    tool_name: str = "",
+    tool_base_name: str = "",
+    target_path: str = "",
+    duration_ms: float = 0.0,
+    ok: bool = True,
+    outcome_unknown: bool = False,
+    error_summary: str = "",
+    result_payload: Any = None,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    workspace_root: Any = None,
+) -> None:
+    """Delegate to `core.mindboard.record_tool_call_finish` when available."""
+    mb_mod = load_mindboard_module()
+    fn = getattr(mb_mod, "record_tool_call_finish", None) if mb_mod is not None else None
+    if not callable(fn):
+        return
+    st_root = _resolve_state_root_path(state_root, guard=guard)
+    with contextlib.suppress(Exception):
+        fn(
+            st_root,
+            call_id=call_id,
+            session_id=session_id,
+            conn_key=conn_key,
+            tool_name=tool_name,
+            tool_base_name=tool_base_name,
+            target_path=target_path,
+            duration_ms=duration_ms,
+            ok=ok,
+            outcome_unknown=outcome_unknown,
+            error_summary=error_summary,
+            result_payload=result_payload,
+            guard=guard,
+            isolation=isolation,
+            workspace_root=workspace_root,
+        )
+
+
 def compat_list_session_security_profiles(
     state_root: Any,
     *,
@@ -3155,6 +3235,18 @@ class SessionSidebandTracker(ExecutionHook):
             st_root = self._guard.effective_state_root() if self._guard is not None else None
             explicit_sid = str(getattr(ctx, "session_id", "") or ctx.arguments.get("session_id") or "")
             eff_mut = self._is_ctx_mutating_or_exec(ctx) if is_mutating_or_exec is None else bool(is_mutating_or_exec)
+            prim_dict = out_payload if isinstance(out_payload, dict) else None
+            if prim_dict is None and isinstance(out_payload, list) and out_payload:
+                b0 = out_payload[0]
+                if isinstance(b0, dict) and b0.get("type") == "text" and isinstance(b0.get("text"), str):
+                    with contextlib.suppress(Exception):
+                        p_obj = json.loads(b0["text"])
+                        if isinstance(p_obj, dict):
+                            prim_dict = p_obj
+            suppress_rec = bool(
+                isinstance(prim_dict, dict)
+                and ("_session_recovery_anchor" in prim_dict or "session_registered" in prim_dict)
+            )
             cand_kwargs: Dict[str, Any] = {
                 "state_root": st_root,
                 "workspace_root": ws_root,
@@ -3169,11 +3261,14 @@ class SessionSidebandTracker(ExecutionHook):
                 "conn_fingerprint": str(ctx.session_hint or "http"),
                 "tool_name": str(ctx.resolved_name or ctx.base_name or ""),
                 "tool_base_name": str(ctx.base_name or ""),
+                "tool_action": str(ctx.arguments.get("action") or ""),
+                "tool_target_id": str(ctx.arguments.get("target_id") or ""),
                 "target_summary": str(target_summary or ""),
                 "session_id_policy": str(mb_pol.get("session_id_policy") or "auto"),
                 "piggyback_mode": pb_mode,
                 "max_piggyback_chars": int(mb_pol.get("max_piggyback_chars") or 4000),
                 "is_mutating_or_exec": eff_mut,
+                "suppress_recovery_anchor": suppress_rec,
             }
             resolve_db_fn = getattr(mb_mod, "resolve_mindboard_db_path", None)
             if callable(resolve_db_fn):

@@ -3,8 +3,10 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence
+import re
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
+from cosmos_mcp.core.contracts import KNOWN_MOUNTABLE_BASE_TOOLS
 from cosmos_mcp.protocol.dispatcher import KernelDispatcher, SafetyBand, ToolSpec
 from cosmos_mcp.protocol.ergonomics import find_directory_rule_doc
 from cosmos_mcp.core.config import (
@@ -30,6 +32,137 @@ _TOOLSET_NAME_ZH: Dict[str, str] = {
     "hybrid": "混合协作 11 项",
     "full": "完整核心 16 项",
 }
+
+_WORD_BOUNDARY_BREAK_CHARS = frozenset(" \t\r\n,.;:!?)]}，。；：！？、）】》")
+_SHORT_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z]{1,3}$")
+_JUDGEMENT_CUE_RE = re.compile(
+    r"(?i)\b(?:never|only|must|forbid\w*|do\s+not|don't|disabled|readonly|read-only|cannot|"
+    r"before\s+retrying|unknown|non-idempotent|private|lock\w*|fenced|0\s*=\s*off|reconcile\w*)\b|"
+    r"(?:禁止|严禁|切勿|不得|仅限|只读|禁用|不可|超时|勿盲目重试|私有|锁定|对账)"
+)
+_ALL_STRIPPABLE_OPTIONAL_BASES: Tuple[str, ...] = tuple(
+    sorted(
+        set(KNOWN_MOUNTABLE_BASE_TOOLS)
+        | {
+            "workspace_memory",
+            "browser_use",
+            "cua_window",
+            "desktop_window",
+            "web_research",
+        },
+        key=len,
+        reverse=True,
+    )
+)
+
+
+def _clean_truncated_prefix(text: str, budget: int) -> Tuple[str, bool]:
+    """Return `(cleaned_prefix, needs_closing_backtick)` within `budget` without half-words or 1-3 char dangling words."""
+    if budget <= 0 or not text:
+        return "", False
+    if len(text) <= budget:
+        return text, False
+    window = text[:budget]
+    min_idx = max(1, budget // 2)
+    if text[budget] in _WORD_BOUNDARY_BREAK_CHARS:
+        cut = window
+    else:
+        cut_idx = -1
+        for idx in range(len(window) - 1, min_idx - 1, -1):
+            ch = window[idx]
+            if ch in _WORD_BOUNDARY_BREAK_CHARS:
+                cut_idx = idx
+                break
+            if "\u4e00" <= ch <= "\u9fff":
+                cut_idx = idx + 1
+                break
+        cut = window[:cut_idx] if cut_idx > 0 else window
+    cut = cut.rstrip(" \t\r\n,.;:!?，。；：！？、([{-—/\\")
+    close_bt = False
+    if cut.count("`") % 2 == 1:
+        last_bt = cut.rfind("`")
+        if last_bt > min_idx:
+            cut = cut[:last_bt].rstrip(" \t\r\n,.;:!?，。；：！？、([{-—/\\")
+        else:
+            close_bt = True
+    if not close_bt:
+        while cut:
+            parts = cut.rsplit(None, 1)
+            if len(parts) < 2:
+                break
+            head_p, last_tok = parts[0], parts[1]
+            if _SHORT_ASCII_TOKEN_RE.match(last_tok) and len(head_p) >= min_idx:
+                cut = head_p.rstrip(" \t\r\n,.;:!?，。；：！？、([{-—/\\")
+            else:
+                break
+    return cut, close_bt
+
+
+def _extract_trailing_judgement_clause(text: str, max_tail_chars: int) -> str:
+    """Extract a concise trailing parenthetical or boundary-constraint clause worth preserving on truncation."""
+    stripped = text.rstrip()
+    if len(stripped) < 40 or max_tail_chars < 12:
+        return ""
+    core = stripped[:-1].rstrip() if stripped[-1] in ".。" else stripped
+    trail_dot = stripped[len(core) :].strip()
+    pairs = {")": "(", "）": "（", "]": "["}
+    if core and core[-1] in pairs:
+        close_ch = core[-1]
+        open_ch = pairs[close_ch]
+        depth = 0
+        open_idx = -1
+        for idx in range(len(core) - 1, -1, -1):
+            c = core[idx]
+            if c == close_ch:
+                depth += 1
+            elif c == open_ch:
+                depth -= 1
+                if depth == 0:
+                    open_idx = idx
+                    break
+        if open_idx > 20:
+            cand = core[open_idx:] + trail_dot
+            if 8 <= len(cand) <= max_tail_chars and cand.count("`") % 2 == 0:
+                return cand
+    for sep in ("; ", "；", " — ", ". ", "。"):
+        rpos = stripped.rfind(sep)
+        if rpos > 24:
+            cand_cl = stripped[rpos + len(sep) :].strip()
+            if 10 <= len(cand_cl) <= max_tail_chars and _JUDGEMENT_CUE_RE.search(cand_cl) and cand_cl.count("`") % 2 == 0:
+                return cand_cl
+    return ""
+
+
+def _truncate_at_word_boundary(text: str, max_chars: int) -> str:
+    """Truncate `text` to `<= max_chars` on a clean boundary, preserving concise trailing judgement clauses via middle `...`."""
+    if max_chars <= 0 or not text:
+        return ""
+    if len(text) <= max_chars:
+        return text
+    if max_chars <= 3:
+        return "." * max_chars
+    if max_chars >= 80:
+        max_tail = max(24, int(max_chars * 0.42))
+        tail_clause = _extract_trailing_judgement_clause(text, max_tail)
+        if tail_clause:
+            sep = " ... "
+            head_budget = max_chars - len(sep) - len(tail_clause)
+            if head_budget >= max(24, max_chars // 3):
+                head_src = text[: len(text) - len(tail_clause)].rstrip(" \t\r\n,.;:!?，。；：！？、-—")
+                head_cut, close_bt_h = _clean_truncated_prefix(
+                    head_src, head_budget - (1 if head_src.count("`") % 2 == 1 else 0)
+                )
+                if close_bt_h:
+                    head_cut = head_cut + "`"
+                cand_mid = f"{head_cut}{sep}{tail_clause}"
+                if head_cut and len(cand_mid) <= max_chars:
+                    return cand_mid
+
+    budget = max_chars - 3
+    cut, close_bt = _clean_truncated_prefix(text, budget)
+    if close_bt and len(cut) + 4 <= max_chars:
+        return cut + "`..."
+    return f"{cut}..."
 
 
 def _format_action_clause_zh(spec: ToolSpec, *, tier_allow_edit: bool) -> str:
@@ -103,56 +236,29 @@ def build_tool_description(
         enum_bar = "|".join(act_vals)
         base_desc = f"{base_desc.rstrip('.')} ({spec.action_param}='{enum_bar}')."
 
-    def _cap_with_period(s: str, cap: int) -> str:
-        if len(s) <= cap:
-            return s
-        trimmed = s[: max(1, cap - 1)].rstrip(" ,;|(")
-        return trimmed if trimmed.endswith(".") else (trimmed + ".")
-
     if prof == "minimal":
         out_min = _strip_unmounted_mentions(base_desc, active_specs, eff_p) if raw_tp else base_desc
-        return _cap_with_period(out_min, 240)
+        return _truncate_at_word_boundary(out_min, 240)
 
     prefer = spec.nudge_prefer.strip()
     merged = f"{base_desc} {prefer}".strip() if prefer else base_desc
     cleaned = _strip_unmounted_mentions(merged, active_specs, eff_p)
     if prof == "detailed" and host_label:
-        return _cap_with_period(f"[{host_label} | tier={policy.tier_key}] {cleaned}", 520)
-    return _cap_with_period(cleaned, 460)
+        return _truncate_at_word_boundary(f"[{host_label} | tier={policy.tier_key}] {cleaned}", 520)
+    return _truncate_at_word_boundary(cleaned, 460)
 
 
 def _strip_unmounted_mentions(text: str, active_specs: Sequence[ToolSpec], prefix: str) -> str:
-    """Ensure no known unmounted tool names leak into descriptions."""
+    """Ensure no known unmounted tool names leak into descriptions (single-source `KNOWN_MOUNTABLE_BASE_TOOLS`)."""
     if not text:
         return text
     active_bases = {sp.base_name for sp in active_specs}
-    known_optional = (
-        "workspace_memory",
-        "batch_probe",
-        "skill_hub",
-        "skill_manage",
-        "browser_use",
-        "cua_window",
-        "desktop_window",
-        "web_research",
-        "manage_files",
-        "undo_or_trash",
-        "trash_file",
-        "undo_edit",
-        "restore_trash",
-        "edit_file",
-        "patch_file",
-        "replace_lines",
-        "multi_patch",
-        "run_python",
-        "run_command",
-        "bg_command",
-    )
     out = text
-    for cand in known_optional:
+    for cand in _ALL_STRIPPABLE_OPTIONAL_BASES:
         if cand not in active_bases:
-            out = out.replace(f"`{prefix}_{cand}`", "exposed tools")
-            out = out.replace(f"{prefix}_{cand}", "exposed tools")
+            if prefix:
+                out = out.replace(f"`{prefix}_{cand}`", "exposed tools")
+                out = out.replace(f"{prefix}_{cand}", "exposed tools")
             out = out.replace(f"`pc_{cand}`", "exposed tools")
             out = out.replace(f"pc_{cand}", "exposed tools")
     if prefix and prefix != "pc":
@@ -272,11 +378,13 @@ def build_server_instructions(
             rule_label = rule_doc.name if rule_doc is not None else "AGENTS.md/CLAUDE.md"
             if "get_status" in by_name and "read_file" in by_name:
                 clauses.append(
-                    f"load project rules ({rule_label}) on demand via {p}get_status(rules_path='<dir>') or {p}read_file before editing unfamiliar repos"
+                    f"load project rules ({rule_label}) on demand via {p}get_status(rules_path='<dir>') or {p}read_file before editing unfamiliar repos "
+                    f"(pass reset_rules_cache=True or recover_session=True after context compaction, or reconcile_limit=5 after stream interruption)"
                 )
             elif "get_status" in by_name:
                 clauses.append(
-                    f"load project rules ({rule_label}) on demand via {p}get_status(rules_path='<dir>') before editing unfamiliar repos"
+                    f"load project rules ({rule_label}) on demand via {p}get_status(rules_path='<dir>') before editing unfamiliar repos "
+                    f"(pass reset_rules_cache=True or recover_session=True after context compaction, or reconcile_limit=5 after stream interruption)"
                 )
             elif "read_file" in by_name:
                 clauses.append(
@@ -377,6 +485,9 @@ def render_skill_markdown(
             zh_sections.append(
                 f"- 内置教程与打开本地设置页：用户询问如何配置 Cloudflare 固定网址、切换权限或调整本地控制台时，调用 `{p}get_status(guide='cloudflare'|'permissions'|'all', open_page='gateways'|'studio'|'tutorials')` 读取步骤并在本机浏览器打开对应页面。"
             )
+        zh_sections.append(
+            f"- 会话恢复与断流对账：上下文压缩或重连后可调用 `{p}get_status(recover_session=True, caller=...)` 恢复会话名片与推理本锚点；遭遇流中断或 `fault_kind=\"outcome_unknown\"` 时先调用 `{p}get_status(reconcile_limit=5, caller=...)` 核实落盘回执，切勿盲目重试修改类调用。"
+        )
     zh_sections.append(
         f"- 多步骤跨文件任务可先通过 `retriever:expand_tools` 展开所需 `{p}*` 工具，并在派发 `invoke_subagent` 时于描述开头写明 `@你在连接器里填写的名称`（如 `@{clean_conn}`）与独立 `caller` 标识。"
     )
@@ -414,7 +525,7 @@ def render_skill_markdown(
     if "think" in by_name:
         th_sp = by_name["think"]
         optional_zh_lines.append(
-            f"- 协作名片与多本推理本：`{p}think`{_format_action_clause_zh(th_sp, tier_allow_edit=tier_allow_edit)}（首次传 `session_id=\"new\"` 签发短 ID；面对多源冲突、存量重构或复杂状态设计时，用命名 `pad` 推理本分轮展开面向真源的慢推演［候选概念梳理、内在结构与状态组合真值表走查、`visibility=\"private\"` 写前预测及跨席会签切片］，正式长文档与代码正文直接落本地文件；可通过 `target_id` 只读查阅同伴共享推理本）。"
+            f"- 协作名片与多本推理本：`{p}think`{_format_action_clause_zh(th_sp, tier_allow_edit=tier_allow_edit)}（首次传 `session_id=\"new\"` 签发短 ID；用命名 `pad` 推理本分轮展开基于一手 `file:line` `refs` 的慢推演［候选概念梳理、多变量状态真值表走查、已证伪路径、`visibility=\"private\"` 写前预测、显式待查点 `open_questions` 及跨席会签切片］；严禁将未查原件的猜测写成既定事实，正式长文档与代码正文直接落本地文件；可通过 `target_id` 只读查阅同伴共享推理本）。"
         )
     if "blackboard" in by_name:
         bb_sp = by_name["blackboard"]
@@ -475,6 +586,9 @@ def render_skill_markdown(
                 en_sections.append(
                     f"- Inline setup tutorials & local Studio UI: call `{p}get_status(guide='cloudflare'|'permissions'|'all', open_page='gateways'|'studio'|'tutorials')` to read step-by-step setup guides and open the local config page."
                 )
+            en_sections.append(
+                f"- Session recovery & stream-interruption reconciliation: call `{p}get_status(recover_session=True, caller=...)` after compaction/reconnect to restore `_session_recovery_anchor`, or `{p}get_status(reconcile_limit=5, caller=...)` on `fault_kind=\"outcome_unknown\"` before retrying mutating calls."
+            )
 
     if write_specs or exec_specs:
         en_sections.extend(["", "### 4. Write, Rollback & Execution Tools"])
@@ -499,7 +613,7 @@ def render_skill_markdown(
     if "think" in by_name:
         th_sp = by_name["think"]
         optional_en_lines.append(
-            f"- Session card & slow-deduction reasoning pads: `{p}think`{_format_action_clause_en(th_sp, tier_allow_edit=tier_allow_edit)} (pass `session_id=\"new\"` to mint a short ID; use named `pad` reasoning notebooks proactively for multi-round slow deduction grounded in source files — candidate concepts, structure & state truth tables, `private` predictions, and concise contract slices for peer `signoff` — while writing full document/code bodies directly in local files; read a peer's shared pad via `target_id`)."
+            f"- Session card & slow-deduction reasoning pads: `{p}think`{_format_action_clause_en(th_sp, tier_allow_edit=tier_allow_edit)} (pass `session_id=\"new\"` to mint a short ID; use named `pad` reasoning notebooks proactively for multi-round slow deduction grounded in primary `file:line` `refs` — candidate concepts, multi-variable state truth tables, falsified paths, `private` pre-write predictions, explicit `open_questions`, and concise contract slices for peer `signoff` — never stating unverified guesses as established facts, while writing full document/code bodies directly in local files; read a peer's shared pad via `target_id`)."
         )
     if "blackboard" in by_name:
         bb_sp = by_name["blackboard"]

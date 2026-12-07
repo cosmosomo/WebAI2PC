@@ -14,7 +14,7 @@ import secrets
 import sys
 import threading
 import time
-from typing import Any, Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Set, Tuple
 
 from cosmos_mcp.capabilities import CapabilityProvider, load_registered_providers
 from cosmos_mcp.core.config import (
@@ -49,6 +49,8 @@ from cosmos_mcp.protocol.ergonomics import (
     compat_get_session_security_profile,
     compat_mint_and_register_session,
     compat_record_session_tool_activity,
+    compat_record_tool_call_finish,
+    compat_record_tool_call_start,
     compat_session_confinement_scope,
     is_dirty_session_placeholder,
     is_mindboard_configured_or_available,
@@ -59,7 +61,7 @@ from cosmos_mcp.protocol.ergonomics import (
 
 def _prepend_policy_notice_preserving_rules_top(payload: Dict[str, Any], notice: Any) -> Dict[str, Any]:
     top_part: Dict[str, Any] = {}
-    for rk in ("_project_instructions", "ctx_rev", "_project_rules_ref", "_project_rules_hint"):
+    for rk in ("_session_recovery_anchor", "_project_instructions", "ctx_rev", "_project_rules_ref", "_project_rules_hint"):
         if rk in payload:
             top_part[rk] = payload[rk]
     rest_part = {k: v for k, v in payload.items() if k not in top_part}
@@ -185,6 +187,7 @@ FAULT_KINDS: Tuple[str, ...] = (
     "sandbox_denied",
     "target_not_found",
     "node_unreachable",
+    "outcome_unknown",
     "internal_error",
 )
 
@@ -199,6 +202,7 @@ _PRECONDITION_ERROR_CODES: frozenset[str] = frozenset(
         "ERR_SESSION_READONLY_LOCKED",
         "ERR_SESSION_SHELL_DISABLED",
         "ERR_SESSION_ID_REQUIRED",
+        "ERR_PAD_REV_CONFLICT",
     }
 )
 
@@ -260,10 +264,11 @@ _PRECONDITION_LOCKED_RE = re.compile(
 _SANDBOX_DENIED_RE = re.compile(
     r"(?i)(?:outside\b.*workspace|stay\s+inside\s+the\s+dedicated\s+workspace|"
     r"refusing\s+symlink|pipelock|ssrf\s+guard|sensitive.*path.*isolated|"
-    r"batch_probe\s+is\s+strictly\s+read-only|disabled\s+in\s+(?:read-only\s+)?tier|"
-    r"forbidden\s+on\s+`/mcp/readonly`|oauth\s+scope\s+blocked|"
+    r"batch_probe\s+is\s+strictly\s+read-only|prohibited\s+in\s+read-only\s+batch_probe|"
+    r"disabled\s+in\s+(?:read-only\s+)?tier|forbidden\s+on\s+`/mcp/readonly`|oauth\s+scope\s+blocked|"
     r"disabled\s+in\s+`disabled_tools`|peripheral\s+pack\b.*not\s+enabled|"
-    r"\[guard\b|\[cosmos\s+(?:guard|l3\s+sandbox)\b|\[localpc\s+(?:guard|permission|ssrf|pack|toolfilter)\b)"
+    r"\[guard\b|\[cosmos\s+(?:guard|l3\s+sandbox)\b|\[cosmos\s+batch\s+probe\]|"
+    r"\[localpc\s+(?:guard|permission|ssrf|pack|toolfilter)\b)"
 )
 _CALLER_ARG_RE = re.compile(
     r"(?i)(?:unknown\s+tool\b|invalid\s+argument\b|is\s+required\b|unsupported\s+action\b|"
@@ -301,6 +306,7 @@ def classify_tool_fault(
     payload: Optional[Dict[str, Any]],
     *,
     caught_exc: Optional[BaseException] = None,
+    spec: Optional[ToolSpec] = None,
 ) -> Tuple[str, bool]:
     """Deterministically classify a failed tool payload into `(fault_kind, retryable)`."""
     d = payload if isinstance(payload, dict) else {}
@@ -310,7 +316,11 @@ def classify_tool_fault(
 
     err_code = str(d.get("error_code") or d.get("tier_error_code") or "").strip().upper()
     status_s = str(d.get("status") or "").strip().lower()
-    err_msg = str(d.get("error") or d.get("message") or d.get("stderr") or "").strip()
+    err_msg = " ".join(
+        str(x).strip()
+        for x in (d.get("error"), d.get("message"), d.get("stderr"), d.get("traceback"))
+        if x
+    ).strip()
 
     if (
         status_s in ("offline_or_interrupted", "response_interrupted_verify_before_retry", "upstream_backend_auth_error")
@@ -375,23 +385,49 @@ def classify_tool_fault(
         return "caller_arg_error", False
 
     if bool(d.get("timed_out")):
-        return "internal_error", True
+        if (spec is not None and spec.safety_band == SafetyBand.READONLY) or (d.get("read_only") is True):
+            return "internal_error", True
+        return "outcome_unknown", False
 
     return "internal_error", False
+
+
+def _resolve_reconcile_status_tool(prefix: str, doc: Mapping[str, Any]) -> str:
+    clean_p = normalize_prefix(prefix) if prefix else ""
+    if not clean_p:
+        t_name = str(doc.get("tool") or "").strip()
+        if "_" in t_name:
+            cand_p, cand_rest = t_name.split("_", 1)
+            if cand_p and cand_rest in DEFAULT_PROPERTY_DESCRIPTIONS:
+                clean_p = normalize_prefix(cand_p)
+    return f"{clean_p}_get_status" if clean_p else "pc_get_status"
+
+
+def _build_default_reconcile_hint(prefix: str, doc: Mapping[str, Any]) -> str:
+    st_tool = _resolve_reconcile_status_tool(prefix, doc)
+    return (
+        f"Execution timed out with unknown side-effects; do NOT retry blindly — call {st_tool}(reconcile_limit=5) "
+        "(and read_file if applicable) to verify worker state first."
+    )
 
 
 def attach_fault_triage(
     result: Any,
     *,
     caught_exc: Optional[BaseException] = None,
+    spec: Optional[ToolSpec] = None,
+    prefix: str = "",
 ) -> Tuple[Any, str, bool]:
-    """Attach `fault_kind` and `retryable` to an error dict or primary JSON content block without breaking contracts."""
+    """Attach `fault_kind` and `retryable` (plus `reconcile_hint` on `outcome_unknown`) without breaking contracts."""
     prim = extract_primary_tool_dict(result)
-    fk, retryable = classify_tool_fault(prim, caught_exc=caught_exc)
+    fk, retryable = classify_tool_fault(prim, caught_exc=caught_exc, spec=spec)
     if isinstance(result, dict):
         eff_fk = str(result.get("fault_kind") or fk)
         eff_ret = result["retryable"] if isinstance(result.get("retryable"), bool) else retryable
-        return {**result, "fault_kind": eff_fk, "retryable": bool(eff_ret)}, eff_fk, bool(eff_ret)
+        upd_d = {**result, "fault_kind": eff_fk, "retryable": bool(eff_ret)}
+        if eff_fk == "outcome_unknown" and not upd_d.get("reconcile_hint"):
+            upd_d["reconcile_hint"] = _build_default_reconcile_hint(prefix, upd_d)
+        return upd_d, eff_fk, bool(eff_ret)
     if isinstance(result, list):
         for idx, blk in enumerate(result):
             if isinstance(blk, dict) and blk.get("type") == "text" and isinstance(blk.get("text"), str):
@@ -403,6 +439,8 @@ def attach_fault_triage(
                             eff_fk = str(parsed.get("fault_kind") or fk)
                             eff_ret = parsed["retryable"] if isinstance(parsed.get("retryable"), bool) else retryable
                             upd_doc = {**parsed, "fault_kind": eff_fk, "retryable": bool(eff_ret)}
+                            if eff_fk == "outcome_unknown" and not upd_doc.get("reconcile_hint"):
+                                upd_doc["reconcile_hint"] = _build_default_reconcile_hint(prefix, upd_doc)
                             upd_list = list(result)
                             upd_list[idx] = {**blk, "text": json.dumps(upd_doc, ensure_ascii=False)}
                             return upd_list, eff_fk, bool(eff_ret)
@@ -443,6 +481,15 @@ _FILE_EDIT_CONTENT_KEYS: frozenset[str] = frozenset(
 )
 
 _LAST_ROUTED_NODE_ID: contextvars.ContextVar[str] = contextvars.ContextVar("_LAST_ROUTED_NODE_ID", default="")
+_ACTIVE_DISPATCHER_CTX: contextvars.ContextVar[Optional["KernelDispatcher"]] = contextvars.ContextVar(
+    "_ACTIVE_DISPATCHER_CTX",
+    default=None,
+)
+
+
+def get_active_dispatcher() -> Optional["KernelDispatcher"]:
+    """Return the active `KernelDispatcher` serving the current tool invocation, if any."""
+    return _ACTIVE_DISPATCHER_CTX.get()
 
 
 def get_last_routed_node_id() -> str:
@@ -888,7 +935,13 @@ class KernelDispatcher:
                 "error": ev.error,
                 "blocked_reason": ev.blocked_reason,
                 "target_path": ev.target_path,
+                "command_preview": getattr(ev, "command_preview", ""),
+                "timed_out": bool(getattr(ev, "timed_out", False)),
             }
+            if getattr(ev, "exit_code", None) is not None:
+                d_ev["exit_code"] = ev.exit_code
+            if int(getattr(ev, "bytes_count", 0) or 0) > 0:
+                d_ev["bytes_count"] = int(ev.bytes_count)
             if getattr(ev, "error_code", ""):
                 d_ev["error_code"] = ev.error_code
             if getattr(ev, "fault_kind", ""):
@@ -1135,6 +1188,7 @@ class KernelDispatcher:
                         "error",
                         "stderr",
                         "hint",
+                        "reconcile_hint",
                         "suggestion",
                         "diagnostic",
                         "stdout",
@@ -2972,6 +3026,22 @@ class KernelDispatcher:
             self._inflight_count += 1
             caught_exc: Optional[BaseException] = None
             result: Any = None
+            early_tgt_start = self._resolve_audit_target_path(base_name, norm_args, None)
+            track_inflight_db = bool(mb_active and mb_mode != "off" and base_name != "get_status")
+            if track_inflight_db:
+                compat_record_tool_call_start(
+                    st_root,
+                    call_id=call_id,
+                    session_id=(explicit_session_id or caller),
+                    conn_key=session_hint,
+                    tool_name=resolved_name,
+                    tool_base_name=base_name,
+                    target_path=early_tgt_start,
+                    args_summary=early_cmd_hint,
+                    guard=guard_obj,
+                    isolation=mb_iso,
+                )
+            disp_ctx_tok = _ACTIVE_DISPATCHER_CTX.set(self)
             try:
                 handler_args = dict(norm_args)
                 try:
@@ -3027,6 +3097,7 @@ class KernelDispatcher:
                     "error": redact_sensitive_output(raw_err),
                 }
             finally:
+                _ACTIVE_DISPATCHER_CTX.reset(disp_ctx_tok)
                 self._inflight_count = max(0, self._inflight_count - 1)
 
             dur_ms = round((time.monotonic() - t0) * 1000, 2)
@@ -3064,7 +3135,7 @@ class KernelDispatcher:
             and not is_normal_nonzero_exec
         )
         if is_error:
-            result, _, _ = attach_fault_triage(result, caught_exc=caught_exc)
+            result, _, _ = attach_fault_triage(result, caught_exc=caught_exc, spec=spec, prefix=self.prefix)
             primary_after_dict = extract_primary_tool_dict(result)
         err_str = ""
         blocked_tag_end = ""
@@ -3074,6 +3145,26 @@ class KernelDispatcher:
                 blocked_tag_end = "guardrail"
 
         resolved_audit_target = self._resolve_audit_target_path(base_name, norm_args, primary_after_dict if isinstance(primary_after_dict, dict) else result)
+        if track_inflight_db:
+            compat_record_tool_call_finish(
+                st_root,
+                call_id=call_id,
+                session_id=(explicit_session_id or caller),
+                conn_key=session_hint,
+                tool_name=resolved_name,
+                tool_base_name=base_name,
+                target_path=resolved_audit_target,
+                duration_ms=dur_ms,
+                ok=not is_error,
+                outcome_unknown=bool(
+                    isinstance(primary_after_dict, dict)
+                    and primary_after_dict.get("fault_kind") == "outcome_unknown"
+                ),
+                error_summary=err_str,
+                result_payload=primary_after_dict if isinstance(primary_after_dict, dict) else result,
+                guard=guard_obj,
+                isolation=mb_iso,
+            )
         if active_profile is not None:
             compat_record_session_tool_activity(
                 st_root,

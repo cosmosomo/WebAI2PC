@@ -82,12 +82,102 @@ DEFAULT_PIGGYBACK_MAX_CHARS = 4000
 BELL_ACTIVE_WINDOW_SEC = 7200.0
 PEER_SNAPSHOT_ACTIVE_WINDOW_SEC = 86400.0
 OVERVIEW_DEBOUNCE_SEC = 0.25
+PROC_BOOT_EPOCH = time.time()
+INFLIGHT_ZOMBIE_TTL_SEC = 900.0
+RESUME_IDLE_GAP_SEC = 1200.0
+RESUME_COOLDOWN_SEC = 180.0
 
 THINK_ACTIONS: Tuple[str, ...] = ("write", "append", "read", "list", "delete")
 PAD_VISIBILITY_MODES: Tuple[str, ...] = ("shared", "private")
 BOARD_VISIBILITY_MODES: Tuple[str, ...] = ("public", "direct")
-RESERVED_SLOT_KEYS: FrozenSet[str] = frozenset({"human_decisions", "_pads_meta"})
+CARD_REFS_SLOT_KEY = "__card_refs"
+RESERVED_SLOT_KEYS: FrozenSet[str] = frozenset({"human_decisions", "_pads_meta", "__card_refs"})
 PADS_META_KEY = "_pads_meta"
+_ABSENT_CONN_KEYS: FrozenSet[str] = frozenset({"", "http", "stdio", "none", "null", "unknown", "default"})
+FILE_DIFF_BASE_TOOLS: FrozenSet[str] = frozenset(
+    {
+        "write_file",
+        "edit_file",
+        "patch_file",
+        "multi_patch",
+        "replace_lines",
+        "replace_symbol_body",
+        "insert_after_symbol",
+        "rename_symbol",
+        "undo_edit",
+        "undo_or_trash",
+        "manage_files",
+    }
+)
+_KNOWN_BASE_TOOL_SUFFIXES: FrozenSet[str] = frozenset(
+    {
+        "get_status",
+        "find_files",
+        "list_dir",
+        "search_code",
+        "code_intel",
+        "code_outline",
+        "get_symbols_overview",
+        "find_symbol",
+        "find_referencing_symbols",
+        "repo_map",
+        "read_file",
+        "edit_file",
+        "patch_file",
+        "multi_patch",
+        "write_file",
+        "replace_lines",
+        "replace_symbol_body",
+        "insert_after_symbol",
+        "rename_symbol",
+        "manage_files",
+        "trash_file",
+        "restore_trash",
+        "undo_edit",
+        "undo_or_trash",
+        "run_command",
+        "run_python",
+        "bg_command",
+        "batch_probe",
+        "web_research",
+        "workspace_memory",
+        "skill_hub",
+        "skill_manage",
+        "skill_search",
+        "skill_load",
+        "skill_register",
+        "think",
+        "blackboard",
+    }
+)
+
+
+def parse_bool_arg(val: Any, *, default: bool = False) -> bool:
+    if isinstance(val, bool):
+        return val
+    if val is None:
+        return default
+    if isinstance(val, (int, float)):
+        return bool(val)
+    s = str(val).strip().lower()
+    if s in ("1", "true", "yes", "on"):
+        return True
+    if s in ("0", "false", "no", "off", ""):
+        return False
+    return default
+
+
+def _strip_tool_device_prefix(tool_name: str) -> str:
+    clean = str(tool_name or "").strip()
+    if not clean:
+        return ""
+    if clean in _KNOWN_BASE_TOOL_SUFFIXES:
+        return clean
+    if "_" in clean:
+        _, rest = clean.split("_", 1)
+        if rest in _KNOWN_BASE_TOOL_SUFFIXES:
+            return rest
+    return clean
 
 MINDBOARD_MODES: Tuple[str, ...] = ("off", "solo", "collab")
 MINDBOARD_ISOLATION_MODES: Tuple[str, ...] = ("per_workspace", "global")
@@ -145,6 +235,8 @@ _DELIVERY_CURSORS_EXTRA_COLUMN_DEFS: Tuple[Tuple[str, str], ...] = (
     ("last_board_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("last_sideband_seq", "INTEGER NOT NULL DEFAULT 0"),
     ("activity_json", "TEXT NOT NULL DEFAULT '{}'"),
+    ("last_resume_at", "REAL NOT NULL DEFAULT 0"),
+    ("last_resume_conn_fp", "TEXT NOT NULL DEFAULT ''"),
 )
 
 _VALID_SESSION_ID_RE = re.compile(r"^[A-Za-z0-9_.:-]{2,80}$")
@@ -595,16 +687,45 @@ def _init_mindboard_schema(init_c: sqlite3.Connection) -> None:
             recent_tools_json TEXT NOT NULL DEFAULT '[]',
             peer_snapshot_sent INTEGER NOT NULL DEFAULT 0,
             activity_json TEXT NOT NULL DEFAULT '{}',
-            last_seen_at REAL NOT NULL
+            last_seen_at REAL NOT NULL,
+            last_resume_at REAL NOT NULL DEFAULT 0,
+            last_resume_conn_fp TEXT NOT NULL DEFAULT ''
         );
         """
     )
     _ensure_table_columns(init_c, "delivery_cursors", _DELIVERY_CURSORS_EXTRA_COLUMN_DEFS)
+    init_c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS inflight_calls (
+            call_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
+            conn_key TEXT NOT NULL DEFAULT '',
+            tool_name TEXT NOT NULL DEFAULT '',
+            target_path TEXT NOT NULL DEFAULT '',
+            args_summary TEXT NOT NULL DEFAULT '',
+            started_at REAL NOT NULL,
+            heartbeat_at REAL NOT NULL
+        );
+        """
+    )
+    init_c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS call_diff_refs (
+            call_id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
+            ts REAL NOT NULL,
+            target_path TEXT NOT NULL DEFAULT '',
+            detail_json TEXT NOT NULL DEFAULT '{}'
+        );
+        """
+    )
     if msg_cols:
         _backfill_legacy_board_messages(init_c)
     init_c.execute("CREATE INDEX IF NOT EXISTS idx_sessions_updated ON sessions(updated_at DESC);")
     init_c.execute("CREATE INDEX IF NOT EXISTS idx_bmsg_created ON board_messages(created_at DESC, seq DESC);")
     init_c.execute("CREATE INDEX IF NOT EXISTS idx_bmsg_vis_seq ON board_messages(visibility, seq ASC);")
+    init_c.execute("CREATE INDEX IF NOT EXISTS idx_inflight_started ON inflight_calls(started_at DESC);")
+    init_c.execute("CREATE INDEX IF NOT EXISTS idx_call_diff_ts ON call_diff_refs(ts DESC);")
     init_c.execute(f"PRAGMA user_version = {MINDBOARD_SCHEMA_VERSION};")
 
 
@@ -684,6 +805,7 @@ def _record_pad_mutation_meta(
     prev_ts: float = 0.0,
     visibility: Optional[str] = None,
     bump_rev: bool = True,
+    pad_refs: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     pads_meta = _extract_pads_meta(slots_dict)
     cur_entry = dict(pads_meta.get(pad_name) or {})
@@ -715,12 +837,23 @@ def _record_pad_mutation_meta(
         if not hist:
             hist = [{"rev": next_rev, "content": new_text, "ts": round(now_ts, 3)}]
 
+    if pad_refs is None:
+        eff_pad_refs = (
+            _clean_str_list(cur_entry.get("refs"), max_items=MAX_REFS, max_item_chars=260)
+            if isinstance(cur_entry.get("refs"), list)
+            else []
+        )
+    else:
+        eff_pad_refs = _clean_str_list(pad_refs, max_items=MAX_REFS, max_item_chars=260)
+
     updated_entry: Dict[str, Any] = {
         "visibility": eff_vis,
         "pad_rev": next_rev,
         "updated_at": round(now_ts, 3),
         "history": hist,
     }
+    if eff_pad_refs:
+        updated_entry["refs"] = eff_pad_refs
     pads_meta[pad_name] = updated_entry
     slots_dict[PADS_META_KEY] = pads_meta
     return updated_entry
@@ -844,6 +977,91 @@ def _extract_pad_revs(slots_map: Any, *, include_private: bool = True) -> Dict[s
     return {k: _get_pad_rev(pads_meta, k, exists=True) for k in pads}
 
 
+def _extract_pad_refs(slots_map: Any, *, include_private: bool = True) -> Dict[str, List[str]]:
+    pads = _extract_user_pads(slots_map, include_private=include_private)
+    pads_meta = _extract_pads_meta(slots_map)
+    out: Dict[str, List[str]] = {}
+    for k in pads:
+        entry = pads_meta.get(k)
+        if isinstance(entry, Mapping) and isinstance(entry.get("refs"), list):
+            cleaned = _clean_str_list(entry.get("refs"), max_items=MAX_REFS, max_item_chars=260)
+            if cleaned:
+                out[k] = cleaned
+    return out
+
+
+def _compute_session_refs_union(
+    slots_map: Any,
+    fallback_refs: Optional[Sequence[Any]] = None,
+    *,
+    include_private: bool = True,
+) -> List[str]:
+    card_refs: List[str] = []
+    if isinstance(slots_map, Mapping) and CARD_REFS_SLOT_KEY in slots_map:
+        card_refs = _clean_str_list(slots_map.get(CARD_REFS_SLOT_KEY), max_items=MAX_REFS, max_item_chars=260)
+    elif fallback_refs is not None:
+        card_refs = _clean_str_list(fallback_refs, max_items=MAX_REFS, max_item_chars=260)
+    pad_refs_map = _extract_pad_refs(slots_map, include_private=include_private)
+    merged: List[str] = []
+    seen: Set[str] = set()
+    for item in card_refs:
+        if item not in seen:
+            seen.add(item)
+            merged.append(item)
+            if len(merged) >= MAX_REFS:
+                return merged
+    for pr_list in pad_refs_map.values():
+        for item in pr_list:
+            if item not in seen:
+                seen.add(item)
+                merged.append(item)
+                if len(merged) >= MAX_REFS:
+                    return merged
+    return merged
+
+
+def _resolve_visible_session_refs(
+    row: Union[sqlite3.Row, Mapping[str, Any]],
+    *,
+    viewer_sid: str = "",
+    allow_private: Optional[bool] = None,
+) -> List[str]:
+    """Compute session `refs` visible to `viewer_sid` (`private` pad refs strictly isolated to owner & `human`)."""
+    sid = str(_row_val(row, "session_id", "") or "")
+    eff_allow_priv = (
+        bool(viewer_sid and (viewer_sid == sid or viewer_sid == "human"))
+        if allow_private is None
+        else bool(allow_private)
+    )
+    slots = _loads_dict(_row_val(row, "slots_json", "{}"))
+    raw_refs = [str(x) for x in _loads_list(_row_val(row, "refs_json", "[]")) if str(x).strip()]
+    pads_meta = _extract_pads_meta(slots)
+    has_scoped_refs = (CARD_REFS_SLOT_KEY in slots) or any(
+        isinstance(v, Mapping) and ("refs" in v or str(v.get("visibility") or "").lower() == "private")
+        for v in pads_meta.values()
+    )
+    if eff_allow_priv:
+        merged = _compute_session_refs_union(slots, fallback_refs=raw_refs, include_private=True)
+        seen_m = set(merged)
+        for rr in raw_refs:
+            if rr not in seen_m and len(merged) < MAX_REFS:
+                seen_m.add(rr)
+                merged.append(rr)
+        return merged
+    if has_scoped_refs:
+        if CARD_REFS_SLOT_KEY in slots or any(
+            isinstance(v, Mapping) and "refs" in v and str(v.get("visibility") or "shared").lower() != "private"
+            for v in pads_meta.values()
+        ):
+            return _compute_session_refs_union(slots, include_private=False)
+        priv_refs: Set[str] = set()
+        for pk, pv in pads_meta.items():
+            if _get_pad_visibility(pads_meta, pk) == "private" and isinstance(pv, Mapping) and isinstance(pv.get("refs"), list):
+                priv_refs.update(str(x).strip() for x in pv["refs"] if str(x).strip())
+        return [r for r in raw_refs if r not in priv_refs][:MAX_REFS]
+    return raw_refs[:MAX_REFS]
+
+
 def _resolve_active_activity_text(
     activity_raw: Any,
     now_ts: Optional[float] = None,
@@ -945,15 +1163,21 @@ def _extract_session_security_fields(row: Union[sqlite3.Row, Mapping[str, Any]])
     }
 
 
-def _session_row_to_full_dict(row: Union[sqlite3.Row, Mapping[str, Any]], *, include_scope_history: bool = True) -> Dict[str, Any]:
+def _session_row_to_full_dict(
+    row: Union[sqlite3.Row, Mapping[str, Any]],
+    *,
+    include_scope_history: bool = True,
+    include_private: bool = True,
+) -> Dict[str, Any]:
     oq = _loads_list(_row_val(row, "open_questions_json", "[]"))
     raw_slots = _loads_dict(_row_val(row, "slots_json", "{}"))
-    user_pads = _extract_user_pads(raw_slots, include_private=True)
+    user_pads = _extract_user_pads(raw_slots, include_private=include_private)
     pads_meta = _extract_pads_meta(raw_slots)
     pads_idx = {k: len(v) for k, v in user_pads.items()}
-    pad_revs = _extract_pad_revs(raw_slots, include_private=True)
+    pad_revs = _extract_pad_revs(raw_slots, include_private=include_private)
+    pad_refs = _extract_pad_refs(raw_slots, include_private=include_private)
     pads_vis = {k: _get_pad_visibility(pads_meta, k) for k in user_pads}
-    refs = _loads_list(_row_val(row, "refs_json", "[]"))
+    refs = _resolve_visible_session_refs(row, allow_private=include_private)
     init_sc = str(_row_val(row, "initial_scope", "") or "")
     cur_sc = str(_row_val(row, "current_scope", "") or "")
     st = str(_row_val(row, "status", "exploring") or "exploring")
@@ -978,6 +1202,7 @@ def _session_row_to_full_dict(row: Union[sqlite3.Row, Mapping[str, Any]], *, inc
         "pads": user_pads,
         "pads_index": pads_idx,
         "pad_revs": pad_revs,
+        "pad_refs": pad_refs,
         "pads_visibility": pads_vis,
         "slots": dict(user_pads),
         "extra_slots": dict(user_pads),
@@ -1013,7 +1238,9 @@ def _session_row_to_agent_card_dict(
     st = str(_row_val(row, "status", "exploring") or "exploring")
     updated_f = float(_row_val(row, "updated_at", 0.0) or 0.0)
     act_str = _resolve_active_activity_text(activity_raw, now_ts)
-    return {
+    vis_refs = _resolve_visible_session_refs(row, allow_private=allow_priv)
+    oq_list = [str(x) for x in _loads_list(_row_val(row, "open_questions_json", "[]")) if str(x).strip()]
+    card_out: Dict[str, Any] = {
         "session_id": sid,
         "card": cur_sc or init_sc or title_s,
         "pads_index": pads_idx,
@@ -1022,6 +1249,11 @@ def _session_row_to_agent_card_dict(
         "activity": act_str,
         "updated_iso": _utc_iso(updated_f),
     }
+    if vis_refs:
+        card_out["refs"] = vis_refs[:12]
+    if oq_list:
+        card_out["open_questions"] = oq_list[:10]
+    return card_out
 
 
 def _session_row_to_summary_dict(
@@ -1052,7 +1284,7 @@ def _session_row_to_summary_dict(
         "scope_locked": int(_row_val(row, "scope_locked", 0) or 0) > 0,
         "open_questions_count": len(oq),
         "open_questions": oq[:5],
-        "refs": _loads_list(_row_val(row, "refs_json", "[]")),
+        "refs": _resolve_visible_session_refs(row, allow_private=include_private_pads),
         "rev": int(_row_val(row, "rev", 1)),
         "created_at": crt_ts,
         "updated_at": upd_ts,
@@ -1451,13 +1683,36 @@ def _consume_unread_in_tx(
     matched: List[Dict[str, Any]] = []
     delivered_seqs_now: Set[int] = set()
     used_chars = 0
-    budget = max(512, int(max_chars))
+    single_msg_cap = max(280, int(max_chars))
+    budget = max(512, single_msg_cap)
 
     for r in ordered_for_delivery:
         seq = int(r["seq"])
         is_hum = _is_human_message_row(r)
         msg_d = _msg_row_to_dict(r, wrap_untrusted=wrap_untrusted)
-        est_len = len(msg_d.get("content") or "") + 80
+        raw_orig = str(_row_val(r, "content", "") or "")
+        wrapped_body = str(msg_d.get("content") or "")
+        est_len = len(wrapped_body) + 80
+        if not is_hum and (len(raw_orig) > single_msg_cap or est_len > budget):
+            pull_hint = f"inspect_board(since_seq={max(0, seq - 1)})"
+            clean_snip = raw_orig.replace("\r", " ").replace("\n", " ").strip()[:36]
+            base_ptr = f"[seq={seq}, {len(raw_orig)} chars; {pull_hint}]"
+            ptr_content = f"{base_ptr} {clean_snip}".strip() if clean_snip else base_ptr
+            msg_d = {
+                "seq": seq,
+                "from_id": str(msg_d.get("from_id") or "")[:40],
+                "kind": str(msg_d.get("kind") or "note")[:20],
+                "visibility": str(msg_d.get("visibility") or "public")[:16],
+                "truncated": True,
+                "total_chars": len(raw_orig),
+                "pull_hint": pull_hint,
+                "content": ptr_content[:140],
+            }
+            while len(json.dumps(msg_d, ensure_ascii=False)) > 280 and len(msg_d["content"]) > len(base_ptr):
+                msg_d["content"] = msg_d["content"][:-8].rstrip()
+            if len(json.dumps(msg_d, ensure_ascii=False)) > 280:
+                msg_d["content"] = base_ptr[:96]
+            est_len = min(280, len(json.dumps(msg_d, ensure_ascii=False)))
         if matched and (used_chars + est_len) > budget and not is_hum:
             continue
         if is_hum:
@@ -1641,6 +1896,7 @@ def run_think(
     extra_slots: Optional[Dict[str, Any]] = None,
     refs: Optional[List[str]] = None,
     expected_rev: Any = None,
+    expected_pad_rev: Any = None,
     return_full_state: bool = False,
     *,
     action: str = "write",
@@ -1724,6 +1980,21 @@ def run_think(
                 "error": f"expected_rev must be a non-negative integer, got {type(expected_rev).__name__} ({expected_rev!r}).",
             }
 
+    if expected_pad_rev is not None:
+        if isinstance(expected_pad_rev, bool) or not isinstance(expected_pad_rev, int) or expected_pad_rev < 0:
+            return {
+                "ok": False,
+                "error_code": "INVALID_PARAMETER",
+                "error": f"`expected_pad_rev` must be a non-negative integer, got {type(expected_pad_rev).__name__} ({expected_pad_rev!r}).",
+            }
+        if eff_action not in ("write", "append", "delete"):
+            return {
+                "ok": False,
+                "error_code": "INVALID_PARAMETER",
+                "action": eff_action,
+                "error": "`expected_pad_rev` is only supported on mutating pad actions ('write', 'append', 'delete').",
+            }
+
     eff_db = resolve_mindboard_db_path(
         state_root=state_root,
         workspace_root=workspace_root,
@@ -1801,6 +2072,12 @@ def run_think(
             "pads_index": peer_pads_idx,
             "pad_revs": peer_pad_revs,
         }
+        peer_pad_refs = _extract_pad_refs(peer_slots, include_private=False)
+        peer_oq = [str(x) for x in _loads_list(_row_val(peer_row, "open_questions_json", "[]")) if str(x).strip()]
+        if peer_pad_refs:
+            peer_resp["pad_refs"] = peer_pad_refs
+        if peer_oq:
+            peer_resp["open_questions"] = peer_oq
         if eff_action == "list":
             peer_resp["pad_visibilities"] = {k: "shared" for k in peer_pads_idx}
             with _managed_mindboard_db(eff_db).read_conn() as conn_ps:
@@ -1922,6 +2199,19 @@ def run_think(
             "pads_index": self_pads_idx,
             "pad_revs": self_pad_revs,
         }
+        self_pad_refs = _extract_pad_refs(self_slots, include_private=True)
+        self_vis_refs = _resolve_visible_session_refs(self_row, allow_private=True) if self_row is not None else []
+        self_oq = (
+            [str(x) for x in _loads_list(_row_val(self_row, "open_questions_json", "[]")) if str(x).strip()]
+            if self_row is not None
+            else []
+        )
+        if self_pad_refs:
+            self_resp["pad_refs"] = self_pad_refs
+        if self_vis_refs:
+            self_resp["refs"] = self_vis_refs
+        if self_oq:
+            self_resp["open_questions"] = self_oq
         if minted:
             self_resp["minted_new_id"] = True
         if eff_action == "list":
@@ -1990,9 +2280,20 @@ def run_think(
                 "error": f"Pad name `{pn}` is reserved for internal system metadata.",
             }
 
+    if expected_pad_rev is not None and not pad_names_mut:
+        return {
+            "ok": False,
+            "error_code": "ERR_PAD_REQUIRED",
+            "error": "`expected_pad_rev` requires a non-empty target `pad` name.",
+        }
+
+    clean_in_refs: Optional[List[str]] = (
+        _clean_str_list(refs, max_items=MAX_REFS, max_item_chars=260, guard=guard) if refs is not None else None
+    )
+
     pad_text_in: Optional[str] = None
     if eff_action in ("write", "append") and pad_names_mut:
-        if content is not None or eff_action == "append" or eff_pad_vis is None:
+        if content is not None or eff_action == "append" or (eff_pad_vis is None and clean_in_refs is None):
             pad_text_in = _redact(str(content if content is not None else ""), guard)
             if eff_action == "write" and len(pad_text_in) > MAX_SLOT_CHARS:
                 return {
@@ -2029,6 +2330,22 @@ def run_think(
     with _mindboard_tx(eff_db) as conn:
         existing = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
         if existing is None:
+            if expected_pad_rev is not None and expected_pad_rev != 0:
+                _safe_rollback(conn)
+                return {
+                    "ok": False,
+                    "optimistic_lock_conflict": True,
+                    "error_code": "ERR_PAD_REV_CONFLICT",
+                    "session_id": sid,
+                    "pad": pad_names_mut[0],
+                    "expected_pad_rev": expected_pad_rev,
+                    "current_pad_rev": 0,
+                    "pad_rev": 0,
+                    "error": (
+                        f"Pad CAS conflict on `{sid}` pad `{pad_names_mut[0]}`: "
+                        f"current_pad_rev=0 != expected_pad_rev={expected_pad_rev}."
+                    ),
+                }
             if expected_rev is not None and expected_rev != 0:
                 _safe_rollback(conn)
                 return {
@@ -2056,7 +2373,9 @@ def run_think(
                     }
                 )
 
-            cur_slots: Dict[str, Any] = {}
+            cur_slots: Dict[str, Any] = {
+                CARD_REFS_SLOT_KEY: list(clean_in_refs) if (not pad_names_mut and clean_in_refs is not None) else [],
+            }
             if merged_slot_updates:
                 for k, v in merged_slot_updates.items():
                     ks = str(k).strip()[:64]
@@ -2107,6 +2426,7 @@ def run_think(
                     now,
                     visibility=eff_pad_vis,
                     bump_rev=True,
+                    pad_refs=clean_in_refs,
                 )
             elif eff_action == "delete" and pad_names_mut:
                 for dp in pad_names_mut:
@@ -2137,7 +2457,7 @@ def run_think(
             eff_st = str(eff_status_in or default_st).strip()[:40] or default_st
             eff_ret = str(retention or "working").strip()[:40] or "working"
             eff_oq = _clean_str_list(open_questions, max_items=MAX_OPEN_QUESTIONS, max_item_chars=600, guard=guard)
-            eff_refs = _clean_str_list(refs, max_items=MAX_REFS, max_item_chars=260, guard=guard)
+            eff_refs = _compute_session_refs_union(cur_slots, include_private=False)
             new_rev = 1
             eff_scope_locked_init = 1 if (card is None and sg_lock_initial and bool(init_sc)) else 0
 
@@ -2175,6 +2495,28 @@ def run_think(
         else:
             cur_rev = int(existing["rev"])
             prev_updated_at = float(_row_val(existing, "updated_at", now) or now)
+            if expected_pad_rev is not None:
+                slots_cas = _loads_dict(existing["slots_json"])
+                up_cas = _extract_user_pads(slots_cas, include_private=True)
+                pm_cas = _extract_pads_meta(slots_cas)
+                tgt_cas = pad_names_mut[0]
+                cur_pad_rev_cas = _get_pad_rev(pm_cas, tgt_cas, exists=(tgt_cas in up_cas))
+                if cur_pad_rev_cas != expected_pad_rev:
+                    _safe_rollback(conn)
+                    return {
+                        "ok": False,
+                        "optimistic_lock_conflict": True,
+                        "error_code": "ERR_PAD_REV_CONFLICT",
+                        "session_id": sid,
+                        "pad": tgt_cas,
+                        "expected_pad_rev": expected_pad_rev,
+                        "current_pad_rev": cur_pad_rev_cas,
+                        "pad_rev": cur_pad_rev_cas,
+                        "error": (
+                            f"Pad CAS conflict on `{sid}` pad `{tgt_cas}`: "
+                            f"current_pad_rev={cur_pad_rev_cas} != expected_pad_rev={expected_pad_rev}."
+                        ),
+                    }
             if expected_rev is not None and cur_rev != expected_rev:
                 cur_state = _session_row_to_full_dict(existing, include_scope_history=True)
                 _safe_rollback(conn)
@@ -2246,6 +2588,17 @@ def run_think(
                     eff_scope_locked_int = 1 if sg_lock_initial else 0
 
             cur_slots = _loads_dict(existing["slots_json"])
+            if CARD_REFS_SLOT_KEY not in cur_slots:
+                existing_pr_set = {
+                    r
+                    for rl in _extract_pad_refs(cur_slots, include_private=True).values()
+                    for r in rl
+                }
+                cur_slots[CARD_REFS_SLOT_KEY] = [
+                    x
+                    for x in _clean_str_list(_loads_list(existing["refs_json"]), max_items=MAX_REFS, max_item_chars=260, guard=guard)
+                    if x not in existing_pr_set
+                ]
             if merged_slot_updates is not None:
                 for k, v in merged_slot_updates.items():
                     ks = str(k).strip()[:64]
@@ -2274,7 +2627,21 @@ def run_think(
                 tgt_pad = pad_names_mut[0]
                 had_prev = isinstance(cur_slots.get(tgt_pad), str)
                 prev_p = cur_slots.get(tgt_pad, "") if had_prev else ""
-                if eff_action == "write" and content is None and eff_pad_vis is not None and had_prev:
+                old_pad_refs_list = _extract_pad_refs(cur_slots, include_private=True).get(tgt_pad, [])
+                next_pad_refs_mut: Optional[List[str]] = None
+                if clean_in_refs is not None:
+                    if eff_action == "append" and old_pad_refs_list:
+                        merged_pr: List[str] = list(old_pad_refs_list)
+                        for cr_item in clean_in_refs:
+                            if cr_item not in merged_pr and len(merged_pr) < MAX_REFS:
+                                merged_pr.append(cr_item)
+                        next_pad_refs_mut = merged_pr
+                    else:
+                        next_pad_refs_mut = list(clean_in_refs)
+                elif had_prev:
+                    next_pad_refs_mut = list(old_pad_refs_list)
+
+                if eff_action == "write" and content is None and (eff_pad_vis is not None or clean_in_refs is not None) and had_prev:
                     mutated_pad_meta = _record_pad_mutation_meta(
                         cur_slots,
                         tgt_pad,
@@ -2284,6 +2651,7 @@ def run_think(
                         prev_ts=prev_updated_at,
                         visibility=eff_pad_vis,
                         bump_rev=False,
+                        pad_refs=next_pad_refs_mut,
                     )
                 else:
                     eff_body_mut = pad_text_in if pad_text_in is not None else ""
@@ -2323,11 +2691,14 @@ def run_think(
                         prev_ts=prev_updated_at,
                         visibility=eff_pad_vis,
                         bump_rev=True,
+                        pad_refs=next_pad_refs_mut,
                     )
             elif eff_action == "delete" and pad_names_mut:
                 for dp in pad_names_mut:
                     cur_slots.pop(dp, None)
                     _remove_pad_meta(cur_slots, dp)
+            elif not pad_names_mut and clean_in_refs is not None:
+                cur_slots[CARD_REFS_SLOT_KEY] = list(clean_in_refs)
 
             eff_title = _redact(str(title).strip(), guard)[:MAX_TITLE_CHARS] if title is not None else str(existing["title"] or "")
             if not eff_title and card is not None and cur_sc:
@@ -2376,11 +2747,7 @@ def run_think(
                 if open_questions is not None
                 else _loads_list(existing["open_questions_json"])
             )
-            eff_refs = (
-                _clean_str_list(refs, max_items=MAX_REFS, max_item_chars=260, guard=guard)
-                if refs is not None
-                else _loads_list(existing["refs_json"])
-            )
+            eff_refs = _compute_session_refs_union(cur_slots, include_private=False)
             new_rev = cur_rev + 1
 
             conn.execute(
@@ -2464,6 +2831,13 @@ def run_think(
     if mutated_pad_meta is not None:
         resp["pad_rev"] = int(mutated_pad_meta["pad_rev"])
         resp["pad_visibility"] = str(mutated_pad_meta["visibility"])
+    out_pad_refs = full_doc.get("pad_refs") or {}
+    if out_pad_refs:
+        resp["pad_refs"] = out_pad_refs
+    if not pad_names_mut and full_doc.get("refs"):
+        resp["refs"] = full_doc["refs"]
+    if full_doc.get("open_questions"):
+        resp["open_questions"] = full_doc["open_questions"]
     if minted:
         resp["minted_new_id"] = True
     if return_full_state:
@@ -2721,7 +3095,7 @@ def run_blackboard(
                 role_r = str(_row_val(r, "role_tag", "") or "")
                 alias_r = str(_row_val(r, "display_alias", "") or "")
                 st_r = str(_row_val(r, "status", "exploring") or "exploring")
-                refs_r = _loads_list(_row_val(r, "refs_json", "[]"))
+                refs_r = _resolve_visible_session_refs(r, viewer_sid=eff_sid)
                 oq_r = [str(x) for x in _loads_list(_row_val(r, "open_questions_json", "[]")) if str(x).strip()]
                 oq_by_sid[sid_r] = oq_r
                 title_by_sid[sid_r] = title_r
@@ -2859,6 +3233,9 @@ def run_blackboard(
                 direct_messages = [_msg_row_to_dict(dr, wrap_untrusted=True) for dr in sel_dm_rows]
 
             unread: List[Dict[str, Any]] = []
+            unread_full_for_enrich: List[Dict[str, Any]] = []
+            returned_dm_seqs = {int(m["seq"]) for m in direct_messages}
+            returned_pub_seqs = {int(m["seq"]) for m in public_posts}
             prev_board_seq = board_cur_by_sid.get(eff_sid, 0) if (eff_sid and eff_sid != "human") else 0
             if eff_sid and eff_sid != "human":
                 unread_cands = conn.execute(
@@ -2875,9 +3252,38 @@ def run_blackboard(
                     if (u_vis == "direct" and eff_sid in u_to) or (
                         u_vis == "public" and (eff_sid in u_ment or eff_sid in u_to)
                     ):
-                        unread.append(_msg_row_to_dict(ur, wrap_untrusted=True))
+                        u_seq = int(ur["seq"])
+                        already_in_stream = (
+                            "direct_messages"
+                            if u_seq in returned_dm_seqs
+                            else ("public_posts" if u_seq in returned_pub_seqs else "")
+                        )
+                        new_deliv_u: Optional[Dict[str, float]] = None
+                        if _is_human_message_row(ur) and not already_in_stream:
+                            new_deliv_u = _mark_human_msg_delivered_in_tx(conn, ur, eff_sid, now)
+                        if already_in_stream:
+                            u_ts = float(_row_val(ur, "created_at", 0.0) or 0.0)
+                            ud_ref: Dict[str, Any] = {
+                                "seq": u_seq,
+                                "channel_seq": int(_row_val(ur, "channel_seq", 0) or 0),
+                                "from_id": u_from,
+                                "to_ids": u_to,
+                                "mentions": u_ment,
+                                "kind": str(_row_val(ur, "kind", "note") or "note"),
+                                "visibility": u_vis,
+                                "created_at": round(u_ts, 3),
+                                "created_iso": _utc_iso(u_ts),
+                                "dedup_in": already_in_stream,
+                            }
+                            unread.append(ud_ref)
+                        else:
+                            ud = _msg_row_to_dict(ur, wrap_untrusted=True)
+                            if new_deliv_u is not None:
+                                ud["delivered_by"] = new_deliv_u
+                            unread.append(ud)
+                            unread_full_for_enrich.append(ud)
 
-            all_to_enrich = [*public_posts, *direct_messages, *unread]
+            all_to_enrich = [*public_posts, *direct_messages, *unread_full_for_enrich]
             if all_to_enrich:
                 _enrich_reply_context_in_tx(conn, all_to_enrich, eff_sid)
 
@@ -3056,17 +3462,11 @@ def run_blackboard(
         top_pads_index: Dict[str, int] = {}
         top_pad_revs: Dict[str, int] = {}
         if s_row is not None:
-            sess_view = _session_row_to_full_dict(s_row, include_scope_history=bool(include_scope_history))
-            if not allow_priv_is:
-                raw_sl = _loads_dict(_row_val(s_row, "slots_json", "{}"))
-                pub_pads = _extract_user_pads(raw_sl, include_private=False)
-                pub_revs = _extract_pad_revs(raw_sl, include_private=False)
-                sess_view["pads"] = pub_pads
-                sess_view["pads_index"] = {k: len(v) for k, v in pub_pads.items()}
-                sess_view["pad_revs"] = pub_revs
-                sess_view["pads_visibility"] = {k: "shared" for k in pub_pads}
-                sess_view["slots"] = dict(pub_pads)
-                sess_view["extra_slots"] = dict(pub_pads)
+            sess_view = _session_row_to_full_dict(
+                s_row,
+                include_scope_history=bool(include_scope_history),
+                include_private=allow_priv_is,
+            )
             top_card = str(sess_view.get("card") or "")
             top_pads_index = dict(sess_view.get("pads_index") or {})
             top_pad_revs = dict(sess_view.get("pad_revs") or {})
@@ -3214,6 +3614,8 @@ def run_blackboard(
     prio_val = 10 if sender == "human" else 0
     now = time.time()
     signoff_meta: Dict[str, Any] = {}
+    target_conf_items: List[Dict[str, Any]] = []
+    target_status_items: List[Dict[str, Any]] = []
     concurrent_msgs: List[Dict[str, Any]] = []
 
     with _mindboard_tx(eff_db) as conn:
@@ -3302,16 +3704,16 @@ def run_blackboard(
                 cr_ment = [str(x) for x in _loads_list(_row_val(cr, "mentions_json", "[]")) if str(x)]
                 cr_refs = [str(x) for x in _loads_list(_row_val(cr, "refs_json", "[]")) if str(x)]
                 cr_body = str(_row_val(cr, "content", "") or "")
+                cr_body_ments = _extract_body_mentions(cr_body)
                 cr_rep = _row_val(cr, "reply_to_seq", None)
                 rep_author = author_by_seq_so.get(int(cr_rep), "") if cr_rep is not None else ""
 
                 targets_so = (
                     (so_sid in cr_to)
                     or (so_sid in cr_ment)
-                    or (so_pad in cr_body)
-                    or any(so_pad in rf or so_sid in rf for rf in cr_refs)
+                    or (so_sid in cr_body_ments)
                     or (rep_author == so_sid)
-                    or (cr_vis == "public" and not cr_to and not cr_ment and not cr_refs)
+                    or any(so_pad in rf or so_sid in rf for rf in cr_refs)
                 )
                 if targets_so:
                     unresolved_challs.append(_msg_row_to_dict(cr, wrap_untrusted=True))
@@ -3397,10 +3799,14 @@ def run_blackboard(
         new_seq = int(cur.lastrowid or 0)
 
         if sender != "human":
-            conc_rows = conn.execute(
-                "SELECT * FROM board_messages WHERE seq > ? AND seq < ? ORDER BY seq ASC;",
-                (prev_sender_board_seq, new_seq),
-            ).fetchall()
+            conc_rows = (
+                conn.execute(
+                    "SELECT * FROM board_messages WHERE seq > ? AND seq < ? ORDER BY seq ASC;",
+                    (prev_sender_board_seq, new_seq),
+                ).fetchall()
+                if prev_sender_board_seq > 0
+                else []
+            )
             for cr_m in conc_rows:
                 c_from = str(_row_val(cr_m, "from_id", "") or "")
                 if c_from == sender:
@@ -3446,6 +3852,51 @@ def run_blackboard(
             if activity is not None:
                 _update_session_activity_in_tx(conn, sender, activity, now, guard=guard)
 
+        if is_signoff or eff_kind.lower() == "handoff":
+            cand_conf_sids: List[str] = []
+            if parsed_signoff_req is not None:
+                cand_conf_sids.append(parsed_signoff_req[0])
+            for c_sid in [*clean_targets, *eff_mentions]:
+                if c_sid and c_sid != "human" and c_sid not in cand_conf_sids:
+                    cand_conf_sids.append(c_sid)
+            for c_sid in cand_conf_sids:
+                if not c_sid or c_sid == "human":
+                    continue
+                c_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (c_sid,)).fetchone()
+                if c_row is None:
+                    continue
+                c_st = str(_row_val(c_row, "status", "active") or "active").strip() or "active"
+                c_scope_locked = int(_row_val(c_row, "scope_locked", 0) or 0) > 0
+                if eff_kind.lower() == "handoff" and c_st.lower() in ("done", "archived"):
+                    target_status_items.append(
+                        {
+                            "session_id": c_sid,
+                            "status": c_st,
+                            "note": f"Target session `{c_sid}` is marked `{c_st}` and may no longer be polling blackboard.",
+                        }
+                    )
+                c_sec = _extract_session_security_fields(c_row)
+                has_non_default_conf = (
+                    c_sec["max_tier"] != "inherit"
+                    or c_sec["lock_mode"] != "unlocked"
+                    or bool(c_sec["locked_roots"])
+                    or not c_sec["allow_native_shell"]
+                    or c_scope_locked
+                )
+                if has_non_default_conf:
+                    target_conf_items.append(
+                        {
+                            "session_id": c_sid,
+                            "status": c_st,
+                            "max_tier": c_sec["max_tier"],
+                            "lock_mode": c_sec["lock_mode"],
+                            "locked_roots": c_sec["locked_roots"],
+                            "allow_native_shell": c_sec["allow_native_shell"],
+                            "scope_locked": c_scope_locked,
+                            "note": "Text handoff/signoff does not alter physical session confinement locks.",
+                        }
+                    )
+
     _notify_board_waiters(eff_db)
     refresh_mindboard_views(
         eff_db,
@@ -3472,6 +3923,15 @@ def run_blackboard(
         post_res["pub_seq"] = new_channel_seq
     if signoff_meta:
         post_res["signoff"] = signoff_meta
+    if target_status_items:
+        post_res["target_session_status"] = str(target_status_items[0]["status"])
+        post_res["target_session_warning"] = str(target_status_items[0]["note"])
+        if len(target_status_items) > 1:
+            post_res["target_session_statuses"] = target_status_items
+    if target_conf_items:
+        post_res["target_confinement"] = target_conf_items[0]
+        if len(target_conf_items) > 1:
+            post_res["target_confinements"] = target_conf_items
     return post_res
 
 
@@ -3602,6 +4062,357 @@ async def run_blackboard_with_wait_async(**kwargs: Any) -> Dict[str, Any]:
     return res
 
 
+def _normalize_resume_conn_fp(raw_fp: str) -> str:
+    fp = str(raw_fp or "").strip()
+    if not fp or fp.lower() in _ABSENT_CONN_KEYS:
+        return ""
+    return fp[:120]
+
+
+def _query_unresolved_challenges_for_session_in_tx(
+    conn: sqlite3.Connection,
+    sid: str,
+    *,
+    session_pads: Sequence[str] = (),
+    max_items: int = 3,
+) -> List[Dict[str, Any]]:
+    if not sid:
+        return []
+    cand_rows = conn.execute(
+        "SELECT seq, from_id, content, to_ids_json, mentions_json, refs_json, acked_map_json "
+        "FROM board_messages WHERE LOWER(kind) = 'challenge' ORDER BY seq DESC LIMIT 60;"
+    ).fetchall()
+    if not cand_rows:
+        return []
+    replied_rows = conn.execute(
+        "SELECT DISTINCT reply_to_seq FROM board_messages WHERE reply_to_seq IS NOT NULL;"
+    ).fetchall()
+    replied_seqs = {int(r[0]) for r in replied_rows if r[0] is not None}
+    signoff_rows = conn.execute(
+        "SELECT signoff_json FROM board_messages WHERE LOWER(kind) = 'signoff' AND signoff_json != '{}';"
+    ).fetchall()
+    for sr in signoff_rows:
+        so_d = _loads_dict(_row_val(sr, "signoff_json", "{}"))
+        if str(so_d.get("session_id") or "") == sid and isinstance(so_d.get("ack_challenges"), list):
+            for ac_s in so_d["ack_challenges"]:
+                if isinstance(ac_s, int) and not isinstance(ac_s, bool):
+                    replied_seqs.add(ac_s)
+    out: List[Dict[str, Any]] = []
+    mention_tok = f"@{sid}"
+    pad_set = [str(p) for p in session_pads if str(p)]
+    for r in cand_rows:
+        seq = int(r["seq"])
+        from_s = str(_row_val(r, "from_id", "") or "")
+        if from_s == sid or seq in replied_seqs:
+            continue
+        acked_map = _loads_dict(_row_val(r, "acked_map_json", "{}"))
+        if sid in acked_map:
+            continue
+        to_ids = [str(x) for x in _loads_list(_row_val(r, "to_ids_json", "[]")) if str(x)]
+        mentions = [str(x) for x in _loads_list(_row_val(r, "mentions_json", "[]")) if str(x)]
+        refs_c = [str(x) for x in _loads_list(_row_val(r, "refs_json", "[]")) if str(x)]
+        body_s = str(_row_val(r, "content", "") or "")
+        targets_ref = any(sid in rf or any(pn in rf for pn in pad_set) for rf in refs_c)
+        if sid not in to_ids and sid not in mentions and mention_tok not in body_s and not targets_ref:
+            continue
+        out.append(
+            {
+                "seq": seq,
+                "from_id": from_s[:40],
+                "excerpt": body_s.replace("\r", " ").replace("\n", " ").strip()[:90],
+            }
+        )
+        if len(out) >= max(1, int(max_items)):
+            break
+    out.reverse()
+    return out
+
+
+def build_session_recovery_anchor(
+    conn: sqlite3.Connection,
+    session_id: str,
+    *,
+    reason: str = "explicit_status_recover",
+    tool_prefix: str = "pc",
+    guard: Optional[WorkspaceGuard] = None,
+    max_chars: int = 800,
+) -> Optional[Dict[str, Any]]:
+    """
+    Build a `<= 800`-char session recovery anchor when `session_id` has substantive
+    registered Mindboard state (`rev >= 1` and non-empty `card / pads_index / open_questions / unresolved_challenges`).
+    Returns `None` for unregistered or empty shell sessions.
+    """
+    sid = str(session_id or "").strip()
+    if not sid or sid.lower() in _PLACEHOLDER_IDS or sid.startswith("s-conn-"):
+        return None
+    s_row = conn.execute("SELECT * FROM sessions WHERE session_id = ?;", (sid,)).fetchone()
+    if s_row is None:
+        return None
+    rev = int(_row_val(s_row, "rev", 0) or 0)
+    if rev < 1:
+        return None
+
+    slots_raw = _loads_dict(_row_val(s_row, "slots_json", "{}"))
+    pads_index = _extract_pads_index(slots_raw, include_private=True)
+    pad_revs = _extract_pad_revs(slots_raw, include_private=True)
+    open_qs = [str(x).strip() for x in _loads_list(_row_val(s_row, "open_questions_json", "[]")) if str(x).strip()]
+    refs_list = _resolve_visible_session_refs(s_row, allow_private=True)
+    raw_card = str(
+        _row_val(s_row, "current_scope", "")
+        or _row_val(s_row, "title", "")
+        or _row_val(s_row, "thought", "")
+        or ""
+    ).strip()
+    card_clean = _redact(raw_card, guard).replace("\r", " ").replace("\n", " ").strip()
+    unresolved_ch = _query_unresolved_challenges_for_session_in_tx(
+        conn, sid, session_pads=list(pads_index.keys()), max_items=3
+    )
+    locked_roots = [str(x) for x in _loads_list(_row_val(s_row, "locked_roots_json", "[]")) if str(x)]
+    lock_mode = str(_row_val(s_row, "lock_mode", "unlocked") or "unlocked")
+    max_tier = str(_row_val(s_row, "max_tier", "inherit") or "inherit")
+
+    has_substance = bool(
+        card_clean
+        or pads_index
+        or open_qs
+        or unresolved_ch
+        or locked_roots
+        or lock_mode != "unlocked"
+        or max_tier == "readonly"
+    )
+    if not has_substance:
+        return None
+
+    eff_p = str(tool_prefix or "pc").strip().rstrip("_")
+    hint_fn = f"{eff_p}_think" if eff_p else "think"
+    first_pad = next(iter(pads_index.keys()), "")
+    hint_s = (
+        f"Call {hint_fn}(session_id='{sid}', action='read', pad='{first_pad[:32]}') to reload pad slices before re-deriving."
+        if first_pad
+        else f"Call {hint_fn}(session_id='{sid}', action='list') to inspect session state."
+    )
+
+    anchor: Dict[str, Any] = {
+        "session_id": sid,
+        "reason": str(reason or "explicit_status_recover")[:48],
+        "rev": rev,
+        "status": str(_row_val(s_row, "status", "active") or "active"),
+        "card_digest": card_clean[:180],
+        "pads_index": dict(list(pads_index.items())[:8]),
+        "pad_revs": dict(list(pad_revs.items())[:8]),
+        "refs": [r[:80] for r in refs_list[:6]],
+        "open_questions": [q[:90] for q in open_qs[:4]],
+        "unresolved_challenges": unresolved_ch,
+    }
+    if locked_roots or lock_mode != "unlocked" or max_tier == "readonly":
+        anchor["confinement"] = {
+            "max_tier": max_tier,
+            "lock_mode": lock_mode,
+            "locked_roots": [r[:80] for r in locked_roots[:3]],
+        }
+    anchor["hint"] = hint_s
+
+    cap = max(320, int(max_chars or 800))
+    if len(json.dumps(anchor, ensure_ascii=False)) > cap:
+        anchor["card_digest"] = card_clean[:80]
+        anchor["open_questions"] = [q[:52] for q in open_qs[:2]]
+        anchor["refs"] = [r[:52] for r in refs_list[:3]]
+        anchor["unresolved_challenges"] = [
+            {**c, "excerpt": str(c.get("excerpt") or "")[:40]}
+            for c in unresolved_ch[:2]
+        ]
+    if len(json.dumps(anchor, ensure_ascii=False)) > cap:
+        anchor["pads_index"] = dict(list(pads_index.items())[:4])
+        anchor["pad_revs"] = dict(list(pad_revs.items())[:4])
+        anchor["card_digest"] = card_clean[:40]
+        anchor["refs"] = [r[:36] for r in refs_list[:2]]
+        anchor["open_questions"] = [q[:36] for q in open_qs[:2]]
+        anchor["unresolved_challenges"] = [
+            {**c, "excerpt": str(c.get("excerpt") or "")[:24]}
+            for c in unresolved_ch[:1]
+        ]
+    if len(json.dumps(anchor, ensure_ascii=False)) > cap:
+        anchor.pop("confinement", None)
+        anchor["hint"] = f"Call {hint_fn}(session_id='{sid}', action='list')."
+    return anchor
+
+
+def _build_compact_peers_snapshot_in_tx(
+    conn: sqlite3.Connection,
+    viewer_sid: str,
+    now: float,
+    *,
+    max_chars: int = 0,
+    limit: int = 8,
+) -> List[Dict[str, Any]]:
+    peer_rows = conn.execute(
+        """
+        SELECT *
+        FROM sessions
+        WHERE session_id != ?
+          AND status NOT IN ('done', 'archived')
+          AND updated_at >= ?
+          AND (TRIM(current_scope) != '' OR TRIM(title) != '' OR TRIM(role_tag) != '' OR rev >= 1)
+        ORDER BY updated_at DESC LIMIT ?;
+        """,
+        (viewer_sid, now - PEER_SNAPSHOT_ACTIVE_WINDOW_SEC, max(1, int(limit))),
+    ).fetchall()
+    if not peer_rows:
+        return []
+    peer_act_map = {
+        str(ar["session_id"]): _row_val(ar, "activity_json", "{}")
+        for ar in conn.execute("SELECT session_id, activity_json FROM delivery_cursors;").fetchall()
+    }
+    peers_out: List[Dict[str, Any]] = []
+    for pr in peer_rows:
+        p_sid = str(pr["session_id"])
+        card_d = _session_row_to_agent_card_dict(
+            pr,
+            viewer_sid=viewer_sid,
+            activity_raw=peer_act_map.get(p_sid),
+            now_ts=now,
+        )
+        if max_chars > 0:
+            compact_d: Dict[str, Any] = {
+                "session_id": card_d["session_id"],
+                "status": card_d["status"],
+                "card": str(card_d.get("card") or "")[:72],
+                "pads_index": dict(list((card_d.get("pads_index") or {}).items())[:3]),
+                "pad_revs": dict(list((card_d.get("pad_revs") or {}).items())[:3]),
+            }
+            if card_d.get("activity"):
+                compact_d["activity"] = str(card_d["activity"])[:40]
+            if len(json.dumps([*peers_out, compact_d], ensure_ascii=False)) > max_chars and peers_out:
+                break
+            peers_out.append(compact_d)
+        else:
+            peers_out.append(card_d)
+    return peers_out
+
+
+def _locate_existing_session_db(session_id: str, primary_db: Path, cands: Sequence[Path]) -> Path:
+    if not session_id:
+        return primary_db
+    for cand_db in cands:
+        if not _db_exists_or_degraded(cand_db):
+            continue
+        try:
+            with _managed_mindboard_db(cand_db).read_conn() as conn_chk:
+                found = conn_chk.execute("SELECT 1 FROM sessions WHERE session_id = ?;", (session_id,)).fetchone()
+            if found is not None:
+                return cand_db
+        except sqlite3.Error:
+            continue
+    return primary_db
+
+
+def recover_session_state_explicit(
+    state_root: Optional[Union[Path, str]] = None,
+    *,
+    session_id: str = "",
+    caller: str = "",
+    conn_fingerprint: str = "",
+    tool_prefix: str = "pc",
+    workspace_root: Optional[Union[Path, str]] = None,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+    db_path_override: Optional[Union[Path, str]] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Deterministic active recovery entry for `get_status(recover_session=True | reset_rules_cache=True)`.
+    """
+    eff_sid = extract_usable_caller_id(session_id, caller, allow_transport_fallback=False)
+    if not eff_sid or eff_sid.startswith("s-conn-"):
+        return {"session_registered": False}
+    primary_db, cands = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path_override if db_path_override is not None else db_path,
+    )
+    target_db = _locate_existing_session_db(eff_sid, primary_db, cands)
+    if not _db_exists_or_degraded(target_db):
+        return {"session_registered": False}
+
+    now = float(now_ts) if now_ts is not None else time.time()
+    norm_fp = _normalize_resume_conn_fp(conn_fingerprint)
+    eff_pref = str(tool_prefix if tool_prefix is not None else (guard.tool_prefix if guard is not None else "pc"))
+
+    with _mindboard_tx(target_db) as conn:
+        anchor = build_session_recovery_anchor(
+            conn,
+            eff_sid,
+            reason="explicit_status_recover",
+            tool_prefix=eff_pref,
+            guard=guard,
+            max_chars=800,
+        )
+        if anchor is None:
+            _safe_rollback(conn)
+            return {"session_registered": False}
+        peers_snap = _build_compact_peers_snapshot_in_tx(conn, eff_sid, now, max_chars=600, limit=6)
+        cur_row = conn.execute(
+            "SELECT last_resume_conn_fp FROM delivery_cursors WHERE session_id = ?;",
+            (eff_sid,),
+        ).fetchone()
+        eff_fp_save = norm_fp or (str(_row_val(cur_row, "last_resume_conn_fp", "") or "") if cur_row is not None else "")
+        if cur_row is None:
+            conn.execute(
+                """
+                INSERT INTO delivery_cursors (
+                    session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
+                    recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at,
+                    last_resume_at, last_resume_conn_fp
+                ) VALUES (?, 0, 0, 0, 0, '[]', 1, '{}', ?, ?, ?);
+                """,
+                (eff_sid, now, now, eff_fp_save),
+            )
+        else:
+            conn.execute(
+                """
+                UPDATE delivery_cursors
+                SET peer_snapshot_sent = 1, last_seen_at = ?, last_resume_at = ?, last_resume_conn_fp = ?
+                WHERE session_id = ?;
+                """,
+                (now, now, eff_fp_save, eff_sid),
+            )
+
+    out: Dict[str, Any] = {
+        "session_registered": True,
+        "_session_recovery_anchor": anchor,
+    }
+    if peers_snap:
+        out["_active_peers_snapshot"] = peers_snap
+    return out
+
+
+def _is_self_board_read_call(
+    eff_tool: str,
+    full_tool: str,
+    *,
+    tool_action: str,
+    tool_target_id: str,
+    caller_sid: str,
+) -> bool:
+    if not caller_sid:
+        return False
+    act = str(tool_action or "").strip().lower()
+    tgt = str(tool_target_id or "").strip()
+    if eff_tool == "think" or full_tool.endswith("_think"):
+        if act in ("read", "list") and (not tgt or tgt == caller_sid):
+            return True
+        return False
+    if eff_tool == "blackboard" or full_tool.endswith("_blackboard"):
+        if act in ("", "inspect_board"):
+            return True
+        if act == "inspect_session" and (not tgt or tgt == caller_sid):
+            return True
+    return False
+
+
 def collect_sideband_piggyback(
     *,
     db_path: Optional[Union[Path, str]] = None,
@@ -3619,23 +4430,28 @@ def collect_sideband_piggyback(
     conn_fingerprint: str = "",
     tool_name: str = "",
     tool_base_name: str = "",
+    tool_action: str = "",
+    tool_target_id: str = "",
     target_summary: str = "",
     session_id_policy: str = "auto",
     piggyback_mode: str = "all_tools",
     max_piggyback_chars: int = DEFAULT_PIGGYBACK_MAX_CHARS,
     is_mutating_or_exec: bool = False,
+    suppress_recovery_anchor: bool = False,
+    now_ts: Optional[float] = None,
 ) -> Dict[str, Any]:
     """
     Record recent tool footprint and atomically collect unread `_incoming_messages` via `last_sideband_seq`
-    (independent of `last_board_seq`!), top-placed `_peer_inbox_alert`, compact `_active_peers_snapshot`,
-    or desensitized single-chime `_blackboard_bell`.
+    (independent of `last_board_seq`!), top-placed `_session_recovery_anchor` / `_peer_inbox_alert`,
+    compact `_active_peers_snapshot`, or desensitized single-chime `_blackboard_bell`.
     Returns a small dict of extra `_`-prefixed sideband keys (empty `{}` when silent!).
     """
     if str(mode or "collab").strip().lower() == "off":
         return {}
     eff_pb_mode = str(piggyback_mode or "all_tools").strip().lower()
     full_tool = str(tool_name or tool_base_name or "").strip()
-    eff_tool = str(tool_base_name or full_tool).strip()
+    eff_tool = str(tool_base_name or _strip_tool_device_prefix(full_tool)).strip()
+    is_think_tool = eff_tool == "think" or full_tool.endswith("_think")
     is_mb_tool = eff_tool in ("think", "blackboard", "workspace_memory") or full_tool.endswith(
         ("_think", "_blackboard", "_workspace_memory")
     )
@@ -3644,22 +4460,32 @@ def collect_sideband_piggyback(
     if eff_pb_mode == "mindboard_only" and not is_mb_tool:
         return {}
 
-    eff_db = resolve_mindboard_db_path(
-        state_root=state_root,
-        workspace_root=workspace_root,
-        guard=guard,
-        isolation=isolation,
-        db_path=db_path_override if db_path_override is not None else db_path,
-    )
-    ingest_human_outbox(eff_db)
     sid_pol_low = str(session_id_policy or "auto").strip().lower()
     allow_auto = sid_pol_low == "auto"
-    eff_sid = extract_usable_caller_id(
+    strict_explicit_sid = extract_usable_caller_id(
+        explicit_session_id or session_id,
+        caller,
+        allow_transport_fallback=False,
+    )
+    if strict_explicit_sid and strict_explicit_sid.startswith("s-conn-"):
+        strict_explicit_sid = ""
+    eff_sid = strict_explicit_sid or extract_usable_caller_id(
         explicit_session_id or session_id,
         caller,
         mcp_session_header,
         allow_transport_fallback=allow_auto,
     )
+
+    primary_db, db_cands = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path_override if db_path_override is not None else db_path,
+    )
+    eff_db = _locate_existing_session_db(strict_explicit_sid or eff_sid, primary_db, db_cands) if (strict_explicit_sid or eff_sid) else primary_db
+    ingest_human_outbox(eff_db)
+
     eff_conn_hint = (conn_fingerprint or transport_hint or "http").strip() or "http"
     conn_key = f"{os.path.normcase(str(eff_db))}:{eff_conn_hint}"
     bell_bucket_key = (conn_key, eff_sid or "__anon__")
@@ -3687,11 +4513,22 @@ def collect_sideband_piggyback(
     if not _db_exists_or_degraded(eff_db) and not eff_sid:
         return extra
 
-    now = time.time()
+    now = float(now_ts) if now_ts is not None else time.time()
+    norm_resume_fp = _normalize_resume_conn_fp(conn_fingerprint)
+    eff_pref_hint = str(guard.tool_prefix if (guard is not None and guard.tool_prefix is not None) else "pc")
+    is_self_board_read = _is_self_board_read_call(
+        eff_tool,
+        full_tool,
+        tool_action=tool_action,
+        tool_target_id=tool_target_id,
+        caller_sid=strict_explicit_sid,
+    )
+
     with _mindboard_tx(eff_db) as conn:
         if eff_sid:
             cur_row = conn.execute(
-                "SELECT last_dm_seq, recent_tools_json, peer_snapshot_sent FROM delivery_cursors WHERE session_id = ?;",
+                "SELECT last_dm_seq, recent_tools_json, peer_snapshot_sent, last_seen_at, last_resume_at, last_resume_conn_fp "
+                "FROM delivery_cursors WHERE session_id = ?;",
                 (eff_sid,),
             ).fetchone()
             recent_tools = _loads_list(cur_row["recent_tools_json"]) if cur_row is not None else []
@@ -3706,53 +4543,96 @@ def collect_sideband_piggyback(
                 )
                 recent_tools = recent_tools[-MAX_RECENT_TOOLS:]
 
+            prev_seen_at = float(_row_val(cur_row, "last_seen_at", 0.0) or 0.0) if cur_row is not None else 0.0
+            prev_resume_at = float(_row_val(cur_row, "last_resume_at", 0.0) or 0.0) if cur_row is not None else 0.0
+            prev_resume_fp = str(_row_val(cur_row, "last_resume_conn_fp", "") or "") if cur_row is not None else ""
+            next_resume_at = prev_resume_at
+            next_resume_fp = prev_resume_fp
+
             snap_sent = int(cur_row["peer_snapshot_sent"]) if cur_row is not None else 0
             peers_snap: List[Dict[str, Any]] = []
-            if snap_sent == 0:
-                peer_rows = conn.execute(
-                    """
-                    SELECT *
-                    FROM sessions
-                    WHERE session_id != ? AND status NOT IN ('done', 'archived') AND updated_at >= ?
-                    ORDER BY updated_at DESC LIMIT 8;
-                    """,
-                    (eff_sid, now - PEER_SNAPSHOT_ACTIVE_WINDOW_SEC),
-                ).fetchall()
-                peer_act_map = {
-                    str(ar["session_id"]): _row_val(ar, "activity_json", "{}")
-                    for ar in conn.execute("SELECT session_id, activity_json FROM delivery_cursors;").fetchall()
-                }
-                for pr in peer_rows:
-                    p_sid = str(pr["session_id"])
-                    peers_snap.append(
-                        _session_row_to_agent_card_dict(
-                            pr,
-                            viewer_sid=eff_sid,
-                            activity_raw=peer_act_map.get(p_sid),
-                            now_ts=now,
+            recovery_anchor: Optional[Dict[str, Any]] = None
+
+            if strict_explicit_sid and not suppress_recovery_anchor:
+                cand_anchor_probe = build_session_recovery_anchor(
+                    conn,
+                    strict_explicit_sid,
+                    reason="probe",
+                    tool_prefix=eff_pref_hint,
+                    guard=guard,
+                    max_chars=800,
+                )
+                if cand_anchor_probe is not None:
+                    if is_self_board_read:
+                        next_resume_at = now
+                        if norm_resume_fp:
+                            next_resume_fp = norm_resume_fp
+                    else:
+                        idle_gap_s = (now - prev_seen_at) if prev_seen_at > 0.0 else 0.0
+                        is_idle_gap = prev_seen_at > 0.0 and idle_gap_s >= float(RESUME_IDLE_GAP_SEC)
+                        is_conn_switch = bool(
+                            norm_resume_fp
+                            and prev_resume_fp
+                            and norm_resume_fp != prev_resume_fp
                         )
-                    )
+                        cooldown_ready = (prev_resume_at <= 0.0) or ((now - prev_resume_at) >= float(RESUME_COOLDOWN_SEC))
+                        if is_idle_gap:
+                            cand_anchor_probe["reason"] = f"idle_gap_{int(round(idle_gap_s))}s"
+                            recovery_anchor = cand_anchor_probe
+                            next_resume_at = now
+                            if norm_resume_fp:
+                                next_resume_fp = norm_resume_fp
+                            if str(mode or "collab").strip().lower() == "collab":
+                                peers_snap = _build_compact_peers_snapshot_in_tx(
+                                    conn, strict_explicit_sid, now, max_chars=600, limit=6
+                                )
+                                snap_sent = 1
+                        elif is_conn_switch:
+                            if cooldown_ready:
+                                cand_anchor_probe["reason"] = "conn_rebound"
+                                recovery_anchor = cand_anchor_probe
+                                next_resume_at = now
+                                next_resume_fp = norm_resume_fp
+                        else:
+                            if norm_resume_fp and not prev_resume_fp:
+                                next_resume_fp = norm_resume_fp
+                                if next_resume_at <= 0.0:
+                                    next_resume_at = now
+                            elif is_think_tool and next_resume_at <= 0.0:
+                                next_resume_at = now
+                else:
+                    if norm_resume_fp and not prev_resume_fp:
+                        next_resume_fp = norm_resume_fp
+
+            if snap_sent == 0 and not suppress_recovery_anchor and not is_self_board_read:
+                peers_snap = _build_compact_peers_snapshot_in_tx(conn, eff_sid, now, max_chars=0, limit=8)
                 snap_sent = 1
 
-            if cur_row is None:
-                conn.execute(
-                    """
-                    INSERT INTO delivery_cursors (
-                        session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
-                        recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at
-                    ) VALUES (?, 0, 0, 0, 0, ?, ?, '{}', ?);
-                    """,
-                    (eff_sid, json.dumps(recent_tools, ensure_ascii=False), snap_sent, now),
-                )
-            else:
-                conn.execute(
-                    """
-                    UPDATE delivery_cursors
-                    SET recent_tools_json = ?, peer_snapshot_sent = ?, last_seen_at = ?
-                    WHERE session_id = ?;
-                    """,
-                    (json.dumps(recent_tools, ensure_ascii=False), snap_sent, now, eff_sid),
-                )
+            if not suppress_recovery_anchor or cur_row is not None:
+                if cur_row is None:
+                    conn.execute(
+                        """
+                        INSERT INTO delivery_cursors (
+                            session_id, last_dm_seq, last_public_seq, last_board_seq, last_sideband_seq,
+                            recent_tools_json, peer_snapshot_sent, activity_json, last_seen_at,
+                            last_resume_at, last_resume_conn_fp
+                        ) VALUES (?, 0, 0, 0, 0, ?, ?, '{}', ?, ?, ?);
+                        """,
+                        (eff_sid, json.dumps(recent_tools, ensure_ascii=False), snap_sent, now, next_resume_at, next_resume_fp),
+                    )
+                else:
+                    conn.execute(
+                        """
+                        UPDATE delivery_cursors
+                        SET recent_tools_json = ?, peer_snapshot_sent = ?, last_seen_at = ?,
+                            last_resume_at = ?, last_resume_conn_fp = ?
+                        WHERE session_id = ?;
+                        """,
+                        (json.dumps(recent_tools, ensure_ascii=False), snap_sent, now, next_resume_at, next_resume_fp, eff_sid),
+                    )
+
+            if recovery_anchor is not None:
+                extra["_session_recovery_anchor"] = recovery_anchor
 
             if not is_mb_tool:
                 unread = _consume_unread_in_tx(
@@ -3822,6 +4702,7 @@ def collect_sideband_piggyback(
 
 
 _PRIORITY_SIDEBAND_LEAD_KEYS: Tuple[str, ...] = (
+    "_session_recovery_anchor",
     "_peer_inbox_alert",
     "_incoming_messages",
     "_blackboard_bell",
@@ -3833,10 +4714,13 @@ _PRIORITY_SIDEBAND_LEAD_KEYS: Tuple[str, ...] = (
 def _merge_sideband_top_first(base_dict: Mapping[str, Any], sideband_fields: Mapping[str, Any]) -> Dict[str, Any]:
     out: Dict[str, Any] = {}
     for pk in _PRIORITY_SIDEBAND_LEAD_KEYS:
-        if pk in sideband_fields and pk not in base_dict:
+        if pk in base_dict:
+            out[pk] = base_dict[pk]
+        elif pk in sideband_fields:
             out[pk] = sideband_fields[pk]
     for bk, bv in base_dict.items():
-        out[bk] = bv
+        if bk not in out:
+            out[bk] = bv
     for sk, sv in sideband_fields.items():
         if sk not in out:
             out[sk] = sv
@@ -4713,11 +5597,613 @@ def render_snapshot_to_views_dir(snapshot: Dict[str, Any], views_dir: Path) -> i
     return written
 
 
+def _extract_file_diff_detail(
+    base_op: str,
+    res_dict: Optional[Mapping[str, Any]],
+    *,
+    fallback_path: str = "",
+    guard: Optional[WorkspaceGuard] = None,
+) -> Dict[str, Any]:
+    d: Dict[str, Any] = dict(res_dict) if isinstance(res_dict, Mapping) else {}
+    diff_prev = _redact(str(d.get("diff_preview") or d.get("unified_diff") or ""), guard)[:4000]
+    added_opt = d.get("lines_added") if d.get("lines_added") is not None else d.get("added")
+    removed_opt = d.get("lines_removed") if d.get("lines_removed") is not None else d.get("removed")
+    changed_opt = d.get("lines_changed")
+    if diff_prev and (added_opt is None or removed_opt is None):
+        add_c = 0
+        rem_c = 0
+        for ln in diff_prev.splitlines():
+            if ln.startswith("+") and not ln.startswith("+++"):
+                add_c += 1
+            elif ln.startswith("-") and not ln.startswith("---"):
+                rem_c += 1
+        if added_opt is None:
+            added_opt = add_c
+        if removed_opt is None:
+            removed_opt = rem_c
+
+    if base_op == "multi_patch" and isinstance(d.get("results"), list):
+        sub_add = 0
+        sub_rem = 0
+        sub_snaps: List[str] = []
+        for item in d["results"]:
+            if not isinstance(item, Mapping):
+                continue
+            sp = str(item.get("diff_preview") or "")
+            if sp:
+                for ln in sp.splitlines():
+                    if ln.startswith("+") and not ln.startswith("+++"):
+                        sub_add += 1
+                    elif ln.startswith("-") and not ln.startswith("---"):
+                        sub_rem += 1
+            if item.get("undo_snapshot"):
+                sub_snaps.append(str(item["undo_snapshot"]))
+        if added_opt is None and sub_add:
+            added_opt = sub_add
+        if removed_opt is None and sub_rem:
+            removed_opt = sub_rem
+        if not d.get("undo_snapshot") and sub_snaps:
+            d["undo_snapshot"] = sub_snaps[0]
+
+    added_i = int(added_opt or 0) if isinstance(added_opt, (int, float)) and not isinstance(added_opt, bool) else 0
+    removed_i = int(removed_opt or 0) if isinstance(removed_opt, (int, float)) and not isinstance(removed_opt, bool) else 0
+    if isinstance(changed_opt, (int, float)) and not isinstance(changed_opt, bool):
+        lines_changed_i = int(changed_opt)
+    elif added_i or removed_i:
+        lines_changed_i = added_i + removed_i
+    elif isinstance(d.get("lines_written"), (int, float)) and not isinstance(d.get("lines_written"), bool):
+        lines_changed_i = int(d["lines_written"])
+    else:
+        lines_changed_i = 0
+
+    undo_snap = str(
+        d.get("undo_snapshot")
+        or d.get("snapshot_path")
+        or d.get("backup_path")
+        or d.get("trash_path")
+        or d.get("trashed_to")
+        or ""
+    )[:400]
+    eff_path = _redact(str(d.get("path") or fallback_path or ""), guard)[:300]
+    return {
+        "path": eff_path,
+        "op": base_op,
+        "lines_changed": lines_changed_i,
+        "added": added_i,
+        "removed": removed_i,
+        "undo_snapshot": undo_snap,
+    }
+
+
+def record_tool_call_start(
+    state_root: Optional[Union[Path, str]] = None,
+    *,
+    call_id: str = "",
+    session_id: str = "",
+    explicit_session_id: str = "",
+    caller: str = "",
+    conn_key: str = "",
+    mcp_session_header: str = "",
+    tool_name: str = "",
+    tool_base_name: str = "",
+    target_path: str = "",
+    args_summary: str = "",
+    guard: Optional[WorkspaceGuard] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+    db_path_override: Optional[Union[Path, str]] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Record an active row in `inflight_calls` (cleaning `>=900s` expired zombies) using `ManagedWalDatabase`.
+    Skips DB creation when anonymous (`eff_sid == ''`) and no Mindboard DB exists yet, or for `get_status`.
+    """
+    cid = str(call_id or "").strip()[:80] or f"call-{secrets.token_hex(6)}"
+    clean_tool = _redact(str(tool_name or tool_base_name or "").strip(), guard)[:80]
+    base_op = str(tool_base_name or _strip_tool_device_prefix(clean_tool)).strip()
+    if base_op == "get_status":
+        return {"ok": True, "call_id": cid, "recorded": False}
+
+    eff_sid = extract_usable_caller_id(
+        explicit_session_id or session_id,
+        caller,
+        mcp_session_header,
+        allow_transport_fallback=False,
+    )
+    primary_db, cands = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path_override if db_path_override is not None else db_path,
+    )
+    target_db = _locate_existing_session_db(eff_sid, primary_db, cands) if eff_sid else primary_db
+    if not eff_sid and not _db_exists_or_degraded(target_db):
+        return {"ok": True, "call_id": cid, "recorded": False}
+
+    clean_target = _redact(str(target_path or "").strip(), guard)[:260]
+    clean_args = _redact(str(args_summary or "").strip(), guard)[:500]
+    clean_conn = str(conn_key or "").strip()[:120]
+    now = float(now_ts) if now_ts is not None else time.time()
+
+    with _mindboard_tx(target_db) as conn:
+        conn.execute(
+            "DELETE FROM inflight_calls WHERE heartbeat_at < ?;",
+            (now - float(INFLIGHT_ZOMBIE_TTL_SEC) * 4.0,),
+        )
+        conn.execute(
+            """
+            INSERT OR REPLACE INTO inflight_calls (
+                call_id, session_id, conn_key, tool_name, target_path, args_summary, started_at, heartbeat_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+            """,
+            (cid, eff_sid, clean_conn, clean_tool, clean_target, clean_args, now, now),
+        )
+    return {"ok": True, "call_id": cid, "session_id": eff_sid, "recorded": True}
+
+
+def record_tool_call_finish(
+    state_root: Optional[Union[Path, str]] = None,
+    *,
+    call_id: str = "",
+    session_id: str = "",
+    explicit_session_id: str = "",
+    caller: str = "",
+    conn_key: str = "",
+    mcp_session_header: str = "",
+    tool_name: str = "",
+    tool_base_name: str = "",
+    target_path: str = "",
+    duration_ms: Optional[float] = None,
+    ok: bool = True,
+    outcome_unknown: bool = False,
+    headline: str = "",
+    error_summary: str = "",
+    extra_detail: Optional[Mapping[str, Any]] = None,
+    result_payload: Any = None,
+    guard: Optional[WorkspaceGuard] = None,
+    workspace_root: Optional[Union[Path, str]] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+    db_path_override: Optional[Union[Path, str]] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Remove completed `call_id` from `inflight_calls` and persist `call_diff_refs` (`undo_snapshot`,
+    `lines_changed`) for mutating file tools.
+    """
+    _ = (conn_key, duration_ms, headline, error_summary, extra_detail)
+    cid = str(call_id or "").strip()[:80]
+    if not cid:
+        return {"ok": True, "recorded": False}
+    clean_tool = _redact(str(tool_name or tool_base_name or "").strip(), guard)[:80]
+    base_op = str(tool_base_name or _strip_tool_device_prefix(clean_tool)).strip()
+    if base_op == "get_status":
+        return {"ok": True, "call_id": cid, "recorded": False}
+
+    eff_sid = extract_usable_caller_id(
+        explicit_session_id or session_id,
+        caller,
+        mcp_session_header,
+        allow_transport_fallback=False,
+    )
+    primary_db, cands = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path_override if db_path_override is not None else db_path,
+    )
+    target_db = _locate_existing_session_db(eff_sid, primary_db, cands) if eff_sid else primary_db
+    if not _db_exists_or_degraded(target_db):
+        return {"ok": True, "call_id": cid, "recorded": False}
+
+    res_dict: Optional[Dict[str, Any]] = None
+    if isinstance(result_payload, dict):
+        res_dict = result_payload
+    elif isinstance(result_payload, list) and result_payload:
+        b0 = result_payload[0]
+        if isinstance(b0, Mapping) and b0.get("type") == "text" and isinstance(b0.get("text"), str):
+            with contextlib.suppress(Exception):
+                parsed = json.loads(b0["text"])
+                if isinstance(parsed, dict):
+                    res_dict = parsed
+
+    eff_ok = bool(ok) and not bool(outcome_unknown)
+    if res_dict is not None and res_dict.get("ok") is False:
+        eff_ok = False
+    clean_target = _redact(str(target_path or "").strip(), guard)[:260]
+    now = float(now_ts) if now_ts is not None else time.time()
+
+    with _mindboard_tx(target_db) as conn:
+        conn.execute("DELETE FROM inflight_calls WHERE call_id = ?;", (cid,))
+        if eff_ok and base_op in FILE_DIFF_BASE_TOOLS:
+            diff_info = _extract_file_diff_detail(base_op, res_dict, fallback_path=clean_target, guard=guard)
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO call_diff_refs (call_id, session_id, ts, target_path, detail_json)
+                VALUES (?, ?, ?, ?, ?);
+                """,
+                (
+                    cid,
+                    eff_sid,
+                    now,
+                    diff_info["path"] or clean_target,
+                    json.dumps(diff_info, ensure_ascii=False),
+                ),
+            )
+            conn.execute(
+                """
+                DELETE FROM call_diff_refs
+                WHERE call_id NOT IN (SELECT call_id FROM call_diff_refs ORDER BY ts DESC LIMIT 300);
+                """
+            )
+    return {"ok": True, "call_id": cid, "recorded": True, "outcome_unknown": bool(outcome_unknown)}
+
+
+def _read_audit_jsonl_tail(fp: Path, max_bytes: int = 128 * 1024) -> List[Dict[str, Any]]:
+    if not fp.is_file():
+        return []
+    try:
+        st_size = fp.stat().st_size
+        if st_size <= 0:
+            return []
+        with fp.open("rb") as fh:
+            offset = max(0, st_size - max(4096, int(max_bytes)))
+            fh.seek(offset)
+            raw = fh.read(max(4096, int(max_bytes)))
+        lines = raw.decode("utf-8", errors="replace").splitlines()
+        if offset > 0 and len(lines) > 1:
+            lines = lines[1:]
+        rows: List[Dict[str, Any]] = []
+        for ln in lines:
+            s_ln = ln.strip()
+            if not s_ln:
+                continue
+            try:
+                obj = json.loads(s_ln)
+                if isinstance(obj, dict):
+                    rows.append(obj)
+            except Exception:
+                continue
+        return rows
+    except Exception:
+        return []
+
+
+def reconcile_session_calls(
+    state_root: Optional[Union[Path, str]] = None,
+    *,
+    session_id: str = "",
+    caller: str = "",
+    limit: int = 5,
+    since_epoch: float = 0.0,
+    target_path: str = "",
+    workspace_root: Optional[Union[Path, str]] = None,
+    guard: Optional[WorkspaceGuard] = None,
+    isolation: str = "per_workspace",
+    db_path: Optional[Union[Path, str]] = None,
+    db_path_override: Optional[Union[Path, str]] = None,
+    audit_tail_path: Optional[Union[Path, str]] = None,
+    recent_audit_events: Optional[Sequence[Any]] = None,
+    proc_boot_epoch: Optional[float] = None,
+    now_ts: Optional[float] = None,
+) -> Dict[str, Any]:
+    """
+    Pure read-only deterministic call reconciliation aggregating:
+    1) Local SQLite `inflight_calls` (with `started_at < PROC_BOOT_EPOCH` instant crash detection
+       and `>= 900s` zombie suspect flagging; never mutates or deletes rows),
+    2) Local `audit.jsonl` / `mcp_audit.jsonl` tail (`<= 128 KiB`) + optional in-memory `recent_audit_events`,
+    3) Local SQLite `call_diff_refs` `undo_snapshot` & line-change anchors.
+    """
+    eff_limit = max(1, min(20, int(limit or 5)))
+    now = float(now_ts) if now_ts is not None else time.time()
+    boot_ep = float(proc_boot_epoch) if proc_boot_epoch is not None else float(PROC_BOOT_EPOCH)
+    eff_since = float(since_epoch or 0.0)
+    clean_tgt_filter = str(target_path or "").strip()
+
+    clean_sid = extract_usable_caller_id(session_id, caller, allow_transport_fallback=False)
+    match_ids: Set[str] = {
+        s
+        for s in (clean_sid, str(session_id or "").strip(), str(caller or "").strip())
+        if s and s.lower() not in _PLACEHOLDER_IDS
+    }
+    matched_by = (
+        "caller_or_session_id"
+        if match_ids
+        else ("recent_window_unscoped" if clean_tgt_filter else "unscoped_empty")
+    )
+
+    primary_db, cands = _resolve_session_db_candidates(
+        state_root,
+        workspace_root=workspace_root,
+        guard=guard,
+        isolation=isolation,
+        db_path=db_path_override if db_path_override is not None else db_path,
+    )
+    target_db = _locate_existing_session_db(clean_sid, primary_db, cands) if clean_sid else primary_db
+    dbs_to_read = [p for p in dict.fromkeys([target_db, primary_db, *cands]) if _db_exists_or_degraded(p)]
+
+    inflight_by_cid: Dict[str, Dict[str, Any]] = {}
+    file_diff_by_cid: Dict[str, Dict[str, Any]] = {}
+
+    for cand_db in dbs_to_read:
+        with _managed_mindboard_db(cand_db).read_conn() as conn:
+            inf_rows = conn.execute("SELECT * FROM inflight_calls ORDER BY started_at DESC LIMIT 80;").fetchall()
+            diff_rows = conn.execute("SELECT * FROM call_diff_refs ORDER BY ts DESC LIMIT 120;").fetchall()
+
+        for dr in diff_rows:
+            d_cid = str(_row_val(dr, "call_id", "") or "").strip()
+            if d_cid and d_cid not in file_diff_by_cid:
+                det = _loads_dict(_row_val(dr, "detail_json", "{}"))
+                file_diff_by_cid[d_cid] = {
+                    "undo_snapshot": str(det.get("undo_snapshot") or ""),
+                    "lines_changed": int(det.get("lines_changed") or 0),
+                    "added": int(det.get("added") or 0),
+                    "removed": int(det.get("removed") or 0),
+                    "path": str(det.get("path") or _row_val(dr, "target_path", "") or ""),
+                }
+
+        for ir in inf_rows:
+            i_cid = str(_row_val(ir, "call_id", "") or "").strip()
+            if not i_cid or i_cid in inflight_by_cid:
+                continue
+            i_tool = str(_row_val(ir, "tool_name", "") or "").strip()
+            i_base = _strip_tool_device_prefix(i_tool)
+            if i_base == "get_status":
+                continue
+            i_sid = str(_row_val(ir, "session_id", "") or "").strip()
+            i_tgt = str(_row_val(ir, "target_path", "") or "").strip()
+            st_at = float(_row_val(ir, "started_at", 0.0) or 0.0)
+            hb_at = float(_row_val(ir, "heartbeat_at", 0.0) or st_at)
+            if eff_since > 0.0 and st_at < (eff_since - 5.0):
+                continue
+            if match_ids:
+                if i_sid not in match_ids:
+                    continue
+            elif clean_tgt_filter:
+                if clean_tgt_filter not in i_tgt or (now - st_at) > 120.0:
+                    continue
+            else:
+                continue
+            inflight_by_cid[i_cid] = {
+                "call_id": i_cid,
+                "session_id": i_sid,
+                "tool": i_tool,
+                "base_name": i_base,
+                "target_path": i_tgt,
+                "args_summary": str(_row_val(ir, "args_summary", "") or "")[:200],
+                "started_at": st_at,
+                "heartbeat_at": hb_at,
+            }
+
+    cand_audit_paths: List[Path] = []
+
+    def _add_audit_fp(raw_p: Optional[Union[Path, str]]) -> None:
+        if not raw_p:
+            return
+        try:
+            p_obj = Path(str(raw_p)).expanduser().resolve()
+        except OSError:
+            p_obj = Path(str(raw_p))
+        if p_obj not in cand_audit_paths:
+            cand_audit_paths.append(p_obj)
+
+    _add_audit_fp(audit_tail_path)
+    eff_st = (
+        Path(state_root).expanduser()
+        if state_root is not None
+        else (guard.effective_state_root() if guard is not None else None)
+    )
+    if eff_st is not None:
+        _add_audit_fp(eff_st / "logs" / "audit.jsonl")
+        _add_audit_fp(eff_st / "logs" / "mcp_audit.jsonl")
+        _add_audit_fp(eff_st.parent / "logs" / "audit.jsonl")
+        _add_audit_fp(eff_st.parent / "logs" / "mcp_audit.jsonl")
+    env_logs = (os.environ.get("COSMOS_MCP_LOGS_DIR") or "").strip()
+    if env_logs:
+        _add_audit_fp(Path(env_logs) / "audit.jsonl")
+        _add_audit_fp(Path(env_logs) / "mcp_audit.jsonl")
+
+    audit_end_by_cid: Dict[str, Dict[str, Any]] = {}
+
+    def _ingest_audit_dict(a_row: Mapping[str, Any]) -> None:
+        ev_type = str(a_row.get("event") or "mcp_end").strip().lower()
+        if ev_type not in ("", "mcp_end"):
+            return
+        a_tool = str(a_row.get("resolved_tool") or a_row.get("tool") or "").strip()
+        a_base = str(a_row.get("base_name") or _strip_tool_device_prefix(a_tool)).strip()
+        if a_base == "get_status":
+            return
+        a_caller = str(a_row.get("caller") or "").strip()
+        a_path = str(a_row.get("path") or a_row.get("target_path") or "").strip()
+        a_cmd = str(a_row.get("command") or a_row.get("command_preview") or "").strip()
+        a_ep = float(
+            a_row.get("epoch")
+            if a_row.get("epoch") is not None
+            else (a_row.get("ts") if isinstance(a_row.get("ts"), (int, float)) else 0.0)
+            or 0.0
+        )
+        if eff_since > 0.0 and a_ep > 0.0 and a_ep < (eff_since - 5.0):
+            return
+        if match_ids:
+            if a_caller not in match_ids:
+                return
+        elif clean_tgt_filter:
+            if clean_tgt_filter not in a_path or (a_ep > 0.0 and (now - a_ep) > 120.0):
+                return
+        else:
+            return
+        a_cid = str(a_row.get("call_id") or "").strip() or f"audit-{a_ep:.3f}-{a_tool}"
+        err_c = str(a_row.get("error_code") or "").strip()
+        err_m = str(a_row.get("error") or "").strip()
+        status_raw = str(a_row.get("status") or ("ok" if a_row.get("ok") else "error")).strip().lower()
+        is_timed_out = (
+            status_raw == "timeout"
+            or bool(a_row.get("timed_out"))
+            or err_c.upper() in ("MCP_TOOL_TIMEOUT", "ERR_TIMEOUT", "TIMEOUT", "OMNI_ACTION_TIMEOUT")
+        )
+        if is_timed_out and status_raw != "timeout":
+            status_raw = "timeout"
+        ok_bool = (not is_timed_out) and bool(a_row.get("ok")) and status_raw == "ok"
+        rec_state = "TIMED_OUT" if is_timed_out else ("COMPLETED_OK" if ok_bool else "COMPLETED_FAILED")
+        rec_item: Dict[str, Any] = {
+            "call_id": a_cid,
+            "ts": str(a_row.get("ts") if isinstance(a_row.get("ts"), str) else (_utc_iso(a_ep) if a_ep > 0 else "")),
+            "epoch": round(a_ep, 3) if a_ep > 0 else 0.0,
+            "tool": a_tool,
+            "base_name": a_base,
+            "target_path_or_cmd": (a_path or a_cmd)[:240],
+            "reconcile_state": rec_state,
+            "audit_status": status_raw,
+            "duration_ms": round(float(a_row.get("duration_ms") or 0.0), 2),
+        }
+        if is_timed_out:
+            rec_item["timed_out"] = True
+        raw_ec = a_row.get("exit_code")
+        if isinstance(raw_ec, int) and not isinstance(raw_ec, bool):
+            rec_item["exit_code"] = raw_ec
+        raw_b = a_row.get("bytes") if a_row.get("bytes") is not None else a_row.get("bytes_count")
+        if isinstance(raw_b, int) and not isinstance(raw_b, bool) and raw_b > 0:
+            rec_item["bytes"] = raw_b
+        if err_c:
+            rec_item["error_code"] = err_c
+        if err_m:
+            rec_item["error_excerpt"] = _redact(err_m, guard)[:200]
+        if a_cid in file_diff_by_cid:
+            df = file_diff_by_cid[a_cid]
+            if df.get("undo_snapshot"):
+                rec_item["undo_snapshot"] = df["undo_snapshot"]
+            rec_item["lines_changed"] = df.get("lines_changed", 0)
+        if is_timed_out:
+            rec_item["action_guidance"] = (
+                "执行超时被终止，磁盘或子进程可能已产生部分副作用，请先核实目标状态再决定后续动作 "
+                "(Execution timed out and was terminated; partial disk or subprocess side-effects may exist — verify target state before retrying)."
+            )
+        elif ok_bool:
+            rec_item["action_guidance"] = (
+                "Do NOT retry; operation already succeeded on worker (check undo_snapshot / read_file if needed)."
+            )
+        else:
+            rec_item["action_guidance"] = (
+                "Operation failed or was blocked on worker; fix parameters or root cause before retrying."
+            )
+        audit_end_by_cid[a_cid] = rec_item
+
+    for afp in cand_audit_paths:
+        for row_d in _read_audit_jsonl_tail(afp, max_bytes=128 * 1024):
+            _ingest_audit_dict(row_d)
+
+    if recent_audit_events:
+        for ev_obj in recent_audit_events:
+            if isinstance(ev_obj, Mapping):
+                _ingest_audit_dict(ev_obj)
+            elif hasattr(ev_obj, "call_id") and hasattr(ev_obj, "ok"):
+                _ingest_audit_dict(
+                    {
+                        "event": "mcp_end",
+                        "call_id": getattr(ev_obj, "call_id", ""),
+                        "epoch": float(getattr(ev_obj, "ts", 0.0) or 0.0),
+                        "caller": getattr(ev_obj, "caller", ""),
+                        "tool": getattr(ev_obj, "tool", ""),
+                        "resolved_tool": getattr(ev_obj, "resolved_tool", ""),
+                        "base_name": getattr(ev_obj, "base_name", ""),
+                        "ok": bool(getattr(ev_obj, "ok", False)),
+                        "timed_out": bool(getattr(ev_obj, "timed_out", False)),
+                        "status": (
+                            "timeout"
+                            if getattr(ev_obj, "timed_out", False)
+                            else ("blocked" if getattr(ev_obj, "blocked_reason", "") else ("ok" if getattr(ev_obj, "ok", False) else "error"))
+                        ),
+                        "duration_ms": float(getattr(ev_obj, "duration_ms", 0.0) or 0.0),
+                        "path": getattr(ev_obj, "target_path", ""),
+                        "command": getattr(ev_obj, "command_preview", ""),
+                        "exit_code": getattr(ev_obj, "exit_code", None),
+                        "bytes": int(getattr(ev_obj, "bytes_count", 0) or 0),
+                        "error_code": getattr(ev_obj, "error_code", ""),
+                        "error": getattr(ev_obj, "error", ""),
+                    }
+                )
+
+    combined_records: List[Dict[str, Any]] = []
+
+    for cid, inf in inflight_by_cid.items():
+        if cid in audit_end_by_cid:
+            merged_end = dict(audit_end_by_cid.pop(cid))
+            merged_end["telemetry_cleanup_lag"] = True
+            combined_records.append(merged_end)
+            continue
+        st_at = float(inf["started_at"])
+        hb_at = float(inf["heartbeat_at"] or st_at)
+        age_sec = round(max(0.0, now - max(st_at, hb_at)), 2)
+        elapsed_ms = round(max(0.0, (now - st_at) * 1000.0), 2)
+        if st_at < boot_ep:
+            rec_state = "ABORTED_BY_PROCESS_RESTART"
+            guidance = "Worker process restarted mid-execution; inspect target file via read_file before re-applying."
+        elif age_sec >= float(INFLIGHT_ZOMBIE_TTL_SEC):
+            rec_state = "INFLIGHT_ZOMBIE_SUSPECT"
+            guidance = "Call exceeded 900s heartbeat TTL without completion; check bg_command(job_id='list') and file sha256 before retrying."
+        else:
+            rec_state = "INFLIGHT_ACTIVE"
+            guidance = "Do NOT retry; call is actively executing on this worker."
+        combined_records.append(
+            {
+                "call_id": cid,
+                "ts": _utc_iso(st_at) if st_at > 0 else "",
+                "epoch": round(st_at, 3),
+                "tool": inf["tool"],
+                "base_name": inf["base_name"],
+                "target_path_or_cmd": (inf["target_path"] or inf["args_summary"])[:240],
+                "reconcile_state": rec_state,
+                "elapsed_ms": elapsed_ms,
+                "age_sec": age_sec,
+                "started_before_proc_boot": bool(st_at < boot_ep),
+                "action_guidance": guidance,
+            }
+        )
+
+    for end_rec in audit_end_by_cid.values():
+        combined_records.append(end_rec)
+
+    combined_records.sort(
+        key=lambda r: (
+            1 if r.get("reconcile_state") in ("INFLIGHT_ACTIVE", "INFLIGHT_ZOMBIE_SUSPECT", "ABORTED_BY_PROCESS_RESTART") else 0,
+            float(r.get("epoch") or 0.0),
+        ),
+        reverse=True,
+    )
+    sliced = combined_records[:eff_limit]
+
+    if not sliced:
+        latest_state = "NOT_REACHED_WORKER"
+        top_guidance = (
+            "No matching in-flight or completed call found on this worker; request did not reach worker execution and is safe to retry."
+        )
+    else:
+        latest_state = str(sliced[0]["reconcile_state"])
+        top_guidance = str(sliced[0].get("action_guidance") or "")
+
+    return {
+        "ok": True,
+        "matched_by": matched_by,
+        "queried_ids": sorted(match_ids),
+        "proc_boot_epoch": round(boot_ep, 3),
+        "observed_epoch": round(now, 3),
+        "latest_state": latest_state,
+        "action_guidance": top_guidance,
+        "count": len(sliced),
+        "calls": sliced,
+    }
+
+
 __all__ = [
     "ACTIVITY_TTL_SEC",
     "BOARD_VISIBILITY_MODES",
+    "CARD_REFS_SLOT_KEY",
     "DEFAULT_BUSY_TIMEOUT_MS",
     "DEFAULT_PIGGYBACK_MAX_CHARS",
+    "INFLIGHT_ZOMBIE_TTL_SEC",
     "INSTRUCTIONS_MODES",
     "MINDBOARD_INSTRUCTIONS_MODES",
     "MINDBOARD_ISOLATION_MODES",
@@ -4730,6 +6216,9 @@ __all__ = [
     "PAD_HISTORY_RING_CAP",
     "PAD_VISIBILITY_MODES",
     "PIGGYBACK_MODES",
+    "PROC_BOOT_EPOCH",
+    "RESUME_COOLDOWN_SEC",
+    "RESUME_IDLE_GAP_SEC",
     "SCOPE_GUARD_MODES",
     "SESSION_ID_POLICIES",
     "SESSION_ISSUED_BY_MODES",
@@ -4740,6 +6229,7 @@ __all__ = [
     "_session_row_to_full_dict",
     "_session_row_to_summary_dict",
     "attach_sideband_fields_to_result",
+    "build_session_recovery_anchor",
     "collect_sideband_piggyback",
     "export_mindboard_snapshot",
     "extract_usable_caller_id",
@@ -4749,8 +6239,13 @@ __all__ = [
     "mint_and_register_session",
     "mint_session_id",
     "normalize_session_id",
+    "parse_bool_arg",
     "post_human_annotation",
+    "reconcile_session_calls",
     "record_session_tool_activity",
+    "record_tool_call_finish",
+    "record_tool_call_start",
+    "recover_session_state_explicit",
     "refresh_mindboard_views",
     "render_session_markdown",
     "render_snapshot_to_views_dir",

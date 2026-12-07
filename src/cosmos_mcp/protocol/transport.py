@@ -2115,15 +2115,16 @@ def build_mindboard_instructions(
             else "inspect_board|inspect_session|post_board"
         )
         clause = (
-            f"slow-thinking & blackboard via {p}think (session_id='new' mints short ID; maintain `card`, "
-            f"separate verified facts vs `open_questions`, and store ONLY source-verified reasoning/contracts in `pad` [推理本] — "
-            f"edit document/code bodies in local files) and {p}blackboard (action='{bb_acts}'; pass session_id to auto-receive replies)"
+            f"mindboard & blackboard via {p}think (session_id='new' mints ID; `card` & `pad` 推理本: "
+            f"primary `file:line` `refs`, truth tables, `private` predictions, `open_questions` & `expected_pad_rev` CAS; "
+            f"no unverified guesses as facts, full bodies in local files; write|append|read|list|delete) "
+            f"and {p}blackboard (action='{bb_acts}'; pass session_id)"
         )
     else:
         clause = (
-            f"slow-thinking & reasoning pads via {p}think (session_id='new' mints short ID; maintain `card`, "
-            f"separate verified facts vs `open_questions`, and store ONLY source-verified reasoning/contracts in `pad` [推理本] — "
-            f"edit document/code bodies in local files)"
+            f"session card & reasoning pads via {p}think (session_id='new' mints ID; `card` & `pad` 推理本: "
+            f"primary `file:line` `refs`, truth tables, `open_questions` & `expected_pad_rev` CAS; "
+            f"no unverified guesses as facts, edit full bodies in local files; write|append|read|list|delete)"
         )
     return clause[:440]
 
