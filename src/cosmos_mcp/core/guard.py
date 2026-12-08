@@ -314,6 +314,60 @@ def strip_file_uri(raw_s: str) -> str:
     return "/" + rest.lstrip("/")
 
 
+def fold_shell_quote_concatenation(cmd: str) -> str:
+    """
+    Collapse POSIX / cmd / PowerShell adjacent-quote token splitting tricks (e.g. `r''m`, `r\"\"m`, `'t'\"a\"'skkill'`, `ca''t`)
+    into normalized contiguous tokens for conservative static security inspection without altering whitespace boundaries.
+    """
+    if not cmd or ("'" not in cmd and '"' not in cmd):
+        return cmd
+    folded = re.sub(r"(?<=[A-Za-z0-9_./\\-])(?:\"\"|'')(?=[A-Za-z0-9_./\\-])", "", cmd)
+    folded = re.sub(r"(?<=[A-Za-z0-9_./\\-])(?:\"\"|'')(?=\s|$|[;|&<>()])", "", folded)
+    folded = re.sub(r"(?:(?<=^)|(?<=[\s;|&<>(]))(?:\"\"|'')(?=[A-Za-z0-9_./\\-])", "", folded)
+
+    _CONCAT_WORD_RE = re.compile(
+        r"""(?:(?<=^)|(?<=[\s;|&<>(]))(?:[A-Za-z0-9_./\\-]+|'[A-Za-z0-9_./\\-]+'|"[A-Za-z0-9_./\\-]+"){2,}(?=$|[\s;|&<>()])"""
+    )
+
+    def _unquote_seg(m: re.Match[str]) -> str:
+        seg = m.group(0)
+        if ("'" not in seg) and ('"' not in seg):
+            return seg
+        return seg.replace("'", "").replace('"', "")
+
+    return _CONCAT_WORD_RE.sub(_unquote_seg, folded)
+
+
+_OPAQUE_SHELL_PATTERNS: Tuple[Tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"\$\("), "subshell_command_substitution"),
+    (re.compile(r"`[^`\r\n]+`"), "backtick_command_substitution"),
+    (re.compile(r"(?i)(?:^|[\s;|&(])(?:eval|Invoke-Expression|iex)\b"), "dynamic_eval"),
+    (re.compile(r"(?i)\s-(?:EncodedCommand|enc|e)\s+[A-Za-z0-9+/=]{8,}"), "encoded_powershell_command"),
+    (re.compile(r"(?i)\bbase64\b[^\r\n|]*(?:-d|--decode)\b[^\r\n]*\|\s*(?:sh|bash|zsh|pwsh|powershell|cmd)\b"), "base64_pipe_to_shell"),
+    (re.compile(r"(?<=[A-Za-z0-9_])(?:\"\"|''|'[A-Za-z0-9_]+'|\")[A-Za-z0-9_]"), "quote_split_token"),
+)
+
+
+def classify_shell_command_opacity(cmd: str) -> Dict[str, Any]:
+    """
+    Conservative shell lexical opacity classifier: any command containing dynamic substitution, encoded payloads,
+    `eval`/`iex`, or quote-splitting obfuscation is marked `opaque=True` (must never be auto-whitelisted as pure read-only).
+    """
+    raw = (cmd or "").strip()
+    folded = fold_shell_quote_concatenation(raw)
+    reasons: List[str] = []
+    if folded != raw:
+        reasons.append("quote_concatenation_folded")
+    for rx, tag in _OPAQUE_SHELL_PATTERNS:
+        if rx.search(raw) and tag not in reasons:
+            reasons.append(tag)
+    return {
+        "opaque": len(reasons) > 0,
+        "reasons": reasons,
+        "folded_command": folded,
+    }
+
+
 def _strip_win_extended_prefix(path_str: str) -> str:
     """Strip Windows `\\\\?\\` / `\\\\.\\` and `\\\\?\\UNC\\` extended-length device prefixes."""
     if len(path_str) >= 4 and path_str[:4] in ("\\\\?\\", "\\\\.\\"):
@@ -3034,7 +3088,9 @@ class WorkspaceGuard:
         if is_python_code:
             eff_cmd = strip_python_comments_tokenize(command)
         else:
-            eff_cmd = strip_shell_comments(strip_powershell_backticks(command))
+            eff_cmd = fold_shell_quote_concatenation(
+                strip_shell_comments(strip_powershell_backticks(command))
+            )
 
         sess_anchor = self._resolve_session_default_anchor()
         eff_base = (
@@ -3538,7 +3594,9 @@ class WorkspaceGuard:
         pipelock_err = self.check_command_pipelock(command, cwd=cwd, is_python_code=False)
         if pipelock_err:
             return pipelock_err
-        cleaned = strip_shell_comments(strip_powershell_backticks(command or ""))
+        cleaned = fold_shell_quote_concatenation(
+            strip_shell_comments(strip_powershell_backticks(command or ""))
+        )
         eff_base = (
             str(cwd or "").strip()
             or (str(self.workspace_roots[0]) if self.workspace_roots else "")

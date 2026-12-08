@@ -1228,16 +1228,108 @@ def atomic_write_text(target: Path, text: str, mode_override: Optional[int] = No
 _atomic_write_text = atomic_write_text
 
 
-def atomic_write_json(target: Path, payload: Any, mode_override: Optional[int] = None) -> None:
-    """Write `payload` as UTF-8 JSON via same-directory temp file + `fsync` + `os.replace`."""
+def atomic_write_json(
+    target: Path,
+    payload: Any,
+    mode_override: Optional[int] = None,
+    *,
+    write_backup: bool = False,
+) -> None:
+    """Write `payload` as UTF-8 JSON via same-directory temp file + `fsync` + `os.replace` (optionally refreshing `<target>.bak`)."""
+    serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
     atomic_write_text(
         target,
-        json.dumps(payload, ensure_ascii=False, indent=2) + "\n",
+        serialized,
         mode_override=mode_override,
     )
+    bak_p = target.with_name(target.name + ".bak")
+    if write_backup or bak_p.is_file():
+        with contextlib.suppress(OSError):
+            atomic_write_text(bak_p, serialized, mode_override=mode_override)
 
 
 _atomic_write_json = atomic_write_json
+
+
+def _try_repair_gbk_truncated_json(raw_bytes: bytes) -> Optional[Any]:
+    """Repair classic Windows PowerShell 5.1 ANSI/GBK write corruption where trailing CJK eats the closing `"` before `,` or newline."""
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            txt = raw_bytes.decode(enc)
+        except UnicodeDecodeError:
+            continue
+        try:
+            return json.loads(txt)
+        except json.JSONDecodeError:
+            pass
+        fixed_lines: List[str] = []
+        changed = False
+        for ln in txt.splitlines():
+            s_r = ln.rstrip()
+            quote_cnt = len(re.findall(r'(?<!\\)"', s_r))
+            if quote_cnt % 2 == 1 and ":" in s_r:
+                if s_r.endswith(","):
+                    s_r = s_r[:-1] + '",'
+                else:
+                    s_r = s_r + '"'
+                changed = True
+            fixed_lines.append(s_r)
+        if changed:
+            with contextlib.suppress(json.JSONDecodeError):
+                return json.loads("\n".join(fixed_lines))
+    return None
+
+
+def load_json_with_self_heal(
+    target: Path,
+    default: Any = None,
+    *,
+    rewrite_repaired: bool = True,
+) -> Tuple[Any, Optional[str]]:
+    """
+    Load JSON from `target` with deterministic self-healing against GBK trailing-quote corruption or interrupted external edits.
+    Returns `(parsed_doc, recovery_tag)` where `recovery_tag` is `None` on clean UTF-8 load, or `'repaired_encoding'` / `'restored_from_bak'` / `'reset_to_default'`.
+    """
+    bak_p = target.with_name(target.name + ".bak")
+    if not target.is_file():
+        if bak_p.is_file():
+            with contextlib.suppress(OSError, json.JSONDecodeError):
+                doc_b = json.loads(bak_p.read_text(encoding="utf-8-sig"))
+                if rewrite_repaired:
+                    with contextlib.suppress(OSError):
+                        atomic_write_json(target, doc_b, write_backup=True)
+                return doc_b, "restored_from_bak"
+        return copy.deepcopy(default), None
+
+    raw_bytes = target.read_bytes()
+    try:
+        return json.loads(raw_bytes.decode("utf-8-sig")), None
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        pass
+
+    # Preserve uncorrupted forensic snapshot `.broken-<epoch_ms>` once before healing
+    broken_p = target.with_name(f"{target.name}.broken-{int(time.time() * 1000)}")
+    with contextlib.suppress(OSError):
+        if not broken_p.exists():
+            with open(broken_p, "xb") as bf:
+                bf.write(raw_bytes)
+
+    repaired = _try_repair_gbk_truncated_json(raw_bytes)
+    if repaired is not None:
+        if rewrite_repaired:
+            with contextlib.suppress(OSError):
+                atomic_write_json(target, repaired, write_backup=True)
+        return repaired, "repaired_encoding"
+
+    if bak_p.is_file():
+        with contextlib.suppress(OSError, UnicodeDecodeError, json.JSONDecodeError):
+            doc_bak = json.loads(bak_p.read_bytes().decode("utf-8-sig"))
+            if rewrite_repaired:
+                with contextlib.suppress(OSError):
+                    atomic_write_json(target, doc_bak, write_backup=True)
+            return doc_bak, "restored_from_bak"
+
+    return copy.deepcopy(default), "reset_to_default"
 
 
 def _is_protected_trash_path(cand: Path) -> bool:

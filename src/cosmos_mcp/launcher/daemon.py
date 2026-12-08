@@ -40,7 +40,7 @@ from cosmos_mcp.core.config import (
     load_endpoint_secret,
     normalize_gateways_config,
 )
-from cosmos_mcp.core.fs_tx import atomic_write_json, safe_trash_file
+from cosmos_mcp.core.fs_tx import atomic_write_json, load_json_with_self_heal, safe_trash_file
 from cosmos_mcp.core.net_power import SleepInhibitor
 from cosmos_mcp.core.proc import (
     CREATE_NO_WINDOW,
@@ -2076,18 +2076,20 @@ class StandaloneSupervisorLoop:
 
     def _read_cfg_doc(self) -> Dict[str, Any]:
         auth_cfg = service_cfg_path(self.state_root, self.prefix)
-        if auth_cfg.is_file():
+        if auth_cfg.is_file() or auth_cfg.with_name(auth_cfg.name + ".bak").is_file():
             try:
-                doc = json.loads(auth_cfg.read_text(encoding="utf-8-sig"))
+                doc, healed = load_json_with_self_heal(auth_cfg, default=None)
+                if healed:
+                    self._log("self-healed service config %s via %s", auth_cfg.name, healed)
                 if isinstance(doc, dict):
                     return doc
             except Exception:
                 pass
         svc_name = f"service_{self.prefix}.json" if self.prefix != "pc" else "service.json"
         fallback_p = self.state_root / "state" / svc_name
-        if fallback_p.is_file():
+        if fallback_p.is_file() or fallback_p.with_name(fallback_p.name + ".bak").is_file():
             try:
-                doc_fb = json.loads(fallback_p.read_text(encoding="utf-8-sig"))
+                doc_fb, _ = load_json_with_self_heal(fallback_p, default=None)
                 if isinstance(doc_fb, dict):
                     return doc_fb
             except Exception:
@@ -4823,8 +4825,14 @@ class StandaloneSupervisorLoop:
                     with contextlib.suppress(Exception):
                         sock.close()
 
-    def _terminate_current_server_child(self, *, graceful_drain_sec: float = 15.0) -> bool:
-        """Gracefully drain in-flight requests up to `graceful_drain_sec` before falling back to `TerminateProcess`.
+    def _terminate_current_server_child(
+        self,
+        *,
+        graceful_drain_sec: float = 15.0,
+        hard_watchdog_sec: float = 5.0,
+    ) -> bool:
+        """Gracefully drain in-flight requests up to `graceful_drain_sec` before falling back to `TerminateProcess`,
+        backed by an independent OS watchdog thread (`graceful_drain_sec + hard_watchdog_sec`) immune to I/O hangs.
 
         Returns `True` if the child exited cleanly during graceful drain without hard termination.
         """
@@ -4833,6 +4841,20 @@ class StandaloneSupervisorLoop:
             child_pid = int(self._server_proc.pid)
             child_tok = self._server_create_token
             drain_flag = worker_drain_flag_path(self.state_root, child_pid)
+            wd_done = threading.Event()
+            if child_pid > 0 and hard_watchdog_sec > 0:
+                wd_timeout = max(0.0, float(graceful_drain_sec)) + float(hard_watchdog_sec)
+
+                def _hard_deadline_killer() -> None:
+                    if not wd_done.wait(timeout=wd_timeout):
+                        with contextlib.suppress(Exception):
+                            terminate_verified_pid_tree(child_pid, expected_create_token=child_tok)
+
+                threading.Thread(
+                    target=_hard_deadline_killer,
+                    name=f"cosmos-worker-stop-wd-{child_pid}",
+                    daemon=True,
+                ).start()
             try:
                 if graceful_drain_sec > 0 and child_pid > 0:
                     with contextlib.suppress(OSError):
@@ -4862,6 +4884,7 @@ class StandaloneSupervisorLoop:
                             self._server_proc.wait(timeout=1.0)
                         terminate_verified_pid_tree(child_pid, expected_create_token=child_tok)
             finally:
+                wd_done.set()
                 with contextlib.suppress(OSError):
                     drain_flag.unlink(missing_ok=True)
         if self._server_job is not None:

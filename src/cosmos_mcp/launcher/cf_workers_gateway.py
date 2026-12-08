@@ -47,6 +47,7 @@ from cosmos_mcp.core.crypto_box import (
     _atomic_write_secret_bytes,
     shred_file_securely,
 )
+from cosmos_mcp.core.net_power import is_loopback_proxy_url, probe_proxy_tcp_alive
 
 CLOUDFLARE_TOKEN_TEMPLATE_URL = (
     "https://dash.cloudflare.com/profile/api-tokens"
@@ -79,6 +80,7 @@ MAX_CONCURRENT_INFLIGHT_REQUESTS = 64
 MAX_GLOBAL_BUFFERED_REQ_BYTES = 64 * 1024 * 1024  # 64 MiB global cap across all half-open requests
 HALF_OPEN_STREAM_TIMEOUT_SEC = 60.0
 RECONNECT_HOLD_WINDOW_SEC = 9.0
+PROACTIVE_SWITCH_DRAIN_SEC = 8.0
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 RECOVERY_PNG_CHUNK_TYPE = b"cMcp"
@@ -3147,7 +3149,11 @@ class WorkersDevRelaySupervisor:
             proxy = _detect_system_proxy("https", target_host=self._ws_host)
             if proxy and proxy.lower().startswith(("http://", "https://", "socks5://", "socks5h://")):
                 configured_proxy = proxy
-                candidates = [proxy, proxy] if is_workers_dev else [proxy, ""]
+                if is_loopback_proxy_url(proxy) and not probe_proxy_tcp_alive(proxy, timeout_sec=0.8):
+                    # Ghost loopback proxy (e.g. Clash closed without unsetting OS proxy): try direct immediately first
+                    candidates = ["", proxy]
+                else:
+                    candidates = [proxy, proxy] if is_workers_dev else [proxy, ""]
         else:
             # Allow explicit proxy testing on loopback only when HTTPS_PROXY/WSS_PROXY is explicitly set
             explicit_env_proxy = (
@@ -3248,12 +3254,30 @@ class WorkersDevRelaySupervisor:
         prev_ip = self._egress_ip_probe() if watch_ip else ""
         app_tick_cap = (self.app_ping_interval_sec / 2.0) if self.app_ping_interval_sec > 0 else 1.0
         tick = max(0.02, min(self.route_watch_interval_sec, self.ping_interval_sec / 2.0, app_tick_cap, 1.0))
+        pending_switch_reason: str = ""
+        switch_drain_deadline: float = 0.0
+
+        def _count_dispatched_inflight() -> int:
+            with self._lock:
+                return sum(
+                    1
+                    for st in self._inflight.values()
+                    if getattr(st, "dispatched", False) and not getattr(st, "cancelled", False)
+                )
 
         while not conn_stop.wait(timeout=tick) and not self._stop_event.is_set():
             if ws.closed:
                 return
             now_mono = time.monotonic()
             now_wall = time.time()
+
+            if pending_switch_reason:
+                if _count_dispatched_inflight() == 0 or now_mono >= switch_drain_deadline:
+                    with self._lock:
+                        self._last_error = pending_switch_reason
+                    self._immediate_reconnect_event.set()
+                    ws.force_abort()
+                    return
 
             # Detect >3s sleep/hibernate wake jump
             mono_delta = now_mono - prev_mono
@@ -3267,25 +3291,39 @@ class WorkersDevRelaySupervisor:
                 ws.force_abort()
                 return
 
-            # Detect system proxy switch (<2s fast reconnect when Clash / system proxy toggles)
-            if self.proxy_url is None:
+            # Detect system proxy switch (<2s fast reconnect when Clash / system proxy toggles, with 8s in-flight drain)
+            if self.proxy_url is None and not pending_switch_reason:
                 cur_proxy = _detect_system_proxy("https", target_host=self._ws_host)
                 if cur_proxy != prev_proxy:
-                    with self._lock:
-                        self._last_error = f"system_proxy_changed:{prev_proxy}->{cur_proxy}"
-                    self._immediate_reconnect_event.set()
-                    ws.force_abort()
-                    return
+                    reason_px = f"system_proxy_changed:{prev_proxy}->{cur_proxy}"
+                    if _count_dispatched_inflight() > 0:
+                        pending_switch_reason = reason_px
+                        switch_drain_deadline = now_mono + float(
+                            getattr(self, "proactive_switch_drain_sec", PROACTIVE_SWITCH_DRAIN_SEC)
+                        )
+                    else:
+                        with self._lock:
+                            self._last_error = reason_px
+                        self._immediate_reconnect_event.set()
+                        ws.force_abort()
+                        return
 
-            # Detect active egress interface IP change (hotspot switch or offline->online recovery)
-            if watch_ip:
+            # Detect active egress interface IP change (hotspot switch or offline->online recovery, with 8s in-flight drain)
+            if watch_ip and not pending_switch_reason:
                 cur_ip = self._egress_ip_probe()
                 if cur_ip and prev_ip and cur_ip != prev_ip:
-                    with self._lock:
-                        self._last_error = f"egress_ip_changed:{prev_ip}->{cur_ip}"
-                    self._immediate_reconnect_event.set()
-                    ws.force_abort()
-                    return
+                    reason_ip = f"egress_ip_changed:{prev_ip}->{cur_ip}"
+                    if _count_dispatched_inflight() > 0:
+                        pending_switch_reason = reason_ip
+                        switch_drain_deadline = now_mono + float(
+                            getattr(self, "proactive_switch_drain_sec", PROACTIVE_SWITCH_DRAIN_SEC)
+                        )
+                    else:
+                        with self._lock:
+                            self._last_error = reason_ip
+                        self._immediate_reconnect_event.set()
+                        ws.force_abort()
+                        return
                 if cur_ip and not prev_ip and (now_mono - ws.last_rx_mono) >= max(5.0, self.ping_interval_sec * 0.5):
                     with self._lock:
                         self._last_error = f"egress_ip_recovered:none->{cur_ip}"
@@ -3851,6 +3889,16 @@ class WorkersDevRelaySupervisor:
                 self._fire_state_change(True)
 
                 self._flush_held_tx_frames(ws)
+                if self.app_ping_interval_sec > 0:
+                    with contextlib.suppress(Exception):
+                        ws.send_frame(
+                            pack_tunnel_frame(
+                                FRAME_APP_PING,
+                                os.urandom(16),
+                                struct.pack("!Q", int(time.monotonic() * 1000)),
+                            ),
+                            opcode=0x2,
+                        )
 
                 hb_thread = threading.Thread(
                     target=self._heartbeat_and_route_watcher,

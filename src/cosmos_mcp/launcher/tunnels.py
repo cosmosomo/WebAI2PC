@@ -59,6 +59,7 @@ from cosmos_mcp.core.fs_tx import atomic_write_json, safe_trash_file
 from cosmos_mcp.core.net_power import (
     build_proxy_opener,
     detect_configured_proxy,
+    detect_configured_proxy as _orig_detect_configured_proxy,
     is_fake_ip_address,
 )
 from cosmos_mcp.core.proc import (
@@ -349,7 +350,13 @@ def _build_url_opener(
 ) -> urllib.request.OpenerDirector:
     extra: List[Any] = [_HttpsOnlyRedirectHandler()] if https_only else []
     if use_proxy:
-        proxy = (explicit_proxy or "").strip() or detect_configured_proxy("https", target_host=target_host)
+        exp_clean = (explicit_proxy or "").strip()
+        if exp_clean:
+            proxy = exp_clean
+        elif detect_configured_proxy is _orig_detect_configured_proxy:
+            proxy = detect_configured_proxy("https", target_host=target_host, verify_alive=True)
+        else:
+            proxy = detect_configured_proxy("https", target_host=target_host)
         if proxy:
             p_norm = proxy if "://" in proxy else f"http://{proxy}"
             if p_norm.lower().startswith(("http://", "https://", "socks5://", "socks5h://", "socks://")):

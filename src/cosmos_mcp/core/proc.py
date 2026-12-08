@@ -662,31 +662,26 @@ def _kill_process_tree_win32(
             errors.append(f"taskkill({pid}) error={exc}")
 
     desc_after = _collect_descendant_pids_win32(pid, eff_tok) if pid > 0 else []
-    target_pids = [
-        p for p in dict.fromkeys(([pid] if alive else []) + list(reversed(desc_before)) + list(reversed(desc_after)))
-        if p > 0 and p != os.getpid()
+    # Leaf-first reverse order (`grandchildren -> children -> root`), filtering PID-reused entries before termination & retry loops
+    root_ticks = int(eff_tok) if (eff_tok and str(eff_tok).isdigit()) else 0
+    raw_leaf_desc = [
+        p for p in dict.fromkeys(list(reversed(desc_after)) + list(reversed(desc_before)))
+        if p > 0 and p != pid and p != os.getpid()
     ]
+    leaf_first_desc: List[int] = []
+    for d_pid in raw_leaf_desc:
+        if root_ticks > 0:
+            ctok = get_process_create_token(d_pid)
+            if ctok and ctok.isdigit() and (int(ctok) + 500_000) < root_ticks:
+                continue
+        leaf_first_desc.append(d_pid)
+    target_pids = leaf_first_desc + ([pid] if (alive and pid > 0 and pid != os.getpid()) else [])
     for t_pid in target_pids:
         if _safe_is_pid_alive(t_pid, errors):
             if _terminate_single_pid_win32(t_pid):
                 any_terminate_ok = True
             else:
                 errors.append(f"TerminateProcess({t_pid}) failed")
-            if t_pid != pid:
-                try:
-                    tk_child = subprocess.run(
-                        ["taskkill", "/F", "/T", "/PID", str(t_pid)],
-                        stdin=subprocess.DEVNULL,
-                        capture_output=True,
-                        timeout=2.0,
-                        creationflags=CREATE_NO_WINDOW,
-                    )
-                    if getattr(tk_child, "returncode", 1) == 0:
-                        any_terminate_ok = True
-                    else:
-                        errors.append(f"taskkill({t_pid}) rc={getattr(tk_child, 'returncode', -1)}")
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    errors.append(f"taskkill({t_pid}) error={exc}")
 
     if target_pids and wait_timeout_sec > 0:
         deadline = time.monotonic() + max(0.05, min(2.0, float(wait_timeout_sec)))

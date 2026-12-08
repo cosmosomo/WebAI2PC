@@ -278,12 +278,100 @@ def is_host_proxy_bypassed(target_host: str, proxies: Optional[Dict[str, str]] =
     return False
 
 
+_PROXY_PROBE_LOCK = threading.Lock()
+_PROXY_ALIVE_CACHE: Dict[Tuple[str, int], Tuple[bool, float]] = {}
+_LAST_BYPASSED_GHOST_PROXY: str = ""
+PROXY_PROBE_ALIVE_TTL_SEC: float = 15.0
+PROXY_PROBE_DEAD_TTL_SEC: float = 5.0
+
+
+def clear_proxy_probe_cache() -> None:
+    """Clear cached proxy TCP liveness entries and last bypassed ghost-proxy marker."""
+    global _LAST_BYPASSED_GHOST_PROXY
+    with _PROXY_PROBE_LOCK:
+        _PROXY_ALIVE_CACHE.clear()
+        _LAST_BYPASSED_GHOST_PROXY = ""
+
+
+def get_last_bypassed_ghost_proxy() -> str:
+    """Return the most recently bypassed unreachable loopback system proxy URL (or `''`)."""
+    with _PROXY_PROBE_LOCK:
+        return _LAST_BYPASSED_GHOST_PROXY
+
+
+def _parse_proxy_host_port(proxy_url: str) -> Optional[Tuple[str, int]]:
+    raw = (proxy_url or "").strip()
+    if not raw:
+        return None
+    norm = raw if "://" in raw else f"http://{raw}"
+    try:
+        parsed = urllib.parse.urlsplit(norm)
+        host = (parsed.hostname or "").strip()
+        port = parsed.port
+        if not host:
+            return None
+        if port is None:
+            sc = (parsed.scheme or "http").lower()
+            port = 1080 if sc.startswith("socks") else (443 if sc == "https" else 8080)
+        return (host, int(port))
+    except ValueError:
+        return None
+
+
+def is_loopback_proxy_url(proxy_url: str) -> bool:
+    """Return True iff `proxy_url` points to a local loopback endpoint (`127.0.0.0/8`, `::1`, `localhost`)."""
+    hp = _parse_proxy_host_port(proxy_url)
+    if hp is None:
+        return False
+    host = hp[0].strip("[]").lower()
+    if host == "localhost":
+        return True
+    try:
+        return bool(ipaddress.ip_address(host).is_loopback)
+    except ValueError:
+        return False
+
+
+def probe_proxy_tcp_alive(
+    proxy_url: str,
+    *,
+    timeout_sec: float = 0.8,
+    use_cache: bool = True,
+) -> bool:
+    """Fast (`800ms` default) TCP liveness check for local/system proxy endpoints with asymmetrical TTL cache."""
+    hp = _parse_proxy_host_port(proxy_url)
+    if hp is None:
+        return False
+    host, port = hp
+    now_m = time.monotonic()
+    if use_cache:
+        with _PROXY_PROBE_LOCK:
+            cached = _PROXY_ALIVE_CACHE.get((host.lower(), port))
+            if cached is not None and now_m < cached[1]:
+                return cached[0]
+    eff_t = max(0.05, float(timeout_sec))
+    alive = False
+    try:
+        with socket.create_connection((host, port), timeout=eff_t):
+            alive = True
+    except OSError:
+        alive = False
+    ttl = PROXY_PROBE_ALIVE_TTL_SEC if alive else PROXY_PROBE_DEAD_TTL_SEC
+    with _PROXY_PROBE_LOCK:
+        _PROXY_ALIVE_CACHE[(host.lower(), port)] = (alive, time.monotonic() + ttl)
+    return alive
+
+
 def detect_configured_proxy(
     scheme: str = "https",
     explicit_proxy: Optional[str] = None,
     target_host: str = "",
+    *,
+    verify_alive: bool = False,
+    probe_timeout_sec: float = 0.8,
 ) -> str:
     """Detect active external proxy from `explicit_proxy`, environment variables, or OS/Win32 registry proxy settings."""
+    global _LAST_BYPASSED_GHOST_PROXY
     if explicit_proxy and explicit_proxy.strip():
         return explicit_proxy.strip()
     eff_host = _extract_clean_target_host(target_host)
@@ -295,42 +383,69 @@ def detect_configured_proxy(
         if sc_low == "https"
         else ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "SOCKS_PROXY", "socks_proxy")
     )
+    resolved = ""
     for k in env_order:
         v = (os.environ.get(k) or "").strip()
         if v:
-            return v
-    with contextlib.suppress(Exception):
-        sys_p = get_effective_system_proxies()
-        if sys_p:
-            if eff_host and is_host_proxy_bypassed(eff_host, sys_p):
-                return ""
-            if sc_low == "https":
-                cand = (
-                    sys_p.get("https")
-                    or sys_p.get("all")
-                    or sys_p.get("socks5h")
-                    or sys_p.get("socks5")
-                    or sys_p.get("socks")
-                    or sys_p.get("http")
-                    or ""
-                )
-            else:
-                cand = (
-                    sys_p.get("http")
-                    or sys_p.get("all")
-                    or sys_p.get("socks5h")
-                    or sys_p.get("socks5")
-                    or sys_p.get("socks")
-                    or ""
-                )
-            if cand and str(cand).strip():
-                cs = str(cand).strip()
-                if "://" not in cs:
-                    if cand in (sys_p.get("socks"), sys_p.get("socks5"), sys_p.get("socks5h")):
-                        return f"socks5h://{cs}"
-                    return f"http://{cs}"
-                return cs
-    return ""
+            resolved = v
+            break
+    if not resolved:
+        with contextlib.suppress(Exception):
+            sys_p = get_effective_system_proxies()
+            if sys_p:
+                if eff_host and is_host_proxy_bypassed(eff_host, sys_p):
+                    return ""
+                if sc_low == "https":
+                    cand = (
+                        sys_p.get("https")
+                        or sys_p.get("all")
+                        or sys_p.get("socks5h")
+                        or sys_p.get("socks5")
+                        or sys_p.get("socks")
+                        or sys_p.get("http")
+                        or ""
+                    )
+                else:
+                    cand = (
+                        sys_p.get("http")
+                        or sys_p.get("all")
+                        or sys_p.get("socks5h")
+                        or sys_p.get("socks5")
+                        or sys_p.get("socks")
+                        or ""
+                    )
+                if cand and str(cand).strip():
+                    cs = str(cand).strip()
+                    if "://" not in cs:
+                        if cand in (sys_p.get("socks"), sys_p.get("socks5"), sys_p.get("socks5h")):
+                            resolved = f"socks5h://{cs}"
+                        else:
+                            resolved = f"http://{cs}"
+                    else:
+                        resolved = cs
+    if resolved and verify_alive and is_loopback_proxy_url(resolved):
+        if not probe_proxy_tcp_alive(resolved, timeout_sec=probe_timeout_sec):
+            with _PROXY_PROBE_LOCK:
+                _LAST_BYPASSED_GHOST_PROXY = resolved
+            return ""
+    return resolved
+
+
+def detect_live_proxy(
+    scheme: str = "https",
+    explicit_proxy: Optional[str] = None,
+    target_host: str = "",
+    *,
+    probe_timeout_sec: float = 0.8,
+) -> str:
+    """Convenience wrapper around `detect_configured_proxy(..., verify_alive=True)` bypassing dead ghost loopback proxies."""
+    return detect_configured_proxy(
+        scheme,
+        explicit_proxy=explicit_proxy,
+        target_host=target_host,
+        verify_alive=True,
+        probe_timeout_sec=probe_timeout_sec,
+    )
 
 
 def _default_dns_resolve(host: str, port: int) -> List[str]:
@@ -1127,14 +1242,180 @@ def _xor_mask_bytes(payload: bytes, mask_key: bytes) -> bytes:
     return (int.from_bytes(payload, "big") ^ int.from_bytes(rep, "big")).to_bytes(n, "big")
 
 
+VIRTUAL_ADAPTER_KEYWORDS: Tuple[str, ...] = (
+    "wintun",
+    "sing-box",
+    "clash",
+    "mihomo",
+    "flclash",
+    "verge",
+    "v2ray",
+    "xray",
+    "wireguard",
+    "vethernet",
+    "wsl",
+    "hyper-v",
+    "docker",
+    "podman",
+    "vmware",
+    "vmnet",
+    "virtualbox",
+    "vboxnet",
+    "npcap",
+    "loopback",
+    "teredo",
+    "isatap",
+    "bluetooth",
+    "tap-windows",
+    "utun",
+    "tun0",
+    "tun1",
+)
+OVERLAY_MESH_KEYWORDS: Tuple[str, ...] = ("tailscale", "zerotier")
+PHYSICAL_ADAPTER_KEYWORDS: Tuple[str, ...] = ("wi-fi", "wifi", "wlan", "wireless", "ethernet", "以太网", "无线", "en0", "en1", "eth0")
+_CGNAT_OVERLAY_NET = ipaddress.ip_network("100.64.0.0/10")
+
+
+def score_lan_interface_candidate(adapter_name: str, ip_str: str) -> Optional[Dict[str, Any]]:
+    """Score a local IPv4 candidate; returns `None` for Fake-IP (`198.18/15`), loopback, link-local, or virtual TUN/bridges."""
+    raw_ip = (ip_str or "").strip().split("%", 1)[0]
+    if not raw_ip:
+        return None
+    try:
+        ip_obj = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return None
+    if not isinstance(ip_obj, ipaddress.IPv4Address):
+        return None
+    if ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_unspecified:
+        return None
+    if is_fake_ip_address(ip_obj):
+        return None
+    name_clean = (adapter_name or "").strip()
+    name_low = name_clean.lower()
+    is_overlay = bool(ip_obj in _CGNAT_OVERLAY_NET or any(k in name_low for k in OVERLAY_MESH_KEYWORDS))
+    if not is_overlay and any(k in name_low for k in VIRTUAL_ADAPTER_KEYWORDS):
+        return None
+    if is_overlay:
+        return {"ip": raw_ip, "adapter": name_clean, "kind": "overlay", "score": 40}
+    if not ip_obj.is_private:
+        return None
+    is_phys = any(k in name_low for k in PHYSICAL_ADAPTER_KEYWORDS)
+    base_score = 100 if is_phys else 80
+    if raw_ip.startswith("192.168."):
+        base_score += 5
+    elif raw_ip.startswith("10."):
+        base_score += 3
+    return {"ip": raw_ip, "adapter": name_clean, "kind": "lan", "score": base_score}
+
+
+def parse_ranked_lan_ips_from_text(raw_output: str, *, platform_hint: str = sys.platform) -> List[Dict[str, Any]]:
+    """Parse `ipconfig` (Win32) or `ip -o -4 addr` / `ifconfig` (POSIX) output into scored physical LAN candidates."""
+    candidates: Dict[str, Dict[str, Any]] = {}
+    if platform_hint == "win32":
+        cur_adapter = ""
+        hdr_re = re.compile(r"^([^\r\n:]+?):\s*$")
+        ipv4_re = re.compile(r"(?:IPv4[^:\r\n]*|IP Address[^:\r\n]*):\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})")
+        for ln in (raw_output or "").splitlines():
+            if not ln.strip():
+                continue
+            if not ln.startswith((" ", "\t")):
+                m_h = hdr_re.match(ln.strip())
+                if m_h:
+                    cur_adapter = m_h.group(1).strip()
+                continue
+            m_ip = ipv4_re.search(ln)
+            if m_ip:
+                scored = score_lan_interface_candidate(cur_adapter, m_ip.group(1))
+                if scored is not None:
+                    prev = candidates.get(scored["ip"])
+                    if prev is None or int(scored["score"]) > int(prev["score"]):
+                        candidates[scored["ip"]] = scored
+    else:
+        ip_o_re = re.compile(r"^\d+:\s+([^\s:@]+)(?:@\S+)?\s+inet\s+([0-9]{1,3}(?:\.[0-9]{1,3}){3})/\d+")
+        cur_if = ""
+        ifc_hdr_re = re.compile(r"^([A-Za-z0-9_.-]+):?\s+(?:flags=|Link encap)")
+        ifc_inet_re = re.compile(r"\binet\s+(?:addr:)?([0-9]{1,3}(?:\.[0-9]{1,3}){3})\b")
+        for ln in (raw_output or "").splitlines():
+            m_o = ip_o_re.match(ln.strip())
+            if m_o:
+                scored = score_lan_interface_candidate(m_o.group(1), m_o.group(2))
+                if scored is not None:
+                    candidates[scored["ip"]] = scored
+                continue
+            m_ih = ifc_hdr_re.match(ln)
+            if m_ih:
+                cur_if = m_ih.group(1)
+            m_in = ifc_inet_re.search(ln)
+            if m_in:
+                scored = score_lan_interface_candidate(cur_if, m_in.group(1))
+                if scored is not None:
+                    candidates[scored["ip"]] = scored
+    return sorted(candidates.values(), key=lambda d: (-int(d["score"]), str(d["ip"])))
+
+
+def list_ranked_lan_ips() -> List[Dict[str, Any]]:
+    """Enumerate and rank real physical LAN / overlay IPv4 addresses, filtering out Clash TUN (`198.18/15`), WSL, and Docker."""
+    win_flags = 0x08000000 if sys.platform == "win32" else 0
+    cmds: List[List[str]] = (
+        [["ipconfig"]]
+        if sys.platform == "win32"
+        else [["ip", "-o", "-4", "addr", "show"], ["ifconfig"]]
+    )
+    for cmd in cmds:
+        try:
+            r = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=1.5,
+                creationflags=win_flags,
+            )
+            if r.returncode == 0 and r.stdout:
+                txt = r.stdout.decode("utf-8", errors="ignore")
+                if sys.platform == "win32" and "IPv4" not in txt:
+                    txt = r.stdout.decode("mbcs", errors="ignore")
+                ranked = parse_ranked_lan_ips_from_text(txt, platform_hint=sys.platform)
+                if ranked:
+                    return ranked
+        except (OSError, subprocess.SubprocessError):
+            continue
+    fallback: Dict[str, Dict[str, Any]] = {}
+    with contextlib.suppress(OSError):
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip_s = str(info[4][0])
+            scored = score_lan_interface_candidate("", ip_s)
+            if scored is not None:
+                fallback[ip_s] = scored
+    return sorted(fallback.values(), key=lambda d: (-int(d["score"]), str(d["ip"])))
+
+
 def probe_outbound_local_ip(probe_target: Tuple[str, int] = ("8.8.8.8", 53)) -> str:
-    """Zero-packet routing table source-IP probe via UDP `connect()` + `getsockname()[0]`."""
+    """Zero-packet routing table source-IP probe with automatic physical-LAN fallback when TUN (`198.18/15`) hijacks default route."""
+    routed_ip = ""
     try:
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
             s.connect(probe_target)
-            return str(s.getsockname()[0] or "")
+            routed_ip = str(s.getsockname()[0] or "")
     except OSError:
-        return ""
+        routed_ip = ""
+    if routed_ip:
+        try:
+            ip_obj = ipaddress.ip_address(routed_ip)
+            if not (ip_obj.is_loopback or ip_obj.is_link_local or is_fake_ip_address(ip_obj)):
+                ranked = list_ranked_lan_ips()
+                if not ranked or any(item["ip"] == routed_ip for item in ranked):
+                    return routed_ip
+                top_lan = next((item["ip"] for item in ranked if item["kind"] == "lan"), "")
+                if top_lan:
+                    return str(top_lan)
+                return routed_ip
+        except ValueError:
+            pass
+    ranked_fb = list_ranked_lan_ips()
+    if ranked_fb:
+        return str(ranked_fb[0]["ip"])
+    return routed_ip
 
 
 class _NoRedirectProbeHandler(urllib.request.HTTPRedirectHandler):
