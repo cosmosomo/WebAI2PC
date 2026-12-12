@@ -779,7 +779,7 @@ def _find_same_volume_project_undo_dir(
     containing_ws.sort(key=lambda p: len(p.parts), reverse=True)
     boundary_ws = containing_ws[0] if containing_ws else None
 
-    anchor = tp if tp.is_dir() else tp.parent
+    anchor = tp.parent if tp.parent != tp else tp
     if eff_scoped and boundary_ws is None:
         same_vol_ws = [ws for ws in ws_roots if _same_volume_st_dev(tp, ws)]
         if same_vol_ws:
@@ -827,10 +827,10 @@ def _infer_workspace_anchor(
             matching.sort(key=lambda p: len(p.parts), reverse=True)
             return matching[0]
         if eff_scoped:
-            return (tp if tp.is_dir() else tp.parent).resolve()
+            return (tp.parent if tp.parent != tp else tp).resolve()
 
     if tp is not None:
-        anchor = tp if tp.is_dir() else tp.parent
+        anchor = tp.parent if tp.parent != tp else tp
         if eff_scoped:
             return anchor.resolve()
         stop_dirs: set[str] = set()
@@ -855,16 +855,28 @@ def _infer_workspace_anchor(
     return Path.cwd().resolve()
 
 
-def _resolve_cross_volume_hidden_subdir(tp: Path, subdir_name: str) -> Optional[Path]:
+def _resolve_cross_volume_hidden_subdir(
+    tp: Path,
+    subdir_name: str,
+    *,
+    forbid_under_dir: Optional[Path] = None,
+) -> Optional[Path]:
     """Locate a same-volume hidden directory outside any user Git repository for staging or trash."""
+    def _is_forbidden(cand_p: Path) -> bool:
+        if forbid_under_dir is None:
+            return False
+        rc = cand_p.resolve()
+        return rc == forbid_under_dir or _is_under_dir(rc, forbid_under_dir)
+
     with contextlib.suppress(Exception):
         tmp_root = Path(tempfile.gettempdir()).resolve()
         if _same_volume_st_dev(tmp_root, tp) and not _has_git_ancestor(tmp_root):
             state_tmp = tmp_root / ".cosmos_mcp_state"
             cand = state_tmp / subdir_name
-            cand.mkdir(parents=True, exist_ok=True)
-            _hide_windows_dir(state_tmp)
-            return cand.resolve()
+            if not _is_forbidden(cand):
+                cand.mkdir(parents=True, exist_ok=True)
+                _hide_windows_dir(state_tmp)
+                return cand.resolve()
 
     resolved_tp = tp.resolve()
     vol_anchor = Path(resolved_tp.anchor) if resolved_tp.anchor else None
@@ -872,11 +884,16 @@ def _resolve_cross_volume_hidden_subdir(tp: Path, subdir_name: str) -> Optional[
         with contextlib.suppress(OSError):
             state_vol = vol_anchor / ".cosmos_mcp_state"
             cand_v = state_vol / subdir_name
-            cand_v.mkdir(parents=True, exist_ok=True)
-            _hide_windows_dir(state_vol)
-            return cand_v.resolve()
+            if not _is_forbidden(cand_v):
+                cand_v.mkdir(parents=True, exist_ok=True)
+                _hide_windows_dir(state_vol)
+                return cand_v.resolve()
 
-    for anc in reversed(resolved_tp.parents):
+    cand_ancestors = list(reversed(resolved_tp.parents))
+    if resolved_tp.is_dir() and (forbid_under_dir is None or (resolved_tp != forbid_under_dir and not _is_under_dir(resolved_tp, forbid_under_dir))):
+        cand_ancestors.append(resolved_tp)
+
+    for anc in cand_ancestors:
         if len(anc.parts) <= 1:
             continue
         if not _same_volume_st_dev(anc, resolved_tp) or _has_git_ancestor(anc):
@@ -884,6 +901,8 @@ def _resolve_cross_volume_hidden_subdir(tp: Path, subdir_name: str) -> Optional[
         with contextlib.suppress(OSError):
             state_anc = anc / ".cosmos_mcp_state"
             cand_a = state_anc / subdir_name
+            if _is_forbidden(cand_a):
+                continue
             cand_a.mkdir(parents=True, exist_ok=True)
             _hide_windows_dir(state_anc)
             return cand_a.resolve()
@@ -922,6 +941,7 @@ def resolve_trash_storage_dir(
     state_root: Optional[Union[str, Path]] = None,
     guard: Optional[Any] = None,
     undo_dir: Optional[Union[str, Path]] = None,
+    forbid_under_dir: Optional[Path] = None,
 ) -> Path:
     """
     Resolve trash payload directory:
@@ -929,9 +949,16 @@ def resolve_trash_storage_dir(
     - `<state_root>/trash` when on the same volume as `state_root`.
     - Target-volume system temp or hidden `.cosmos_mcp_state/trash` outside any Git repository when cross-volume.
     """
+    def _assert_not_inside_target(cand_d: Path) -> None:
+        if forbid_under_dir is not None and (cand_d == forbid_under_dir or _is_under_dir(cand_d, forbid_under_dir)):
+            raise ValueError(
+                f"Refusing to place `.undo_history` / `trash` (`{cand_d}`) inside target directory being trashed (`{forbid_under_dir}`)."
+            )
+
     tp = Path(target_p).expanduser().resolve()
     if undo_dir is not None and str(undo_dir).strip():
         d = (Path(undo_dir).expanduser().resolve() / "trash").resolve()
+        _assert_not_inside_target(d)
         d.mkdir(parents=True, exist_ok=True)
         with _UNDO_LOCK:
             _KNOWN_MANAGED_TRASH_DIRS.add(os.path.normcase(str(d)))
@@ -940,6 +967,7 @@ def resolve_trash_storage_dir(
     exp_env = _configured_explicit_undo_dir()
     if exp_env is not None:
         d = (exp_env / "trash").resolve()
+        _assert_not_inside_target(d)
         d.mkdir(parents=True, exist_ok=True)
         with _UNDO_LOCK:
             _KNOWN_MANAGED_TRASH_DIRS.add(os.path.normcase(str(d)))
@@ -948,18 +976,21 @@ def resolve_trash_storage_dir(
     sr = _effective_state_root(state_root=state_root, guard=guard)
     if _same_volume_st_dev(sr, tp):
         d = (sr / "trash").resolve()
+        _assert_not_inside_target(d)
         d.mkdir(parents=True, exist_ok=True)
         with _UNDO_LOCK:
             _KNOWN_MANAGED_TRASH_DIRS.add(os.path.normcase(str(d)))
         return d
 
-    cross_d = _resolve_cross_volume_hidden_subdir(tp, "trash")
+    cross_d = _resolve_cross_volume_hidden_subdir(tp, "trash", forbid_under_dir=forbid_under_dir)
     if cross_d is not None:
+        _assert_not_inside_target(cross_d)
         with _UNDO_LOCK:
             _KNOWN_MANAGED_TRASH_DIRS.add(os.path.normcase(str(cross_d)))
         return cross_d
 
     fallback_d = (sr / "trash").resolve()
+    _assert_not_inside_target(fallback_d)
     fallback_d.mkdir(parents=True, exist_ok=True)
     with _UNDO_LOCK:
         _KNOWN_MANAGED_TRASH_DIRS.add(os.path.normcase(str(fallback_d)))
@@ -2013,7 +2044,7 @@ def safe_trash_file(
 
             try:
                 undo_base = resolve_undo_dir(
-                    parent_resolved,
+                    parent_resolved / f".__cosmos_trash_anchor_{link_p.name}",
                     workspace_root=workspace_root,
                     workspace_roots=workspace_roots,
                     undo_dir=undo_dir,
@@ -2124,25 +2155,67 @@ def safe_trash_file(
                 return {"ok": False, "path": str(link_p), "error": f"{type(exc).__name__}: {exc}"}
 
     p = raw_p.resolve()
+    if p.parent == p:
+        return {
+            "ok": False,
+            "path": str(p),
+            "error": f"Refusing to trash filesystem root directory: {p}",
+        }
 
     with get_file_lock(p), _UNDO_LOCK:
         if not p.exists() and not p.is_symlink():
             return {"ok": False, "path": str(p), "error": f"Path not found: {p}"}
+        is_dir_target = p.is_dir()
         if p.is_file():
             ext_lock = check_office_or_os_file_lock(p, for_write=True)
             if ext_lock is not None:
                 return ext_lock
         try:
+            vol_anchor = p.parent if is_dir_target else p
+            resolve_anchor = (p.parent / f".__cosmos_trash_anchor_{p.name}") if is_dir_target else p
+            raw_ws_roots = _resolve_allowed_roots(workspace_root=workspace_root, workspace_roots=workspace_roots)
+            if is_dir_target and raw_ws_roots:
+                eff_ws_roots = [w for w in raw_ws_roots if w != p and not _is_under_dir(w, p)]
+                eff_ws_root_arg: Optional[Union[str, Path]] = None
+                eff_ws_roots_arg: Optional[Sequence[Union[str, Path]]] = eff_ws_roots if eff_ws_roots else None
+            else:
+                eff_ws_root_arg = workspace_root
+                eff_ws_roots_arg = workspace_roots
+
             undo_base = resolve_undo_dir(
-                p,
-                workspace_root=workspace_root,
-                workspace_roots=workspace_roots,
+                resolve_anchor,
+                workspace_root=eff_ws_root_arg,
+                workspace_roots=eff_ws_roots_arg,
                 undo_dir=undo_dir,
                 state_root=state_root,
                 guard=guard,
             )
+            if is_dir_target and (undo_base == p or _is_under_dir(undo_base, p)):
+                return {
+                    "ok": False,
+                    "path": str(p),
+                    "error": (
+                        f"Refusing to place `.undo_history` (`{undo_base}`) "
+                        f"inside target directory being trashed (`{p}`)."
+                    ),
+                }
+            trash_dir = resolve_trash_storage_dir(
+                vol_anchor,
+                state_root=state_root,
+                guard=guard,
+                undo_dir=undo_dir,
+                forbid_under_dir=(p if is_dir_target else None),
+            )
+            if is_dir_target and (trash_dir == p or _is_under_dir(trash_dir, p)):
+                return {
+                    "ok": False,
+                    "path": str(p),
+                    "error": (
+                        f"Refusing to place `trash` (`{trash_dir}`) "
+                        f"inside target directory being trashed (`{p}`)."
+                    ),
+                }
             _ensure_undo_dir(undo_base)
-            trash_dir = resolve_trash_storage_dir(p, state_root=state_root, guard=guard, undo_dir=undo_dir)
             trash_idx = undo_base / "trash_index.json"
             trash_dir.mkdir(parents=True, exist_ok=True)
 
