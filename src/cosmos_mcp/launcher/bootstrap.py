@@ -811,9 +811,12 @@ def sync_portable_app_src(
     """Sync uninstalled `src/cosmos_mcp` (and `host_skills`) into `<state_root>/app_src` with anti-downgrade guard."""
     st_root = Path(state_root).expanduser().resolve()
     direct_src = resolve_direct_repo_src(st_root)
-    if direct_src is not None:
-        return direct_src
     app_src = (st_root / "app_src").resolve()
+    if direct_src is not None:
+        if not force_overwrite:
+            return direct_src
+        if source_src_dir is None:
+            source_src_dir = direct_src
     src_dir = (Path(source_src_dir).expanduser().resolve() if source_src_dir is not None else find_repo_src_dir())
 
     if src_dir is None:
@@ -846,8 +849,11 @@ def sync_portable_app_src(
                 break
         for tut_cand in (src_dir.parent / "assets" / "tutorials", src_dir / "assets" / "tutorials"):
             if tut_cand.is_dir() and not (app_src / "assets" / "tutorials").is_dir():
-                _sync_clean_dir_tree(tut_cand, app_src / "assets" / "tutorials", undo_dir=st_root / ".undo_history")
+                _sync_clean_dir_tree(tut_cand, app_src / "assets" / "tutorials", undo_dir=st_root / "state" / ".app_src_sync_history")
                 break
+
+    def _ret_target() -> Path:
+        return direct_src if direct_src is not None else app_src
 
     if has_self_update_lock and not force_overwrite:
         src_ver_str = read_package_init_version(pkg_src / "__init__.py")
@@ -858,7 +864,7 @@ def sync_portable_app_src(
         src_ver = parse_semver_tuple(src_ver_str)
         dst_ver = parse_semver_tuple(dst_ver_str)
         if src_ver < dst_ver:
-            return app_src
+            return _ret_target()
         if src_ver == dst_ver:
             src_hash = compute_source_tree_hash(pkg_src)
             upd_hash = (
@@ -868,7 +874,7 @@ def sync_portable_app_src(
             if src_hash == upd_hash:
                 if not (app_src / "pyproject.toml").is_file():
                     _sync_pyproject_file()
-                return app_src
+                return _ret_target()
             prev_hashes: set[str] = set()
             prev_single = str(existing_meta.get("previous_source_tree_hash") or "").strip()
             if prev_single:
@@ -882,7 +888,7 @@ def sync_portable_app_src(
             if src_hash in prev_hashes or not is_git_worktree:
                 if not (app_src / "pyproject.toml").is_file():
                     _sync_pyproject_file()
-                return app_src
+                return _ret_target()
             try:
                 upd_ts = float(existing_meta.get("self_updated_at") or 0.0)
             except (TypeError, ValueError):
@@ -890,9 +896,9 @@ def sync_portable_app_src(
             if upd_ts > 0.0 and _max_source_tree_mtime(pkg_src) <= upd_ts:
                 if not (app_src / "pyproject.toml").is_file():
                     _sync_pyproject_file()
-                return app_src
+                return _ret_target()
 
-    undo_dir = st_root / ".undo_history"
+    undo_dir = st_root / "state" / ".app_src_sync_history"
     app_src.mkdir(parents=True, exist_ok=True)
     _sync_clean_dir_tree(pkg_src, app_src / "cosmos_mcp", undo_dir=undo_dir)
 
@@ -933,7 +939,8 @@ def sync_portable_app_src(
 
     emb_src = src_dir.parent / "python-embed"
     if (
-        emb_src.is_dir()
+        direct_src is None
+        and emb_src.is_dir()
         and ((emb_src / "python.exe").is_file() or (emb_src / "bin" / "python3").is_file())
         and (not os.environ.get("PYTEST_CURRENT_TEST") or os.environ.get("COSMOS_TEST_SYNC_EMBED") == "1")
     ):
@@ -944,7 +951,7 @@ def sync_portable_app_src(
         sp_emb.mkdir(parents=True, exist_ok=True)
         atomic_write_text(sp_emb / "cosmos_mcp_src.pth", str(app_src) + "\n")
 
-    return app_src
+    return _ret_target()
 
 
 def resolve_persisted_src_dir(state_root: Optional[Path] = None) -> Optional[Path]:

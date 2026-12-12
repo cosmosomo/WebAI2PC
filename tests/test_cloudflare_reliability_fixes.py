@@ -498,6 +498,7 @@ def test_fix3_workers_supervisor_tightened_timeouts_and_no_bare_fallback_on_work
             pass
 
     monkeypatch.setattr(cf_workers_gateway, "_detect_system_proxy", lambda *_a, **_k: "http://127.0.0.1:7897")
+    monkeypatch.setattr(cf_workers_gateway, "probe_proxy_tcp_alive", lambda *_a, **_k: True)
     monkeypatch.setattr(cf_workers_gateway, "_create_threadsafe_ws_client", lambda *_a, **_k: _StubWsFailThenVerify())
 
     with pytest.raises(ConnectionRefusedError):

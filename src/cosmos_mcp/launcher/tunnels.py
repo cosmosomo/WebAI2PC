@@ -40,6 +40,7 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 from urllib.error import HTTPError, URLError
 from urllib.parse import unquote, urlencode, urlsplit
 import urllib.request
+import weakref
 
 from cosmos_mcp.core.config import (
     GATEWAY_IDS,
@@ -55,7 +56,7 @@ from cosmos_mcp.core.crypto_box import (
     VPS_NODE_SECRET_SLOT,
     shred_file_securely,
 )
-from cosmos_mcp.core.fs_tx import atomic_write_json, safe_trash_file
+from cosmos_mcp.core.fs_tx import atomic_write_json, get_file_lock, safe_trash_file
 from cosmos_mcp.core.net_power import (
     build_proxy_opener,
     detect_configured_proxy,
@@ -778,67 +779,93 @@ def hot_refresh_public_url(
         raise ValueError(f"Invalid public tunnel URL: {new_public_url!r}")
 
     cfg_path = _service_cfg_path(st_root, prefix)
-    cfg_doc: Dict[str, Any] = {}
-    if cfg_path.is_file():
-        try:
-            loaded = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
-            if isinstance(loaded, dict):
-                cfg_doc = loaded
-        except Exception:
-            cfg_doc = {}
-
     explicit_gw = (gateway_id or "").strip().lower()
-    gws, sel_gw = normalize_gateways_config(cfg_doc)
-    eff_gw = (
-        explicit_gw
-        if explicit_gw in GATEWAY_IDS
-        else (mode_to_gateway_slot(tunnel_mode)[0] if tunnel_mode else "")
-    )
-    if eff_gw in GATEWAY_IDS:
-        slot_obj = dict(gws.get(eff_gw) or {"enabled": True, "submode": eff_gw, "public_url": ""})
-        slot_obj["public_url"] = clean_url
-        if tunnel_mode:
-            mapped_slot, mapped_sub = mode_to_gateway_slot(tunnel_mode)
-            if mapped_slot == eff_gw and mapped_sub:
-                slot_obj["submode"] = mapped_sub
-        gws[eff_gw] = slot_obj
-        cfg_doc["gateways"] = gws
-        pinned_urls = collect_pinned_gateway_urls(gws, cfg_doc)
-        if is_pinned_gateway_url(clean_url) and clean_url not in pinned_urls:
-            pinned_urls.append(clean_url)
-        cfg_doc["pinned_gateway_urls"] = pinned_urls
+    cfg_doc: Dict[str, Any] = {}
+    eff_gw = ""
+    should_sync_top = True
 
-    old_url = str(cfg_doc.get("public_base") or cfg_doc.get("public_base_url") or "").strip().rstrip("/")
-    top_empty = (not old_url) or old_url.startswith(("http://127.", "http://localhost", "http://[::1]"))
-    if explicit_gw in GATEWAY_IDS:
-        should_sync_top = (explicit_gw == sel_gw) or top_empty
-    else:
-        should_sync_top = True
+    with get_file_lock(cfg_path):
+        for _cas_attempt in range(3):
+            raw_before = b""
+            cfg_doc = {}
+            if cfg_path.is_file():
+                try:
+                    raw_before = cfg_path.read_bytes()
+                    loaded = json.loads(raw_before.decode("utf-8-sig"))
+                    if isinstance(loaded, dict):
+                        cfg_doc = loaded
+                except Exception:
+                    cfg_doc = {}
 
-    cfg_doc.setdefault("host", "127.0.0.1")
-    cfg_doc.setdefault("port", int(port))
-    if should_sync_top:
-        prev_list: List[str] = [
-            str(u).strip().rstrip("/")
-            for u in (cfg_doc.get("previous_public_bases") or [])
-            if str(u).strip()
-        ]
-        if old_url and old_url != clean_url and old_url not in prev_list:
-            prev_list.append(old_url)
-        prev_list = [u for u in prev_list if u != clean_url][-8:]
-        cfg_doc["public_base"] = clean_url
-        cfg_doc["public_base_url"] = clean_url
-        if tunnel_mode:
-            eff_tm_norm = tunnel_mode.strip().lower()
-            cfg_doc["tunnel_mode"] = eff_tm_norm
-            cfg_doc["_gateways_mirrored_mode"] = eff_tm_norm
-        cfg_doc["previous_public_bases"] = prev_list
-    cfg_doc["policy_updated_at"] = round(time.time(), 6)
-    atomic_write_json(cfg_path, cfg_doc)
-    state_svc_path = st_root / "state" / cfg_path.name
-    if state_svc_path.is_file():
-        with contextlib.suppress(Exception):
-            atomic_write_json(state_svc_path, cfg_doc)
+            orig_doc_snapshot = json.dumps(cfg_doc, sort_keys=True, ensure_ascii=False) if cfg_doc else ""
+            had_explicit_gateways = isinstance(cfg_doc.get("gateways"), dict)
+            gws, sel_gw = normalize_gateways_config(dict(cfg_doc))
+            eff_gw = (
+                explicit_gw
+                if explicit_gw in GATEWAY_IDS
+                else (mode_to_gateway_slot(tunnel_mode)[0] if tunnel_mode else "")
+            )
+            slot_still_enabled = True
+            if eff_gw in GATEWAY_IDS:
+                slot_obj = dict(gws.get(eff_gw) or {"enabled": True, "submode": eff_gw, "public_url": ""})
+                slot_still_enabled = bool(slot_obj.get("enabled", True))
+                slot_obj["public_url"] = clean_url
+                if tunnel_mode and slot_still_enabled:
+                    mapped_slot, mapped_sub = mode_to_gateway_slot(tunnel_mode)
+                    if mapped_slot == eff_gw and mapped_sub:
+                        slot_obj["submode"] = mapped_sub
+                gws[eff_gw] = slot_obj
+                if had_explicit_gateways or slot_still_enabled:
+                    cfg_doc["gateways"] = gws
+                pinned_urls = collect_pinned_gateway_urls(gws, cfg_doc)
+                if is_pinned_gateway_url(clean_url) and clean_url not in pinned_urls:
+                    pinned_urls.append(clean_url)
+                cfg_doc["pinned_gateway_urls"] = pinned_urls
+
+            old_url = str(cfg_doc.get("public_base") or cfg_doc.get("public_base_url") or "").strip().rstrip("/")
+            top_empty = (not old_url) or old_url.startswith(("http://127.", "http://localhost", "http://[::1]"))
+            if explicit_gw in GATEWAY_IDS:
+                should_sync_top = slot_still_enabled and ((explicit_gw == sel_gw) or top_empty)
+            else:
+                should_sync_top = True
+
+            cfg_doc.setdefault("host", "127.0.0.1")
+            cfg_doc.setdefault("port", int(port))
+            if should_sync_top:
+                prev_list: List[str] = [
+                    str(u).strip().rstrip("/")
+                    for u in (cfg_doc.get("previous_public_bases") or [])
+                    if str(u).strip()
+                ]
+                if old_url and old_url != clean_url and old_url not in prev_list:
+                    prev_list.append(old_url)
+                prev_list = [u for u in prev_list if u != clean_url][-8:]
+                cfg_doc["public_base"] = clean_url
+                cfg_doc["public_base_url"] = clean_url
+                if tunnel_mode:
+                    eff_tm_norm = tunnel_mode.strip().lower()
+                    cfg_doc["tunnel_mode"] = eff_tm_norm
+                    cfg_doc["_gateways_mirrored_mode"] = eff_tm_norm
+                cfg_doc["previous_public_bases"] = prev_list
+
+            # Short-circuit disk write if effective config content is unchanged (avoids clobbering concurrent writers)
+            if orig_doc_snapshot and json.dumps(cfg_doc, sort_keys=True, ensure_ascii=False) == orig_doc_snapshot:
+                break
+
+            raw_now = cfg_path.read_bytes() if cfg_path.is_file() else b""
+            if raw_now != raw_before and _cas_attempt < 2:
+                continue
+
+            prev_pol_ts = 0.0
+            with contextlib.suppress(TypeError, ValueError):
+                prev_pol_ts = float(cfg_doc.get("policy_updated_at") or 0.0)
+            cfg_doc["policy_updated_at"] = max(prev_pol_ts, round(time.time(), 6))
+            atomic_write_json(cfg_path, cfg_doc)
+            state_svc_path = st_root / "state" / cfg_path.name
+            if state_svc_path.is_file():
+                with contextlib.suppress(Exception):
+                    atomic_write_json(state_svc_path, cfg_doc)
+            break
 
     daemon_path = _daemon_status_path(st_root, prefix)
     if daemon_path.is_file():
@@ -1697,60 +1724,138 @@ class _LocalTunnelIngressShim:
         self.max_concurrent_conns = max(1, int(max_concurrent_conns if max_concurrent_conns is not None else self.MAX_CONCURRENT_CONNS))
         self.header_timeout_sec = max(0.05, float(header_timeout_sec if header_timeout_sec is not None else self.HEADER_READ_TIMEOUT_SEC))
         self._conn_sem = threading.BoundedSemaphore(self.max_concurrent_conns)
+        self._lock = threading.Lock()
         self._srv_sock: Optional[socket.socket] = None
         self._stop_ev = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self.listen_port: int = 0
         self.rejected_over_limit: int = 0
 
+    @property
+    def is_listening(self) -> bool:
+        srv = self._srv_sock
+        if srv is None or self.listen_port <= 0 or self._stop_ev.is_set():
+            return False
+        try:
+            return srv.fileno() >= 0
+        except OSError:
+            return False
+
     def start(self) -> int:
-        if self._srv_sock is not None and self.listen_port > 0:
+        with self._lock:
+            if self._srv_sock is not None and self.listen_port > 0 and not self._stop_ev.is_set():
+                try:
+                    if self._srv_sock.fileno() >= 0:
+                        return self.listen_port
+                except OSError:
+                    pass
+            stale_srv = self._srv_sock
+            self._srv_sock = None
+            self.listen_port = 0
+            if stale_srv is not None:
+                with contextlib.suppress(OSError):
+                    stale_srv.close()
+            self._stop_ev.clear()
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            try:
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", 0))
+                srv.listen(min(128, max(64, self.max_concurrent_conns)))
+                srv.settimeout(0.5)
+                port = int(srv.getsockname()[1])
+                th = threading.Thread(
+                    target=self._run_accept_loop,
+                    args=(weakref.ref(self), srv, self._stop_ev),
+                    name="cosmos-tunnel-shim",
+                    daemon=True,
+                )
+                self._srv_sock = srv
+                self.listen_port = port
+                self._thread = th
+                th.start()
+            except BaseException:
+                self._srv_sock = None
+                self.listen_port = 0
+                self._thread = None
+                with contextlib.suppress(OSError):
+                    srv.close()
+                raise
             return self.listen_port
-        self._stop_ev.clear()
-        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        srv.bind(("127.0.0.1", 0))
-        srv.listen(min(128, max(64, self.max_concurrent_conns)))
-        srv.settimeout(0.5)
-        self._srv_sock = srv
-        self.listen_port = int(srv.getsockname()[1])
-        th = threading.Thread(target=self._accept_loop, name="cosmos-tunnel-shim", daemon=True)
-        th.start()
-        self._thread = th
-        return self.listen_port
 
     def stop(self) -> None:
-        self._stop_ev.set()
-        srv = self._srv_sock
-        self._srv_sock = None
-        self.listen_port = 0
+        with self._lock:
+            self._stop_ev.set()
+            srv = self._srv_sock
+            port = self.listen_port
+            self._srv_sock = None
+            self.listen_port = 0
+            th = self._thread
+            self._thread = None
         if srv is not None:
             with contextlib.suppress(OSError):
+                srv.shutdown(socket.SHUT_RDWR)
+            if th is not None and th.is_alive() and port > 0 and threading.current_thread() is not th:
+                with contextlib.suppress(OSError):
+                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as wake_s:
+                        wake_s.settimeout(0.05)
+                        wake_s.connect_ex(("127.0.0.1", int(port)))
+            with contextlib.suppress(OSError):
                 srv.close()
+        if th is not None and th.is_alive() and threading.current_thread() is not th:
+            th.join(timeout=0.6)
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self.stop()
 
     def _accept_loop(self) -> None:
-        while not self._stop_ev.is_set():
-            srv = self._srv_sock
-            if srv is None:
-                break
+        srv = self._srv_sock
+        if srv is not None:
+            self._run_accept_loop(weakref.ref(self), srv, self._stop_ev)
+
+    @staticmethod
+    def _run_accept_loop(
+        weak_self: "weakref.ReferenceType[_LocalTunnelIngressShim]",
+        srv: socket.socket,
+        stop_ev: threading.Event,
+    ) -> None:
+        while not stop_ev.is_set():
             try:
+                if srv.fileno() < 0:
+                    break
                 cli, _ = srv.accept()
             except socket.timeout:
+                if weak_self() is None:
+                    with contextlib.suppress(OSError):
+                        srv.close()
+                    break
                 continue
             except OSError:
                 break
-            if not self._conn_sem.acquire(blocking=False):
-                self.rejected_over_limit += 1
+            self_obj = weak_self()
+            if self_obj is None or self_obj._srv_sock is not srv or stop_ev.is_set():
                 with contextlib.suppress(OSError):
                     cli.close()
+                if self_obj is None:
+                    with contextlib.suppress(OSError):
+                        srv.close()
+                self_obj = None
+                break
+            if not self_obj._conn_sem.acquire(blocking=False):
+                self_obj.rejected_over_limit += 1
+                with contextlib.suppress(OSError):
+                    cli.close()
+                self_obj = None
                 continue
             try:
-                threading.Thread(target=self._handle_conn, args=(cli,), daemon=True).start()
+                threading.Thread(target=self_obj._handle_conn, args=(cli,), daemon=True).start()
             except Exception:
                 with contextlib.suppress(ValueError):
-                    self._conn_sem.release()
+                    self_obj._conn_sem.release()
                 with contextlib.suppress(OSError):
                     cli.close()
+            finally:
+                self_obj = None
 
     @staticmethod
     def _is_blocked_admin_target(raw_target: str) -> bool:
@@ -1992,13 +2097,32 @@ class SrvUsSshTunnelSupervisor:
 
     def _effective_forward_port(self) -> int:
         if self._popen_factory is subprocess.Popen:
-            if self._ingress_shim is None:
-                self._ingress_shim = _LocalTunnelIngressShim(
+            stale_shim: Optional[_LocalTunnelIngressShim] = None
+            with self._lock:
+                if self._stop_event.is_set():
+                    return int(self.local_port)
+                if self._ingress_shim is not None and self._ingress_shim.is_listening:
+                    return self._ingress_shim.listen_port
+                stale_shim = self._ingress_shim
+                self._ingress_shim = None
+                weak_sup = weakref.ref(self)
+                shim = _LocalTunnelIngressShim(
                     self.local_port,
-                    public_host_getter=lambda: self.public_url,
+                    public_host_getter=lambda: (weak_sup().public_url if weak_sup() is not None else ""),
                 )
-            return self._ingress_shim.start()
+                port = shim.start()
+                self._ingress_shim = shim
+            if stale_shim is not None:
+                stale_shim.stop()
+            return port
         return int(self.local_port)
+
+    def _release_ingress_shim(self) -> None:
+        with self._lock:
+            shim = self._ingress_shim
+            self._ingress_shim = None
+        if shim is not None:
+            shim.stop()
 
     @property
     def preferred_route(self) -> Optional[str]:
@@ -2191,106 +2315,126 @@ class SrvUsSshTunnelSupervisor:
         logs_dir.mkdir(parents=True, exist_ok=True)
         log_file = logs_dir / (f"srvus_{self.prefix}.log" if self.prefix != "pc" else "srvus.log")
 
-        while not self._stop_event.is_set():
-            started_at = time.monotonic()
-            tail_lines: List[str] = []
-            with self._lock:
-                self._attempt_got_url = False
-            try:
-                cmd = self._select_runtime_command(attempt_idx)
-                attempt_idx += 1
-                ssh_popen_kw: Dict[str, Any] = {
-                    "stdout": subprocess.PIPE,
-                    "stderr": subprocess.STDOUT,
-                    "stdin": subprocess.DEVNULL,
-                    "text": True,
-                    "encoding": "utf-8",
-                    "errors": "replace",
-                    "creationflags": _popen_flags(),
-                }
-                if self._popen_factory is subprocess.Popen:
-                    ssh_popen_kw["close_fds"] = True
-                proc = self._popen_factory(cmd, **ssh_popen_kw)
-                ssh_pid = getattr(proc, "pid", None)
-                job_h = (
-                    OwnedJobHandle(assign_win32_job_kill_on_close(int(ssh_pid), max_mem_mb=0))
-                    if (self._popen_factory is subprocess.Popen and isinstance(ssh_pid, int) and ssh_pid > 0)
-                    else None
-                )
-                abort_spawned = False
+        try:
+            while not self._stop_event.is_set():
+                started_at = time.monotonic()
+                tail_lines: List[str] = []
                 with self._lock:
-                    if self._job_handle is not None:
-                        self._job_handle.close()
+                    self._attempt_got_url = False
+                try:
+                    cmd = self._select_runtime_command(attempt_idx)
                     if self._stop_event.is_set():
-                        abort_spawned = True
+                        break
+                    attempt_idx += 1
+                    ssh_popen_kw: Dict[str, Any] = {
+                        "stdout": subprocess.PIPE,
+                        "stderr": subprocess.STDOUT,
+                        "stdin": subprocess.DEVNULL,
+                        "text": True,
+                        "encoding": "utf-8",
+                        "errors": "replace",
+                        "creationflags": _popen_flags(),
+                    }
+                    if self._popen_factory is subprocess.Popen:
+                        ssh_popen_kw["close_fds"] = True
+                    proc = self._popen_factory(cmd, **ssh_popen_kw)
+                    ssh_pid = getattr(proc, "pid", None)
+                    job_h = (
+                        OwnedJobHandle(assign_win32_job_kill_on_close(int(ssh_pid), max_mem_mb=0))
+                        if (self._popen_factory is subprocess.Popen and isinstance(ssh_pid, int) and ssh_pid > 0)
+                        else None
+                    )
+                    abort_spawned = False
+                    with self._lock:
+                        if self._job_handle is not None:
+                            self._job_handle.close()
+                        if self._stop_event.is_set():
+                            abort_spawned = True
+                        else:
+                            self._proc = proc
+                            self._job_handle = job_h
+                    if abort_spawned:
+                        if job_h is not None:
+                            job_h.close()
+                        for _kill_attr in ("terminate", "kill"):
+                            _fn = getattr(proc, _kill_attr, None)
+                            if callable(_fn):
+                                with contextlib.suppress(Exception):
+                                    _fn()
+                        break
+
+                    if proc.stdout is not None:
+                        _rotate_tunnel_log_if_needed(log_file)
+                        try:
+                            with log_file.open("a", encoding="utf-8", errors="replace") as lf:
+                                for raw_line in proc.stdout:
+                                    lf.write(raw_line)
+                                    lf.flush()
+                                    clean_ln = _ANSI_ESCAPE_RE.sub("", raw_line).strip()
+                                    if clean_ln:
+                                        tail_lines.append(clean_ln)
+                                        if len(tail_lines) > 4:
+                                            tail_lines.pop(0)
+                                    m = SRVUS_URL_RE.search(clean_ln)
+                                    if m:
+                                        self._handle_discovered_url(m.group(0))
+                                    if self._stop_event.is_set():
+                                        break
+                        finally:
+                            with contextlib.suppress(Exception):
+                                proc.stdout.close()
+                    wait_fn = getattr(proc, "wait", None)
+                    rc = wait_fn(timeout=1.0) if callable(wait_fn) else 0
+                    if not self.public_url and not self._stop_event.is_set():
+                        err_detail = " | ".join(tail_lines[-2:]) if tail_lines else f"ssh exited with code {rc}"
+                        with self._lock:
+                            self.last_error = f"srv.us tunnel error: {err_detail}"[:300]
+                except Exception as exc:
+                    if not self._stop_event.is_set():
+                        with self._lock:
+                            self.last_error = f"srv.us tunnel error: {exc}"[:300]
+
+                if self._stop_event.is_set():
+                    break
+                with self._lock:
+                    got_url = self._attempt_got_url
+                    if got_url:
+                        self._route_consecutive_failures = 0
                     else:
-                        self._proc = proc
-                        self._job_handle = job_h
-                if abort_spawned:
-                    if job_h is not None:
-                        job_h.close()
+                        self._route_consecutive_failures += 1
+
+                if not self.public_url:
+                    if (
+                        self._popen_factory is not subprocess.Popen
+                        and self._proxy_detector is None
+                        and self._tcp_prober is None
+                        and attempt_idx >= 2
+                    ):
+                        self._fast_fail_event.set()
+                        break
+                    self._stop_event.wait(0.15 if attempt_idx == 1 else 0.4)
+                    continue
+                if got_url and (time.monotonic() - started_at) >= 25.0:
+                    backoff = 0.5
+                self._stop_event.wait(backoff)
+                backoff = min(20.0, max(0.8, backoff * 1.7))
+        finally:
+            self._release_ingress_shim()
+            with self._lock:
+                rem_proc = self._proc
+                self._proc = None
+                rem_job = self._job_handle
+                self._job_handle = None
+            if rem_proc is not None:
+                poll_fn = getattr(rem_proc, "poll", None)
+                if not callable(poll_fn) or poll_fn() is None:
                     for _kill_attr in ("terminate", "kill"):
-                        _fn = getattr(proc, _kill_attr, None)
+                        _fn = getattr(rem_proc, _kill_attr, None)
                         if callable(_fn):
                             with contextlib.suppress(Exception):
                                 _fn()
-                    break
-
-                if proc.stdout is not None:
-                    _rotate_tunnel_log_if_needed(log_file)
-                    try:
-                        with log_file.open("a", encoding="utf-8", errors="replace") as lf:
-                            for raw_line in proc.stdout:
-                                lf.write(raw_line)
-                                lf.flush()
-                                clean_ln = _ANSI_ESCAPE_RE.sub("", raw_line).strip()
-                                if clean_ln:
-                                    tail_lines.append(clean_ln)
-                                    if len(tail_lines) > 4:
-                                        tail_lines.pop(0)
-                                m = SRVUS_URL_RE.search(clean_ln)
-                                if m:
-                                    self._handle_discovered_url(m.group(0))
-                                if self._stop_event.is_set():
-                                    break
-                    finally:
-                        with contextlib.suppress(Exception):
-                            proc.stdout.close()
-                wait_fn = getattr(proc, "wait", None)
-                rc = wait_fn(timeout=1.0) if callable(wait_fn) else 0
-                if not self.public_url and not self._stop_event.is_set():
-                    err_detail = " | ".join(tail_lines[-2:]) if tail_lines else f"ssh exited with code {rc}"
-                    with self._lock:
-                        self.last_error = f"srv.us tunnel error: {err_detail}"[:300]
-            except Exception as exc:
-                if not self._stop_event.is_set():
-                    with self._lock:
-                        self.last_error = f"srv.us tunnel error: {exc}"[:300]
-
-            if self._stop_event.is_set():
-                break
-            with self._lock:
-                got_url = self._attempt_got_url
-                if got_url:
-                    self._route_consecutive_failures = 0
-                else:
-                    self._route_consecutive_failures += 1
-
-            if not self.public_url:
-                if (
-                    self._popen_factory is not subprocess.Popen
-                    and self._proxy_detector is None
-                    and self._tcp_prober is None
-                    and attempt_idx >= 2
-                ):
-                    self._fast_fail_event.set()
-                    break
-                self._stop_event.wait(0.15 if attempt_idx == 1 else 0.4)
-                continue
-            if got_url and (time.monotonic() - started_at) >= 25.0:
-                backoff = 0.5
-            self._stop_event.wait(backoff)
-            backoff = min(20.0, max(0.8, backoff * 1.7))
+            if rem_job is not None:
+                rem_job.close()
 
     def start(self, wait_url_timeout_sec: float = 4.0) -> str:
         eff_wait = max(0.05, float(wait_url_timeout_sec)) if wait_url_timeout_sec > 0 else 0.0
@@ -2371,15 +2515,14 @@ class SrvUsSshTunnelSupervisor:
 
     def is_process_alive(self) -> bool:
         with self._lock:
-            if self._stop_event.is_set():
+            if self._stop_event.is_set() or self._fast_fail_event.is_set():
                 return False
             if self._proc is not None:
                 poll_fn = getattr(self._proc, "poll", None)
                 if not callable(poll_fn) or poll_fn() is None:
                     return True
             if (
-                self.public_url
-                and self._thread is not None
+                self._thread is not None
                 and self._thread.is_alive()
                 and self._route_consecutive_failures < 2
             ):
@@ -2440,6 +2583,7 @@ class SrvUsSshTunnelSupervisor:
             job_h.close()
         if self._thread is not None and self._thread.is_alive() and threading.current_thread() is not self._thread:
             self._thread.join(timeout=min(0.10, max(0.02, float(timeout_sec))))
+        self._release_ingress_shim()
         if (
             stdout_obj is not None
             and hasattr(stdout_obj, "close")
@@ -2447,6 +2591,10 @@ class SrvUsSshTunnelSupervisor:
         ):
             with contextlib.suppress(Exception):
                 stdout_obj.close()
+
+    def __del__(self) -> None:
+        with contextlib.suppress(Exception):
+            self._release_ingress_shim()
 
 
 # ---------------------------------------------------------------------------

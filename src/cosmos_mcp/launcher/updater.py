@@ -1842,9 +1842,10 @@ def _execute_handoff_and_watchdog(
     post_doc = _read_daemon_doc(st_root, eff_p)
     sup_pid_now = int(post_doc.get("supervisor_pid") or sup_pid or 0)
     sup_tok_now = post_doc.get("supervisor_create_token") or sup_tok
-    if sup_pid_now > 0 and verify_pid_alive(sup_pid_now, sup_tok_now)[0]:
+    stop_active_now = was_user_stopped or _is_stop_active(st_root, eff_p)
+    if sup_pid_now > 0 and verify_pid_alive(sup_pid_now, sup_tok_now)[0] and not stop_active_now:
         request_worker_hot_reload(st_root, prefix=eff_p)
-    elif not was_user_stopped:
+    elif not stop_active_now:
         stop_daemon(st_root, prefix=eff_p, timeout_sec=4.0)
         spawn_detached_daemon(
             python_exe=runtime_python,
@@ -1857,7 +1858,7 @@ def _execute_handoff_and_watchdog(
         )
 
     rollback_hz: Optional[Dict[str, Any]] = None
-    rb_deadline = time.monotonic() + 15.0
+    rb_deadline = time.monotonic() + (0.0 if stop_active_now else 15.0)
     while time.monotonic() < rb_deadline:
         rb_doc = _read_daemon_doc(st_root, eff_p)
         rb_state = str(rb_doc.get("status") or "")

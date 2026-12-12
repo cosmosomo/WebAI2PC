@@ -21,6 +21,7 @@ import os
 from pathlib import Path
 import re
 import sys
+import threading
 import time
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 from urllib.parse import urlsplit
@@ -121,7 +122,92 @@ from cosmos_mcp.launcher.cf_workers_gateway import (
 from cosmos_mcp.launcher.cli import resolve_default_workspace
 from cosmos_mcp.launcher.tunnels import vps_node_secret_path
 from cosmos_mcp.protocol.skill_renderer import build_server_instructions
+import cosmos_mcp.studio.routes as _studio_routes
 from cosmos_mcp.studio.routes import StandaloneOAuthProvider, mount_standalone_status_ui
+
+
+def _install_studio_recovery_stat_cache() -> None:
+    """Memoize `(snapshots, trash_items)` in `studio.routes._collect_recovery_state` by exact undo/trash index file stats."""
+    orig_fn = getattr(_studio_routes, "_collect_recovery_state", None)
+    read_audit_fn = getattr(_studio_routes, "_read_recent_audit_events", None)
+    if not callable(orig_fn) or not callable(read_audit_fn) or getattr(orig_fn, "_cosmos_stat_cached", False):
+        return
+
+    from cosmos_mcp.core.fs_tx import _candidate_undo_bases
+
+    cache_lock = threading.Lock()
+    cache_entries: Dict[Any, Tuple[Tuple[Any, ...], List[Dict[str, Any]], List[Dict[str, Any]]]] = {}
+
+    def _file_sig(p: Path) -> Tuple[int, int]:
+        try:
+            st = p.stat()
+            return (int(st.st_mtime_ns), int(st.st_size))
+        except OSError:
+            return (-1, -1)
+
+    def _compute_undo_sig(policy: LiveRuntimePolicy, limit: int) -> Tuple[Tuple[Any, ...], Tuple[Any, ...]]:
+        ws_roots = list(policy.workspace_roots)
+        scope_roots = ws_roots if policy.restrict_to_workspace else None
+        key_id = (
+            os.path.normcase(str(policy.state_root)),
+            tuple(os.path.normcase(str(w)) for w in ws_roots),
+            bool(policy.restrict_to_workspace),
+            int(limit),
+        )
+        bases = list(
+            _candidate_undo_bases(
+                None,
+                workspace_roots=scope_roots,
+                state_root=policy.state_root,
+            )
+        )
+        for extra in (policy.state_root / "history", policy.state_root / ".undo_history", *(w / "history" for w in ws_roots)):
+            if extra not in bases:
+                bases.append(extra)
+        sig_parts: List[Tuple[str, Tuple[int, int], Tuple[int, int]]] = []
+        for b in bases:
+            sig_parts.append(
+                (
+                    os.path.normcase(str(b)),
+                    _file_sig(b / "index.json"),
+                    _file_sig(b / "trash_index.json"),
+                )
+            )
+        return key_id, tuple(sig_parts)
+
+    def _cached_collect_recovery_state(
+        policy: LiveRuntimePolicy,
+        limit: int = 25,
+        *,
+        dispatcher: Optional[KernelDispatcher] = None,
+    ) -> Dict[str, Any]:
+        try:
+            key_id, stat_sig = _compute_undo_sig(policy, limit)
+        except Exception:
+            return orig_fn(policy, limit=limit, dispatcher=dispatcher)
+
+        with cache_lock:
+            hit = cache_entries.get(key_id)
+            if hit is not None and hit[0] == stat_sig:
+                cached_snaps, cached_trash = hit[1], hit[2]
+                return {
+                    "snapshots": list(cached_snaps),
+                    "trash_items": list(cached_trash),
+                    "audit_events": read_audit_fn(policy, dispatcher=dispatcher, limit=limit),
+                }
+
+        fresh = orig_fn(policy, limit=limit, dispatcher=dispatcher)
+        snaps = list(fresh.get("snapshots") or [])
+        trash = list(fresh.get("trash_items") or [])
+        with cache_lock:
+            if len(cache_entries) >= 16 and key_id not in cache_entries:
+                cache_entries.clear()
+            cache_entries[key_id] = (stat_sig, snaps, trash)
+        return fresh
+
+    setattr(_cached_collect_recovery_state, "_cosmos_stat_cached", True)
+    setattr(_cached_collect_recovery_state, "_cosmos_orig_fn", orig_fn)
+    setattr(_studio_routes, "_collect_recovery_state", _cached_collect_recovery_state)
 
 
 def _serialize_tool_result_for_rpc(raw_out: Any) -> Any:
@@ -1778,6 +1864,7 @@ def create_standalone_app(
     )
     app.state.dispatcher = dispatcher
     app.state.policy = policy
+    _install_studio_recovery_stat_cache()
 
     _, origin_guards, issuer_middlewares = mount_standalone_status_ui(
         app, policy=policy, dispatcher=dispatcher, store=store, provider=provider,
@@ -1785,6 +1872,16 @@ def create_standalone_app(
         set_public_url=lambda u: live_url_box.__setitem__(0, u),
         local_api_token=str(creds["local_api_token"]),
     )
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        def _prewarm_recovery_cache() -> None:
+            with contextlib.suppress(Exception):
+                _studio_routes._collect_recovery_state(policy, limit=25, dispatcher=dispatcher)
+
+        threading.Thread(
+            target=_prewarm_recovery_cache,
+            name="cosmos-studio-recovery-prewarm",
+            daemon=True,
+        ).start()
     _mount_vps_hub_node_routes(
         app,
         dispatcher=dispatcher,

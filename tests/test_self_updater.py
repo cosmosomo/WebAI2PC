@@ -831,6 +831,7 @@ def test_live_supervisor_worker_hot_reload_zero_tunnel_drop_and_watchdog_rollbac
         api_srv.close()
         atomic_write_text(daemon.daemon_stop_flag_path(st_root), f"STOP:{time.time()}\n")
         sup_thread.join(timeout=8.0)
+        daemon.stop_daemon(st_root, prefix="pc", timeout_sec=4.0)
 
 
 def _mount_test_dispatcher(ws_dir: Path, st_dir: Path, *, tier: str = "tier3_workspace_dev"):
@@ -1181,5 +1182,64 @@ def test_check_for_updates_api_403_falls_back_to_web_release_redirect_and_raw_ve
         srv.shutdown()
         srv.server_close()
         th.join(timeout=3.0)
+
+
+def test_watchdog_rollback_respects_concurrent_stop_flag_without_spawning_orphan_daemon(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """If `STOP:` is written while the 15s health watchdog is waiting, rollback must restore `app_src`
+    without calling `spawn_detached_daemon(..., clear_user_stop=True)` and leaking an orphan supervisor.
+    """
+    st_root = tmp_path / "st_stop_race"
+    (st_root / "state").mkdir(parents=True, exist_ok=True)
+    (st_root / "app_src" / "cosmos_mcp").mkdir(parents=True, exist_ok=True)
+    (st_root / "app_src_prev" / "cosmos_mcp").mkdir(parents=True, exist_ok=True)
+    (st_root / "app_src" / "cosmos_mcp" / "__init__.py").write_text('__version__ = "1.2.4"\n', encoding="utf-8")
+    (st_root / "app_src_prev" / "cosmos_mcp" / "__init__.py").write_text('__version__ = "1.2.3"\n', encoding="utf-8")
+
+    spawned: List[Any] = []
+    monkeypatch.setattr(updater, "spawn_detached_daemon", lambda **kw: spawned.append(kw) or {"ok": True})
+    monkeypatch.setattr(updater, "stop_daemon", lambda *_a, **_k: {"ok": True})
+    monkeypatch.setattr(updater, "request_worker_hot_reload", lambda *_a, **_k: None)
+
+    def _fail_probe_and_trigger_stop(_port: int, **_kw: Any) -> None:
+        # Simulate user/test teardown writing `STOP:` and exiting supervisor mid-flight during 15s watchdog
+        atomic_write_text(daemon.daemon_stop_flag_path(st_root, "pc"), f"STOP:{time.time()}\n")
+        atomic_write_json(
+            daemon.daemon_status_path(st_root, "pc"),
+            {"supervisor_pid": 99999999, "supervisor_create_token": "exited_tok", "server_pid": 0, "status": "stopped"},
+        )
+        return None
+
+    monkeypatch.setattr(updater, "probe_local_healthz", _fail_probe_and_trigger_stop)
+    atomic_write_json(
+        daemon.daemon_status_path(st_root, "pc"),
+        {
+            "supervisor_pid": os.getpid(),
+            "supervisor_create_token": daemon.get_process_create_token(os.getpid()),
+            "server_pid": 0,
+            "status": "running",
+        },
+    )
+
+    res = updater._execute_handoff_and_watchdog(
+        state_root=st_root,
+        prefix="pc",
+        port=42999,
+        restart_mode="worker_hot_reload",
+        defer_sec=0.0,
+        health_timeout_sec=0.3,
+        prev_server_pid=0,
+        runtime_python=sys.executable,
+        from_version="1.2.3",
+        to_version="1.2.4",
+        to_revision="deadbeef1234",
+    )
+    assert res["status"] == "rolled_back"
+    assert res["restored_version"] == "1.2.3"
+    assert (st_root / "app_src" / "cosmos_mcp" / "__init__.py").read_text(encoding="utf-8") == '__version__ = "1.2.3"\n'
+    assert spawned == [], f"Must never respawn detached daemon after STOP flag: {spawned}"
+    assert daemon.daemon_stop_flag_path(st_root, "pc").read_text(encoding="utf-8").startswith("STOP:")
+
 
 

@@ -1888,6 +1888,7 @@ class StandaloneSupervisorLoop:
 
         self.inhibitor = SleepInhibitor(keep_display_on=False)
         self._status_io_lock = threading.RLock()
+        self._tunnel_sup_lock = threading.RLock()
 
         # Independent per-slot tunnel supervisors (`instant`, `workers_dev`, `self_hosted`)
         self._cf_quick_supervisor: Optional[CloudflaredTunnelSupervisor] = None
@@ -2003,6 +2004,11 @@ class StandaloneSupervisorLoop:
         self._sup_logger, self._sup_log_handler = self._init_supervisor_logger()
 
     def _compute_current_server_build_rev(self) -> str:
+        direct_src = resolve_direct_repo_src(self.state_root)
+        if direct_src is not None and (direct_src / "cosmos_mcp" / "__init__.py").is_file():
+            digest = compute_source_tree_hash(direct_src / "cosmos_mcp")
+            if digest:
+                return digest[:12]
         app_cosmos = self.state_root / "app_src" / "cosmos_mcp"
         if (app_cosmos / "__init__.py").is_file():
             digest = compute_source_tree_hash(app_cosmos)
@@ -2666,17 +2672,19 @@ class StandaloneSupervisorLoop:
                 if (slot.public_url or "").strip().rstrip("/") != clean_u:
                     self._write_daemon_status(state_label="running", last_error=self._last_tunnel_error)
                     return
-                was_already_ready = bool(slot.ready and slot.ready_url == clean_u)
-                if not was_already_ready:
-                    hot_refresh_public_url(
-                        self.state_root,
-                        clean_u,
-                        port=self.port,
-                        prefix=self.prefix,
-                        tunnel_mode=eff_tm,
-                        gateway_id=slot_id,
-                    )
                 with self._status_io_lock:
+                    if self._should_stop() or not slot.enabled or (slot.public_url or "").strip().rstrip("/") != clean_u:
+                        return
+                    was_already_ready = bool(slot.ready and slot.ready_url == clean_u)
+                    if not was_already_ready:
+                        hot_refresh_public_url(
+                            self.state_root,
+                            clean_u,
+                            port=self.port,
+                            prefix=self.prefix,
+                            tunnel_mode=eff_tm,
+                            gateway_id=slot_id,
+                        )
                     slot.ready = True
                     slot.ready_url = clean_u
                     slot.state = "ready"
@@ -3158,45 +3166,51 @@ class StandaloneSupervisorLoop:
         except OSError:
             return (False, 0, 0, "")
 
-    def _stop_srvus_supervisor(self) -> None:
-        if self._srvus_supervisor is None:
-            self._srvus_fixed_active = False
-            self._active_srvus_key_sig = None
+    @staticmethod
+    def _safe_stop_relay_obj(obj: Optional[Any]) -> None:
+        if obj is None:
             return
-        s_sup = self._srvus_supervisor
-        self._srvus_supervisor = None
-        self._srvus_fixed_active = False
-        self._active_srvus_key_sig = None
         try:
-            stop_fn = getattr(s_sup, "stop", None) or getattr(s_sup, "close", None)
+            stop_fn = getattr(obj, "stop", None) or getattr(obj, "close", None)
             if callable(stop_fn):
                 stop_fn()
         except Exception:
             pass
 
+    def _replace_srvus_supervisor(self, new_sup: Optional[Any]) -> None:
+        with self._tunnel_sup_lock:
+            old_sup = self._srvus_supervisor
+            self._srvus_supervisor = new_sup
+            if new_sup is None:
+                self._srvus_fixed_active = False
+                self._active_srvus_key_sig = None
+        if old_sup is not None and old_sup is not new_sup:
+            self._safe_stop_relay_obj(old_sup)
+
+    def _stop_srvus_supervisor(self) -> None:
+        self._replace_srvus_supervisor(None)
+
+    def _replace_cf_quick_supervisor(self, new_sup: Optional[CloudflaredTunnelSupervisor], *, sig: str = "") -> None:
+        with self._tunnel_sup_lock:
+            old_sup = self._cf_quick_supervisor
+            self._cf_quick_supervisor = new_sup
+            self._active_cf_quick_sig = sig if new_sup is not None else ""
+        if old_sup is not None and old_sup is not new_sup:
+            self._safe_stop_relay_obj(old_sup)
+
     def _stop_cf_quick_supervisor(self) -> None:
-        if self._cf_quick_supervisor is None:
-            self._active_cf_quick_sig = ""
-            return
-        q_sup = self._cf_quick_supervisor
-        self._cf_quick_supervisor = None
-        self._active_cf_quick_sig = ""
-        try:
-            q_sup.stop()
-        except Exception:
-            pass
+        self._replace_cf_quick_supervisor(None)
+
+    def _replace_cf_named_supervisor(self, new_sup: Optional[CloudflaredTunnelSupervisor], *, sig: str = "") -> None:
+        with self._tunnel_sup_lock:
+            old_sup = self._cf_named_supervisor
+            self._cf_named_supervisor = new_sup
+            self._active_cf_named_sig = sig if new_sup is not None else ""
+        if old_sup is not None and old_sup is not new_sup:
+            self._safe_stop_relay_obj(old_sup)
 
     def _stop_cf_named_supervisor(self) -> None:
-        if self._cf_named_supervisor is None:
-            self._active_cf_named_sig = ""
-            return
-        n_sup = self._cf_named_supervisor
-        self._cf_named_supervisor = None
-        self._active_cf_named_sig = ""
-        try:
-            n_sup.stop()
-        except Exception:
-            pass
+        self._replace_cf_named_supervisor(None)
 
     def _stop_cf_supervisor(self) -> None:
         self._stop_cf_quick_supervisor()
@@ -3418,6 +3432,9 @@ class StandaloneSupervisorLoop:
                 start_fn(wait_url_timeout_sec=SRVUS_START_WAIT_TIMEOUT_SEC) if callable(start_fn) else ""
             ).strip().rstrip("/")
             if found_url.startswith("https://"):
+                if not slot.enabled or self._should_stop():
+                    self._safe_stop_relay_obj(srvus_inst)
+                    return False
                 if not self._instant_trycloudflare_backup:
                     self._stop_cf_quick_supervisor()
                     self._cf_quick_retry_not_before = 0.0
@@ -3425,7 +3442,7 @@ class StandaloneSupervisorLoop:
                     slot.trycloudflare_url = ""
                     slot.trycloudflare_status = "disabled"
                     slot.trycloudflare_error = ""
-                self._srvus_supervisor = srvus_inst
+                self._replace_srvus_supervisor(srvus_inst)
                 self._active_srvus_key_sig = self._compute_srvus_key_sig()
                 self._last_seen_srvus_key_sig = self._active_srvus_key_sig
                 self._srvus_retry_not_before = 0.0
@@ -3467,17 +3484,17 @@ class StandaloneSupervisorLoop:
             self._log("srv.us persistent SSH tunnel unavailable, falling back if allowed: %s", exc)
 
         if srvus_inst is not None:
-            if saved_srvus and self._is_relay_obj_alive(srvus_inst):
-                self._srvus_supervisor = srvus_inst
+            if (
+                slot.enabled
+                and not self._should_stop()
+                and saved_srvus
+                and self._is_relay_obj_alive(srvus_inst)
+            ):
+                self._replace_srvus_supervisor(srvus_inst)
                 self._active_srvus_key_sig = cur_key_sig
                 slot.srvus_url = slot.srvus_url or saved_srvus
                 return False
-            try:
-                stop_fn = getattr(srvus_inst, "stop", None)
-                if callable(stop_fn):
-                    stop_fn()
-            except Exception:
-                pass
+            self._safe_stop_relay_obj(srvus_inst)
         self._srvus_retry_not_before = time.monotonic() + 60.0
         self._srvus_fixed_active = False
         return False
