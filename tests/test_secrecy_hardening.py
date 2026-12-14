@@ -923,8 +923,9 @@ def test_chatgpt_oneclick_capability_path_e2e_accept_origin_stealth_and_revocati
         assert d_full_en["lang"] == "en"
         assert d_full_en["token_client_id"] == d_full1["token_client_id"]
         assert full_pat in d_full_en["prompt"]
-        assert "Mandatory Guardrails:" in d_full_en["prompt"]
-        assert "Preferred Sites Outbound Upstream URL:" in d_full_en["prompt"]
+        assert "Sites Outbound Upstream URL:" in d_full_en["prompt"]
+        assert "sites.get_deployment_status" in d_full_en["prompt"]
+        assert "has_mcp=true" in d_full_en["prompt"]
 
         # Revoking the PAT client_id invalidates Bearer access immediately and next oneclick mints a fresh PAT
         r_rev_pat = lb_client.post(

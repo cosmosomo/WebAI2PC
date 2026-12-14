@@ -797,13 +797,11 @@
 
     var tMode = effTop.tunnel_mode;
     var rawMcp = effTop.mcp_url;
-    var rawRo = effTop.readonly_mcp_url;
     var isHttpsReady = Boolean(effTop.public_https_ready && rawMcp);
 
     var waitingText =
       tMode === "local" ? "尚未开启公网 HTTPS 连接通道" : "正在建立加密连接通道…";
     var displayMcp = isHttpsReady ? rawMcp : waitingText;
-    var displayRo = isHttpsReady && rawRo ? rawRo : waitingText;
 
     ["mcp-url-box", "chatgpt-full-url-box"].forEach(function (id) {
       var box = $(id);
@@ -813,20 +811,10 @@
         box.classList.toggle("loopback-muted", !isHttpsReady);
       }
     });
-    var roBox = $("ro-url-box");
-    if (roBox) {
-      if (roBox.textContent !== displayRo) roBox.textContent = displayRo;
-      roBox.classList.toggle("https-ready", isHttpsReady);
-      roBox.classList.toggle("loopback-muted", !isHttpsReady);
-    }
 
     [
       "copy-mcp-url-btn",
-      "copy-ro-url-btn",
       "copy-chatgpt-full-btn",
-      "open-chatgpt-plugins-full-btn",
-      "open-chatgpt-plugins-ro-btn",
-      "copy-chatgpt-assist-ro-btn",
       "copy-chatgpt-assist-full-btn",
     ].forEach(function (btnId) {
       var b = $(btnId);
@@ -952,24 +940,14 @@
     var urlRow = $("gw-url-row-" + gid);
     var urlBox = $("gw-url-" + gid);
     var copyBtn = $("gw-copy-" + gid);
-    var copyRoBtn = $("gw-copy-ro-" + gid);
     if (urlRow && urlBox && copyBtn) {
       var readyMcp = st === "ready" && isSafeHttpsUrl(slot.mcp_url) ? String(slot.mcp_url).trim() : "";
-      var readyRo = readyMcp ? deriveReadonlyUrl(slot, readyMcp) : "";
       var cfgBase = isSafeHttpsUrl(slot.configured_url) ? String(slot.configured_url).trim() : "";
-      var isGptScene = activeHostScene === "chatgpt";
-      var fullCopyLbl = isGptScene ? "复制 Team 全权限" : "复制此卡地址";
+      var fullCopyLbl = "复制此卡地址";
 
       if (!copyBtn.hasAttribute("data-copying")) {
         copyBtn.textContent = fullCopyLbl;
         copyBtn.setAttribute("data-orig", fullCopyLbl);
-      }
-      if (copyRoBtn) {
-        copyRoBtn.style.display = isGptScene && enabled ? "inline-flex" : "none";
-        if (!copyRoBtn.hasAttribute("data-copying")) {
-          copyRoBtn.textContent = "复制 Plus/Pro 只读";
-          copyRoBtn.setAttribute("data-orig", "复制 Plus/Pro 只读");
-        }
       }
 
       if (enabled) {
@@ -979,19 +957,11 @@
           urlBox.className = "gw-card-url-box is-ready";
           copyBtn.disabled = false;
           copyBtn.setAttribute("data-url", readyMcp);
-          if (copyRoBtn) {
-            copyRoBtn.disabled = !readyRo;
-            copyRoBtn.setAttribute("data-url", readyRo);
-          }
         } else {
           urlBox.textContent = cfgBase ? cfgBase + "/mcp（正在连接…）" : "正在建立连接通道…";
           urlBox.className = "gw-card-url-box";
           copyBtn.disabled = true;
           copyBtn.setAttribute("data-url", "");
-          if (copyRoBtn) {
-            copyRoBtn.disabled = true;
-            copyRoBtn.setAttribute("data-url", "");
-          }
         }
       } else if (cfgBase) {
         urlRow.style.display = "flex";
@@ -999,21 +969,11 @@
         urlBox.className = "gw-card-url-box";
         copyBtn.disabled = true;
         copyBtn.setAttribute("data-url", "");
-        if (copyRoBtn) {
-          copyRoBtn.style.display = "none";
-          copyRoBtn.disabled = true;
-          copyRoBtn.setAttribute("data-url", "");
-        }
       } else {
         urlRow.style.display = "none";
         urlBox.textContent = "-";
         copyBtn.disabled = true;
         copyBtn.setAttribute("data-url", "");
-        if (copyRoBtn) {
-          copyRoBtn.style.display = "none";
-          copyRoBtn.disabled = true;
-          copyRoBtn.setAttribute("data-url", "");
-        }
       }
     }
   }
@@ -1617,7 +1577,7 @@
     var scopeSel = $(uiCfg.scopeSelectId);
     var ttlSel = $(uiCfg.ttlSelectId);
     var lblInp = $(uiCfg.labelInputId);
-    var wantReadonly = !scopeSel || scopeSel.value !== "readwrite";
+    var wantReadonly = Boolean(scopeSel && scopeSel.value === "readonly");
     var ttlDays = ttlSel ? parseInt(ttlSel.value, 10) || 30 : 30;
     var labelVal = lblInp ? lblInp.value.trim() : "";
 
@@ -4279,61 +4239,46 @@
     }
 
     function buildChatGptConnectPrompt(kind, oneclickUrl) {
-      var isRo = kind === "readonly";
+      var _ = kind;
+      var isCloud = document.documentElement.getAttribute("data-studio-surface") === "cloud_gateway";
+      var plugName = isCloud ? "Cosmos" : "WebAI2PC";
+      var skillPath = isCloud ? "skills/cosmos/SKILL.md" : "skills/webai2pc/SKILL.md";
       var pfx = getEffectiveToolPrefix();
-      var statusTool = pfx + "_get_status";
+      var statusTool = isCloud || pfx === "cosmos" || pfx === "pc" ? "pc_get_status" : pfx + "_get_status";
       var isEn = isStudioEnLang();
       if (isEn) {
         var statusHintEn =
           statusTool === "pc_get_status" || statusTool === "get_status"
             ? "pc_get_status"
             : statusTool + " (or pc_get_status)";
-        var scopeDescEn = isRo
-          ? "read-only inspection of my authorized local directories and status"
-          : "reading/writing files in my authorized local directories and running local dev tools";
         return [
-          "[@Plugin Creator](plugin://plugin-creator@openai-curated-remote?remotePluginId=plugin_connector_1p_e1a10c53223481918a42f1510ec46c1e) Set up the WebAI2PC plugin to connect my local computer to this ChatGPT account and run the first live tool verification (run this in a brand-new ChatGPT Work mode chat; once installed, invoke daily in regular Chat mode via @WebAI2PC without using Work/Codex quota).",
+          "Directly in THIS conversation, use built-in `ChatGPT Sites` to create and deploy (`sites.save_version_and_deploy_private`) an owner-only private MCP bridge site for `" + plugName + "` in one turn. Do NOT ask me to open another build chat, and NEVER open the cloud `browser` to visit `chatgpt.com`.",
           "",
-          "Mandatory Guardrails:",
-          "- NEVER open the cloud browser (`browser` / computer-use) to visit `chatgpt.com` (not signed in; gets stuck on login wall). Use ONLY native `Plugin Creator`, `ChatGPT Sites`, `Plugin Management`, and CLI/shell build tools.",
-          "",
-          "Plugin Name: WebAI2PC",
+          "Plugin Name: " + plugName,
           "MCP URL: " + oneclickUrl,
-          "Service Summary: Standard Streamable HTTP MCP server (JSON-RPC 2.0, standard OAuth 2.1 supported) for " +
-            scopeDescEn +
-            "; initial verification tool is " +
-            statusHintEn +
-            ".",
+          "Sites Outbound Upstream URL: " + oneclickUrl,
           "",
           "Execution Steps:",
-          "1. First use `@Plugin Creator` to connect directly to `MCP URL` via standard OAuth 2.1, prompting me if browser consent is needed. If workspace policy blocks external custom MCP URLs (`403`), do NOT stop or ask me to contact an admin — ask me to mint a `Sites / CLI` dedicated `cmcp_` token in `127.0.0.1` Studio (or re-click Copy 1-Click Setup Prompt while Studio backend is online) and deploy an owner-only private `ChatGPT Sites` `/mcp` proxy (`\"capabilities\": [\"mcp\"]` in `.openai/hosting.json`, stripping `Origin`, returning `202` for notifications, bundling fallback `tools/list` + `skills/webai2pc/SKILL.md`).",
-          "2. Once installed, call " + statusHintEn + " once via `WebAI2PC` to confirm my computer's hostname and workspace status.",
+          "1. Site & Transparent `/mcp` Proxy: Declare `{\"capabilities\": [\"mcp\"]}` in `.openai/hosting.json`. Ask me for one dedicated `cmcp_` token (if not attached below) and store `UPSTREAM_MCP_URL` and `UPSTREAM_BEARER_TOKEN` in server-side `Sites` Secrets only. On `/mcp`, stream-forward `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` to `UPSTREAM_MCP_URL` (60s timeout; fixed outbound headers `Authorization: Bearer <UPSTREAM_BEARER_TOKEN>`, `Content-Type: application/json`, `Accept: application/json, text/event-stream`, `User-Agent: " + plugName + "-MCP/1.0`; strip `Origin`, `Host`, and `Content-Length`; return empty `202` for `id`-less notifications or upstream `202`; pass all tool definitions and `annotations` through unchanged).",
+          "2. Poll Until MCP Is Live in This Turn: Poll `sites.get_deployment_status` in this same turn until `status=\"succeeded\"` and `has_mcp=true` (`plugin_asdk_app_sites_...`). If `Plugin Creator` is already installed in this session, update that plugin (keeping `.app.json` intact) to add `" + skillPath + "` for `" + (isCloud ? "pc" : pfx) + "_*` tools; otherwise skip `SKILL.md` without interrupting.",
+          "3. Verify & Hand Off: Confirm `/mcp` returns HTTP `200` on `tools/list`, report the plugin ID/link without echoing the `cmcp_` token, and tell me to open a regular `Chat` tab and send `@" + plugName + " call " + statusHintEn + "`.",
         ].join("\n");
       }
       var statusHint =
         statusTool === "pc_get_status" || statusTool === "get_status"
           ? "pc_get_status"
           : statusTool + "（或 pc_get_status）";
-      var scopeDesc = isRo
-        ? "只读查看我本地授权目录的文件与状态"
-        : "读写我本地授权目录的文件并执行本地开发工具";
       return [
-        "[@Plugin Creator](plugin://plugin-creator@openai-curated-remote?remotePluginId=plugin_connector_1p_e1a10c53223481918a42f1510ec46c1e) 帮我创建一个插件，把我的本地电脑服务 WebAI2PC 接入当前 ChatGPT 账号，并完成首次调用验证（请在新建的 ChatGPT Work 模式对话中执行；装好后日常可在普通 Chat 模式通过 @WebAI2PC 直接调用，不扣 Work/Codex 额度）。",
+        "直接在当前会话使用内置 `ChatGPT Sites` 创建并调用 `sites.save_version_and_deploy_private` 发布仅本人可见（owner-only）的私有 MCP 桥接站点 `" + plugName + "`，当轮一次跑完，不要让我另开构建对话，全程严禁打开云端 `browser` 访问 `chatgpt.com`。",
         "",
-        "硬性守则（必守）：",
-        "- 严禁打开云端受控浏览器（browser）去访问 chatgpt.com（云浏览器未登录当前账号，打开必卡登录墙）；请仅使用当前环境内置的 Plugin Creator、ChatGPT Sites（Sites）、Plugin Management 与命令行构建工具。",
-        "",
-        "插件名称：WebAI2PC",
+        "插件名称：" + plugName,
         "MCP 地址：" + oneclickUrl,
-        "服务说明：标准 Streamable HTTP MCP 服务（JSON-RPC 2.0，采用标准 OAuth 2.1 认证），用于" +
-          scopeDesc +
-          "；首次验证工具为 " +
-          statusHint +
-          "。",
+        "Sites 出站上游地址：" + oneclickUrl,
         "",
-        "执行步骤：",
-        "1. 先用 @Plugin Creator 尝试直接接入上述标准 OAuth MCP 地址（需要我点击授权确认时提示我操作）；若当前工作区策略限制外部自定义 MCP 地址返回 403，切勿停下找管理员，请提示我在本机 127.0.0.1 控制台重新复制带 cmcp_ 专用密钥的一键提示词，改走 ChatGPT Sites 仅本人可见私有站点（`.openai/hosting.json` 声明 `\"capabilities\": [\"mcp\"]` + 剥离 Origin + 空通知返 202 + 内置 tools/list 兜底 + 补齐 skills/webai2pc/SKILL.md）。",
-        "2. 插件安装完成后，实际调用一次 " + statusHint + "，确认返回我电脑的主机名与当前工作区状态即可。",
+        "执行要求：",
+        "1. 站点与纯透传 `/mcp` 代理：在 `.openai/hosting.json` 声明 `{\"capabilities\": [\"mcp\"]}`；若我尚未附上 `cmcp_` 专用密钥则先向我索要一串（仅限写入服务端 Secret `UPSTREAM_BEARER_TOKEN`，严禁写入前端代码或回显）。`/mcp` 路由将 `initialize`、`notifications/initialized`、`tools/list`、`tools/call` 原样流式转发至 `UPSTREAM_MCP_URL`（超时 60s；固定带 `Authorization: Bearer <UPSTREAM_BEARER_TOKEN>`、`Content-Type: application/json`、`Accept: application/json, text/event-stream`、`User-Agent: " + plugName + "-MCP/1.0`，剔除入站 `Origin`、`Host`、`Content-Length`；空体通知返 `202`；原样透传全部工具定义与 `annotations`）。",
+        "2. 当轮轮询至 `has_mcp=true`：调用 `sites.save_version_and_deploy_private` 后，在当轮轮询 `sites.get_deployment_status` 直至 `status=\"succeeded\"` 且 `has_mcp=true`（生成 `plugin_asdk_app_sites_...`）。若当前会话已安装 `Plugin Creator`，保留 `.app.json` 绑定补入 `" + skillPath + "` 说明 `" + (isCloud ? "pc" : pfx) + "_*` 工具用法；未安装则直接跳过。",
+        "3. 交付验收：核验生产 `/mcp` 的 `tools/list` 返回 HTTP `200`，无需在当前构建会话内调用 `" + statusHint + "`；输出插件 ID 与启用链接（勿回显密钥），提示我新开普通 `Chat` 对话发送 `@" + plugName + " 调用 " + statusHint + "`。",
       ].join("\n");
     }
 
@@ -4344,20 +4289,23 @@
     }
     if ($("copy-chatgpt-wake-btn")) {
       $("copy-chatgpt-wake-btn").addEventListener("click", function () {
-        var statusTool = getEffectiveToolPrefix() + "_get_status";
-        var cgptPrompt = "@WebAI2PC 请调用 " + statusTool + " 确认连接状态，并查看当前开放的工作目录与文件结构";
+        var isCloud = document.documentElement.getAttribute("data-studio-surface") === "cloud_gateway";
+        var plugName = isCloud ? "Cosmos" : "WebAI2PC";
+        var pfx = getEffectiveToolPrefix();
+        var statusTool = isCloud || pfx === "cosmos" || pfx === "pc" ? "pc_get_status" : pfx + "_get_status";
+        var cgptPrompt = "@" + plugName + " 请调用 " + statusTool + " 确认连接状态，并查看当前开放的工作目录与文件结构";
         copyText(cgptPrompt, $("copy-chatgpt-wake-btn"));
         showToast("已复制首句验证词（装好插件后推荐在 Chat 模式粘贴发送，不扣 Work/Codex 额度）：" + cgptPrompt, false);
       });
     }
 
-    // Primary ChatGPT Action: Fetch single-source @Plugin Creator + ChatGPT Sites fallback prompt for Work mode
+    // Primary ChatGPT Action: Fetch single-source 1-turn ChatGPT Sites bridge prompt for Work mode
     document.querySelectorAll("[data-copy-chatgpt-assist]").forEach(function (btn) {
       btn.addEventListener("click", function () {
-        var kind = btn.getAttribute("data-copy-chatgpt-assist") === "readonly" ? "readonly" : "mcp";
+        var kind = "mcp";
         var isEn = isStudioEnLang();
         var effTop = resolveEffectiveTopView(state.connection || {});
-        var targetUrl = kind === "readonly" ? effTop.readonly_mcp_url || "" : effTop.mcp_url || "";
+        var targetUrl = effTop.mcp_url || "";
         if (!effTop.public_https_ready || !isSafeHttpsUrl(targetUrl)) {
           showToast(
             isEn
@@ -4374,8 +4322,8 @@
           state.display_gateway_id ||
           "";
         var toastMsg = isEn
-          ? "Copied 1-click setup prompt (paste into a new ChatGPT Work chat; includes a revocable dedicated token for your account only — never share publicly)"
-          : "已复制一键配置提示词（请新开一个 ChatGPT Work 对话粘贴发送；内含本机可撤销专用密钥，仅限本人账号使用，严禁外发）";
+          ? "Copied 1-turn setup prompt (paste into a ChatGPT Work chat; includes a revocable dedicated token for your account only — never share publicly)"
+          : "已复制一键配置提示词（粘贴发给任意 ChatGPT Work 对话即可单回合部署；内含本机可撤销专用密钥，仅限本人账号使用，严禁外发）";
         apiFetch("/api/studio/chatgpt-oneclick", {
           method: "POST",
           body: { kind: kind, rotate: false, gateway_id: chosenGwId, lang: isEn ? "en" : "zh" },
@@ -4465,24 +4413,6 @@
         }
         copyText(targetUrl, btn);
         showToast("已复制连接地址（仅限填入本人账号，请勿外发给他人或群聊）", false);
-      });
-    });
-
-    // Per-card independent Plus/Pro readonly `/mcp/readonly` copy buttons (`#gw-copy-ro-{id}`)
-    document.querySelectorAll("[data-gw-copy-ro]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        var gid = btn.getAttribute("data-gw-copy-ro");
-        var conn = (state && state.connection) || {};
-        var gws = conn.gateways || state.gateways || {};
-        var sl = gws[gid] || {};
-        var baseMcp = sl.status === "ready" && isSafeHttpsUrl(sl.mcp_url) ? String(sl.mcp_url).trim() : "";
-        var targetUrl = baseMcp ? deriveReadonlyUrl(sl, baseMcp) : "";
-        if (!targetUrl) {
-          showToast("该网关尚未连通，暂无法复制只读地址。", true);
-          return;
-        }
-        copyText(targetUrl, btn);
-        showToast("已复制只读连接地址（仅限填入本人账号，请勿外发给他人或群聊）", false);
       });
     });
 
@@ -6364,13 +6294,12 @@
     [
       { boxId: "mcp-url-box", kind: "mcp" },
       { boxId: "chatgpt-full-url-box", kind: "mcp" },
-      { boxId: "ro-url-box", kind: "readonly" },
     ].forEach(function (item) {
       var el = $(item.boxId);
       if (!el) return;
       el.addEventListener("click", function () {
         var effTop = resolveEffectiveTopView(state.connection || {});
-        var u = item.kind === "readonly" ? effTop.readonly_mcp_url || "" : effTop.mcp_url || "";
+        var u = effTop.mcp_url || "";
         if (!isSafeHttpsUrl(u)) return;
         copyText(u, null);
         showToast("已复制连接地址（仅限填入本人账号，请勿外发给他人或群聊）：" + u, false);
@@ -6784,7 +6713,6 @@
   var obState = {
     step: 1,
     host: "gemini",
-    chatgptTier: "workspace",
     hasCf: false,
     hasVps: false,
     activeRoute: "instant",
@@ -6856,7 +6784,6 @@
     var conn = (state && state.connection) || state || {};
     var gws = conn.gateways || state.gateways || {};
     var route = computeObRoute();
-    var isRo = obState.host === "chatgpt" && obState.chatgptTier === "personal";
     var gwKey = route === "cloudflare" ? "workers_dev" : route === "self_hosted" ? "self_hosted" : "instant";
     var gwObj = gws[gwKey] || {};
     var isGwReady = Boolean(
@@ -6865,21 +6792,16 @@
         gwObj.mcp_url
     );
     var baseMcp = "";
-    var baseRo = "";
     if (isGwReady) {
       baseMcp = gwObj.mcp_url;
-      baseRo = gwObj.readonly_mcp_url || gwObj.mcp_readonly_url || gwObj.mcp_url.replace(/\/mcp\/?$/, "/mcp/readonly");
     } else if (conn.public_https_ready && conn.mcp_url) {
       baseMcp = conn.mcp_url;
-      baseRo = conn.readonly_mcp_url || conn.mcp_readonly_url || conn.mcp_url.replace(/\/mcp\/?$/, "/mcp/readonly");
     }
     return {
       ready: Boolean(baseMcp && /^https:\/\//i.test(baseMcp)),
       gwReady: isGwReady,
-      url: isRo ? baseRo : baseMcp,
+      url: baseMcp,
       mcpUrl: baseMcp,
-      roUrl: baseRo,
-      isRo: isRo,
       route: route,
     };
   }
@@ -6894,15 +6816,9 @@
       b.classList.toggle("active", b.getAttribute("data-ob-lang") === curLang);
     });
 
-    // Sync Step 1 Host cards & ChatGPT sub-tier
+    // Sync Step 1 Host cards
     document.querySelectorAll("#ob-host-group [data-ob-host]").forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-ob-host") === obState.host);
-    });
-    if ($("ob-chatgpt-tier-wrap")) {
-      $("ob-chatgpt-tier-wrap").style.display = obState.host === "chatgpt" ? "flex" : "none";
-    }
-    document.querySelectorAll("#ob-chatgpt-tier-wrap [data-ob-cgpt-tier]").forEach(function (b) {
-      b.classList.toggle("active", b.getAttribute("data-ob-cgpt-tier") === obState.chatgptTier);
     });
 
     // Sync Step 1 Resource checkboxes & route summary
@@ -6951,12 +6867,7 @@
     // Step 2: URL & Host action buttons
     var tInfo = getObTargetUrl();
     if ($("ob-url-badge")) {
-      $("ob-url-badge").textContent =
-        obState.host === "chatgpt"
-          ? tInfo.isRo
-            ? "ChatGPT Read-Only"
-            : "ChatGPT MCP"
-          : "Gemini MCP";
+      $("ob-url-badge").textContent = obState.host === "chatgpt" ? "ChatGPT MCP" : "Gemini MCP";
     }
     if ($("ob-target-url-box")) {
       $("ob-target-url-box").textContent = tInfo.ready
@@ -7122,12 +7033,6 @@
         var h = btn.getAttribute("data-ob-host") === "chatgpt" ? "chatgpt" : "gemini";
         obState.host = h;
         if (typeof switchHostScene === "function") switchHostScene(h);
-        renderObDynamicState();
-      });
-    });
-    document.querySelectorAll("#ob-chatgpt-tier-wrap [data-ob-cgpt-tier]").forEach(function (btn) {
-      btn.addEventListener("click", function () {
-        obState.chatgptTier = btn.getAttribute("data-ob-cgpt-tier") === "personal" ? "personal" : "workspace";
         renderObDynamicState();
       });
     });
@@ -7297,7 +7202,7 @@
     if ($("ob-copy-cgpt-work-btn")) {
       $("ob-copy-cgpt-work-btn").addEventListener("click", function () {
         var tInfo = getObTargetUrl();
-        var btnTarget = tInfo.isRo ? $("copy-chatgpt-assist-ro-btn") : $("copy-chatgpt-assist-full-btn");
+        var btnTarget = $("copy-chatgpt-assist-full-btn");
         if (btnTarget && !btnTarget.disabled) {
           btnTarget.click();
         } else if (tInfo.ready) {

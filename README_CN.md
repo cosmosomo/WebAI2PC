@@ -42,7 +42,7 @@
 2. **双击启动并复制地址**：Windows 双击 `一键启动_Cosmos_MCP.bat`（macOS / Linux 运行 `./start_cosmos_mcp.sh`），自动打开本地控制台 `http://127.0.0.1:8096/`，并默认调用系统自带的 **OpenSSH** 客户端建立加密反向隧道（本机 `Ed25519` 密钥 + `SSHv2` + `HTTPS/TLS` + `OAuth 2.1 PKCE S256`），生成免登录固定地址 `https://<域名>/mcp`（首次双击若出现 Windows SmartScreen 提示，点击「更多信息 -> 仍要运行」即可）。
 3. **粘贴到网页端连接器并授权**（**注意：请勿把 `/mcp` 地址直接粘贴到浏览器地址栏里打开；控制台复制出的连接地址与接入指令仅限填入本人登录的 AI 账号，请勿截图或粘贴发到群聊、公开帖子与 Issue**）：
    - **网页版 Gemini & 手机端**：打开 [https://gemini.google.com/customize/connectors](https://gemini.google.com/customize/connectors)（或左下角菜单 `Personal Intelligence -> Connected Apps`），点右上角 `+ Custom`，把 `https://<域名>/mcp` 粘贴到 **`MCP Server URL`** 配置栏点 `Next` 授权（同机浏览器直接点「本机一键允许」），再把该连接器的 `App actions` 设为 `Always allow`。新对话首句输入 `@你在连接器里填写的名称`（例如 `@WebAI2PC`）即可调用；同账号手机端 Gemini App 自动同步可用。
-   - **网页版 ChatGPT（`Work` 模式一键配置 · 日常干活用 `Chat` 模式）**：在控制台网关就绪后点 **「复制一键配置提示词（发给 Work）」**（个人只读账号点 **「复制只读配置提示词（发给 Work）」**），粘贴发给新建的网页版 ChatGPT `Work` 模式对话，由 `@Plugin Creator` 按标准 OAuth 2.1 完成安装验证（若所在工作区对外部自定义 MCP 返回 `403`，提示词会自动利用本机可撤销 `cmcp_` 服务端密钥改由 `ChatGPT Sites` 部署仅本人可见私有 `/mcp` 插件并补齐 `SKILL.md`）。安装完成后全账号互通：日常在普通 `Chat` 模式输入 `@WebAI2PC` 零扣 `Work / Codex` 额度，跨应用长程交付与定时任务用 `Work` 模式调用，首次调用 `pc_get_status` 验证。
+   - **网页版 ChatGPT（设置页 15 秒直连 或 `Work` 单回合部署 · 日常干活用 `Chat` 模式）**：允许外部自定义 MCP 的账号直接粘贴 `https://<域名>/mcp` 到连接器设置页按 OAuth 2.1 直连；若所在工作区对外部自定义 MCP 返回 `403`（或希望 AI 一键代配），在控制台网关就绪后点 **「复制一键配置提示词（发给 Work）」**，粘贴发给任意 ChatGPT `Work` 模式对话，即可直接调用内置 `ChatGPT Sites`（免安装 `Plugin Creator`）利用本机可撤销 `cmcp_` 服务端密钥单回合部署私有 `/mcp` 桥接并轮询至 `has_mcp=true`。安装完成后新开普通 `Chat` 对话输入 `@WebAI2PC` 调用 `pc_get_status` 即可零扣 `Work / Codex` 额度日常使用，跨应用长程交付与定时任务用 `Work` 模式。
 
 ### 懒得自己装？复制一句话发给你的 AI / Agent 帮你配好
 
@@ -61,8 +61,8 @@
 | 目标宿主与客户端 | 官方账号与平台权限条件 | 推荐连接端点 | 可用能力范围 |
 | :- | :- | :- | :- |
 | **网页版 Google Gemini、定时任务 & 手机 App** | 符合条件的**个人 Google 账号**（年满 `18` 岁、开启 **Keep Activity / 历史记录** 且处于支持地区，详见 [Google 官方帮助 #17209137](https://support.google.com/gemini/answer/17209137?hl=en&co=GENIE.Platform%3DDesktop)）；企业组织通过 [Gemini Enterprise Custom MCP 数据存储](https://docs.cloud.google.com/gemini/enterprise/docs/connectors/custom-mcp-server/set-up-custom-mcp-server) 接入 | `https://<域名>/mcp` | 完整开放 **16 项核心读写与执行工具**，桌面网页、Scheduled Actions 与同账号 Android / iOS Gemini App 同步可用 |
-| **网页版 ChatGPT（Business / Team / Enterprise / Edu 工作区）** | 工作区网页版订阅；由工作区 Admin/Owner（或 Enterprise/Edu 经 RBAC 授权成员）添加自定义 MCP 插件（详见 [OpenAI 官方帮助 #12584461](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)） | `https://<域名>/mcp` | 完整开放 **16 项核心读写与执行工具**；日常 `Chat` 模式零消耗 `Work / Codex` 额度，长程任务与定时任务用 `Work` 模式 |
-| **网页版 ChatGPT（个人 Plus / Pro 订阅）** | 个人 Plus / Pro 网页版账号（OpenAI 当前对个人版自定义远程 MCP 默认仅放行 `read/fetch` 只读操作，详见 [OpenAI 官方帮助 #12584461](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)） | `https://<域名>/mcp/readonly` | 按 [RFC 8707](https://datatracker.ietf.org/doc/html/rfc8707) `server:read` 受众隔离固定暴露 **12 项纯只读检索与文档读取工具** |
+| **网页版 ChatGPT（设置页 OAuth 直连）** | 允许外部自定义 MCP 连接器的付费网页版账号（详见 [OpenAI 官方帮助 #12584461](https://help.openai.com/en/articles/12584461-connecting-custom-mcp-servers-in-chatgpt)） | `https://<域名>/mcp` | 约 15 秒按 OAuth 2.1 开放全部 **16 项核心读写与执行工具**；日常 `Chat` 模式零消耗 `Work / Codex` 额度，长程与定时任务用 `Work` 模式 |
+| **网页版 ChatGPT（工作区 `403` 内置 `ChatGPT Sites` 桥接）** | 限制外部自定义 MCP（返回 `403`）但开启 `Work` 模式（`ChatGPT Sites`）的工作区账号 | `https://<域名>/mcp` | 复制一键配置提示词发给 `Work` 单回合部署私有 `ChatGPT Sites` 桥接（服务端 `cmcp_` 密钥），完整透传 **16 项核心工具**（本地可随时在 Studio `0.1s` 切只读） |
 | **本地 `stdio` 客户端（Claude Desktop / Cursor / Gemini CLI / Codex CLI）** | 本机 Python `3.10+` 环境（仓库内置 `manifest.json`） | `cosmos-mcp stdio --workspace <目录>` | 通过本地父子进程绑定 `stdio` 协议提供完整 **16 项核心工具** |
 
 ## 一句话实机效果 · 复制提示词即刻复现
@@ -151,7 +151,7 @@ WebAI2PC 在协议与系统底层强制执行多重隔离：公网隧道硬性�
 | :- | :- |
 | **[实测兼容性与能力边界矩阵（COMPATIBILITY.md）](COMPATIBILITY.md)** | 各大宿主账号要求、Windows/macOS/Linux、16 项工具、Office/多模态格式与 6 矩阵 CI 实测表 |
 | [01. 网页版 Gemini 与手机远程连接教程](docs/01_网页版Gemini与手机远程连接教程.md) | 下载启动、免审批 `Always allow` 总开关与手机端同步控机 |
-| [02. 网页版 ChatGPT 工作区与个人只读接入教程](docs/02_网页版ChatGPT工作区与个人只读接入教程.md) | `/mcp` 全量模式与 `/mcp/readonly` 只读模式配置、`Chat` 与 `Work` 模式分工 |
+| [02. 网页版 ChatGPT 快速接入与 Chat / Work 分工教程](docs/02_网页版ChatGPT工作区与个人只读接入教程.md) | 15 秒设置页 OAuth 直连、`Work` 内置 `ChatGPT Sites` 单回合部署与 `Chat` / `Work` 分工 |
 | [03. 本地控制台面板与扩展包指南](docs/03_Cosmos_Studio面板与扩展包指南.md) | 4 档安全模式、目录分层、浏览器与桌面扩展包、Docker / Windows Sandbox |
 | [04. 三大连接通道选型与网络排障手册](docs/04_三大连接通道选型与网络排障手册.md) | OpenSSH 免登录固定通道、Cloudflare 专属固定网关、自有 VPS `24h` 主站与排障 |
 | [05. 多智能体并行与实战工作流教程](docs/05_多智能体并行子任务与实战工作流教程.md) | Skills 守则导入、Office 保真修订、多路并行子任务实战 |

@@ -473,7 +473,9 @@ def test_studio_dual_subchannels_endpoint_secret_debug_and_actions(tmp_path: Pat
     assert "cmcp_" in oc_body["prompt"]
     assert f"https://primary-fixed.srv.us/u/{ep_sec}/mcp" in oc_body["prompt"]
     assert "skills/webai2pc/SKILL.md" in oc_body["prompt"]
-    assert "[@Plugin Creator](plugin://plugin-creator@openai-curated-remote?remotePluginId=plugin_connector_1p_e1a10c53223481918a42f1510ec46c1e)" in oc_body["prompt"]
+    assert "sites.get_deployment_status" in oc_body["prompt"]
+    assert "has_mcp=true" in oc_body["prompt"]
+    assert "plugin_connector_1p_" not in oc_body["prompt"]
 
 
 def test_c_token_mcp_path_disabled_by_default_stealth_404(tmp_path: Path) -> None:

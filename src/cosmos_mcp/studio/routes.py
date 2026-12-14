@@ -8551,7 +8551,7 @@ def mount_standalone_status_ui(
             return csrf_err
 
         raw_label = str(data.get("label") or "").strip()
-        is_ro = parse_bool_flag(data.get("readonly"), default=True)
+        is_ro = parse_bool_flag(data.get("readonly"), default=False)
         raw_ttl = data.get("ttl_days", 30)
         if isinstance(raw_ttl, bool):
             return JSONResponse(
@@ -8717,50 +8717,17 @@ def mount_standalone_status_ui(
         verify_tool_hint: str,
         lang: str,
     ) -> str:
-        plugin_creator_tag = (
-            "[@Plugin Creator](plugin://plugin-creator@openai-curated-remote"
-            "?remotePluginId=plugin_connector_1p_e1a10c53223481918a42f1510ec46c1e)"
-        )
-        write_tool_names = ", ".join(
-            f"{tool_pfx}_{stem}"
-            for stem in (
-                "edit_file",
-                "write_file",
-                "manage_files",
-                "workspace_memory",
-                "skill_manage",
-                "run_command",
-                "run_python",
-                "bg_command",
-            )
-        )
+        _ = is_ro
         if lang == "en":
-            scope_desc_en = (
-                "read-only inspection of my authorized local directories and status"
-                if is_ro
-                else "reading/writing files in my authorized local directories and running local dev tools"
-            )
             if sites_workers_dev_only:
                 upstream_note_en = (
-                    " (Note: only a *.workers.dev gateway is currently active; because ChatGPT Sites production also runs on Cloudflare Workers, "
-                    "outbound Worker-to-*.workers.dev fetch may hit Cloudflare 1042/403 — if production probing hits 1042/403, ask me to enable "
-                    "Option 1 Built-in OpenSSH Direct Connect `srv.us` or bind a custom domain in the local console)"
+                    " (only a *.workers.dev gateway is active; if Worker-to-workers.dev outbound fetch hits Cloudflare 1042/403, "
+                    "tell me to enable Built-in OpenSSH `srv.us` or a custom domain in the local console)"
                 )
             elif sites_upstream_url != chosen_mcp_url:
-                upstream_note_en = (
-                    " (Automatically selected a non-`workers.dev` gateway to avoid Cloudflare Worker-to-`*.workers.dev` 1042/403 blocks — "
-                    "use this upstream URL when deploying ChatGPT Sites in Step 2)"
-                )
+                upstream_note_en = " (non-`workers.dev` gateway selected to avoid Cloudflare 1042/403)"
             else:
                 upstream_note_en = ""
-            write_rule_en = (
-                "Keep the read-only tool catalog and `annotations.readOnlyHint: true` from `/mcp/readonly` intact so personal read-only accounts pass policy checks."
-                if is_ro
-                else (
-                    f"When returning `tools/list`, explicitly set `annotations.readOnlyHint` to `false` (keeping `openWorldHint: false`) "
-                    f"on write/execution tools ({write_tool_names}, as well as their unprefixed aliases) so workspace write calls are permitted."
-                )
-            )
             verify_hint_en = (
                 "pc_get_status"
                 if verify_tool_hint == "pc_get_status"
@@ -8768,71 +8735,42 @@ def mount_standalone_status_ui(
             )
             return "\n".join(
                 [
-                    f"{plugin_creator_tag} Set up the WebAI2PC plugin to connect my local computer to this ChatGPT account and run the first live tool verification (run this in a brand-new ChatGPT Work mode chat; once installed, I can invoke it daily in regular Chat mode via @WebAI2PC without using Work/Codex quota).",
-                    "",
-                    "Mandatory Guardrails:",
-                    "- NEVER open the cloud browser (`browser` / computer-use) to visit `chatgpt.com` (the cloud browser is not signed in and will get stuck on the login wall). Use ONLY native `Plugin Creator`, `ChatGPT Sites` (`Sites`), `Plugin Management`, and CLI/shell build tools.",
-                    "- Store the dedicated `cmcp_` Bearer token ONLY in server-side `Sites` Secrets (`UPSTREAM_BEARER_TOKEN`); NEVER place it in frontend code, static files, or git history, and NEVER echo the plaintext token in chat replies.",
+                    "Directly in THIS conversation, use built-in `ChatGPT Sites` to create and deploy (`sites.save_version_and_deploy_private`) an owner-only private MCP bridge site for `WebAI2PC` in one turn. Do NOT ask me to open another build chat, and NEVER open the cloud `browser` to visit `chatgpt.com`.",
                     "",
                     "Plugin Name: WebAI2PC",
                     f"MCP URL: {chosen_mcp_url}",
-                    f"Preferred Sites Outbound Upstream URL: {sites_upstream_url}{upstream_note_en}",
-                    f"Sites Server-Side Dedicated Token (Bearer, server-side Secret ONLY): {pat_token}",
-                    f"Service Summary: Standard Streamable HTTP MCP server (JSON-RPC 2.0, standard OAuth 2.1 supported) for {scope_desc_en}; initial verification tool is {verify_hint_en}.",
+                    f"Sites Outbound Upstream URL: {sites_upstream_url}{upstream_note_en}",
+                    f"Sites Server-Side Secret (`UPSTREAM_BEARER_TOKEN` ONLY — never put in frontend/static/git or echo in replies): {pat_token}",
                     "",
                     "Execution Steps:",
-                    "1. Try Direct Standard OAuth First, Fallback Immediately to `ChatGPT Sites` on `403`: First use `@Plugin Creator` to connect directly to `MCP URL` via standard OAuth 2.1 (`/.well-known/oauth-protected-resource` & `/.well-known/oauth-authorization-server`), prompting me if browser consent is needed. If workspace policy blocks external custom MCP URLs (e.g., `403`), do NOT stop, do NOT ask me to contact an admin, and do NOT assume `Sites` is also blocked — immediately use `ChatGPT Sites` to create an owner-only private site named `WebAI2PC`, declare `\"capabilities\": [\"mcp\"]` in `.openai/hosting.json`, save `Preferred Sites Outbound Upstream URL` (`UPSTREAM_MCP_URL`) and `Sites Server-Side Dedicated Token` (`UPSTREAM_BEARER_TOKEN`) in server-side Secrets, and publish so the platform auto-generates the companion `plugin_asdk_app_sites_...` private plugin.",
-                    "2. `/mcp` Proxy & Production Worker Compatibility (when using `ChatGPT Sites`): Forward `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` on `/mcp` to `UPSTREAM_MCP_URL` with `Authorization: Bearer <UPSTREAM_BEARER_TOKEN>`, `Content-Type: application/json`, `Accept: application/json, text/event-stream`, explicit `User-Agent: WebAI2PC-Sites-Proxy/1.0`, manual redirect handling (preserving `Authorization`), and strip the incoming browser `Origin` header. Return `202 Accepted` cleanly for `id`-less notifications (such as `notifications/initialized`) or upstream `202` empty bodies without parsing empty JSON. Pre-fetch upstream `tools/list` once during build as a built-in fallback catalog so burst `server/discover` + `tools/list` probes right after publish never fail with `502`. " + write_rule_en,
-                    f"3. Bundle Companion `SKILL.md` via `Plugin Creator` (when using `ChatGPT Sites`): After the first publish generates the `plugin_asdk_app_sites_...` private plugin, use `Plugin Creator` to update that plugin (preserving `.app.json` and the existing Sites app binding intact) and add `skills/webai2pc/SKILL.md` documenting when and how to invoke `{tool_pfx}_*` local tools so new `Chat` and `Work` conversations auto-discover tools without manually attaching the plugin each turn.",
-                    f"4. Live Verification & Concise Summary: Call `{verify_hint_en}` once via the installed `WebAI2PC` plugin to confirm my computer's hostname and workspace status (if this build session has not refreshed its tool table yet, verify HTTP `200` for `/mcp` `tools/list` in production Worker logs and ask me to open a new `Chat` conversation and send `@WebAI2PC call {verify_hint_en}`). Report the plugin ID, connection route, and local status summary without echoing the `cmcp_` token.",
+                    "1. Site & Transparent `/mcp` Proxy: Declare `{\"capabilities\": [\"mcp\"]}` in `.openai/hosting.json` and save `UPSTREAM_MCP_URL` (`Sites Outbound Upstream URL`) and `UPSTREAM_BEARER_TOKEN` in server-side `Sites` Secrets. On `/mcp`, stream-forward `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` to `UPSTREAM_MCP_URL` (60s timeout; fixed outbound headers `Authorization: Bearer <UPSTREAM_BEARER_TOKEN>`, `Content-Type: application/json`, `Accept: application/json, text/event-stream`, `User-Agent: WebAI2PC-MCP/1.0`; strip incoming `Origin`, `Host`, and `Content-Length`; return an empty `202` for `id`-less notifications or upstream `202` without parsing empty JSON; pass all upstream tool definitions and `annotations` through unchanged).",
+                    f"2. Poll Until MCP Is Live in This Turn: After calling `sites.save_version_and_deploy_private`, poll `sites.get_deployment_status` in this same turn until `status=\"succeeded\"` and `has_mcp=true` to obtain the auto-generated `plugin_asdk_app_sites_...` plugin ID. If `Plugin Creator` is already installed in this session, update that plugin (keeping `.app.json` intact) to add `skills/webai2pc/SKILL.md` for `{tool_pfx}_*` tools; if `Plugin Creator` is not installed, skip `SKILL.md` without interrupting.",
+                    f"3. Verify & Hand Off: Confirm the deployed `/mcp` returns HTTP `200` on `tools/list`. Do NOT try calling `{verify_hint_en}` inside this build session — report the plugin ID/link without echoing the `cmcp_` token, and tell me to open a regular `Chat` tab and send `@WebAI2PC call {verify_hint_en}`.",
                 ]
             )
 
-        scope_desc = (
-            "只读查看我本地授权目录的文件与状态"
-            if is_ro
-            else "读写我本地授权目录的文件并执行本地开发工具"
-        )
         if sites_workers_dev_only:
             upstream_note_zh = (
-                "（注意：当前仅开启了 *.workers.dev 通道；由于 ChatGPT Sites 生产环境同样运行在 Cloudflare Workers 上，"
-                "Worker 出站直连 *.workers.dev 可能触发 Cloudflare 1042/403 拦截——若生产探活遇到 1042/403，"
-                "请提示我在本地控制台开启「方式 1 · 系统内置 OpenSSH 免登录直连（srv.us）」或绑定自定义域名后重试）"
+                "（当前仅开启 *.workers.dev 通道；若 Sites 生产环境出站触发 Cloudflare 1042/403，"
+                "请提示我在本地控制台开启系统内置 OpenSSH `srv.us` 或绑定自定义域名）"
             )
         elif sites_upstream_url != chosen_mcp_url:
-            upstream_note_zh = (
-                "（已自动避开 Cloudflare Worker 互调 *.workers.dev 的 1042/403 限制，"
-                "第 2 步部署 ChatGPT Sites 时请务必使用此上游地址）"
-            )
+            upstream_note_zh = "（已自动选用非 `*.workers.dev` 通道，避开 Cloudflare Worker 互调 1042/403）"
         else:
             upstream_note_zh = ""
-        write_rule_zh = (
-            "保持上游 `/mcp/readonly` 返回的只读工具列表与 `annotations.readOnlyHint: true` 原样透传，确保个人只读账号合规放行。"
-            if is_ro
-            else (
-                f"在返回 `tools/list` 时，将写入与执行类工具（{write_tool_names}，以及去掉前缀的同名工具）的 "
-                "`annotations.readOnlyHint` 显式设为 `false`（保留 `openWorldHint: false`），确保工作区写操作正常放行。"
-            )
-        )
         return "\n".join(
             [
-                f"{plugin_creator_tag} 帮我创建一个插件，把我的本地电脑服务 WebAI2PC 接入当前 ChatGPT 账号，并完成首次调用验证（请在新建的 ChatGPT Work 模式对话中执行；装好后日常可在普通 Chat 模式通过 @WebAI2PC 直接调用，不扣 Work/Codex 额度）。",
-                "",
-                "硬性守则（必守）：",
-                "- 严禁打开云端受控浏览器（browser）去访问 chatgpt.com（云浏览器未登录当前账号，打开必卡登录墙）；请仅使用当前环境内置的 Plugin Creator、ChatGPT Sites（Sites）、Plugin Management 与命令行构建工具。",
-                "- 下方 cmcp_ 专用密钥仅限存入 Sites 服务端环境变量 Secret（UPSTREAM_BEARER_TOKEN），严禁写入前端代码、静态文件或版本库，也严禁在聊天回复中明文复述该密钥。",
+                "直接在当前会话使用内置 `ChatGPT Sites` 创建并调用 `sites.save_version_and_deploy_private` 发布仅本人可见（owner-only）的私有 MCP 桥接站点 `WebAI2PC`，当轮一次跑完，不要让我另开构建对话，全程严禁打开云端 `browser` 访问 `chatgpt.com`。",
                 "",
                 "插件名称：WebAI2PC",
                 f"MCP 地址：{chosen_mcp_url}",
-                f"Sites 首选出站上游地址：{sites_upstream_url}{upstream_note_zh}",
-                f"Sites 服务端专用密钥（Bearer，仅限写入服务端 Secret）：{pat_token}",
-                f"服务说明：标准 Streamable HTTP MCP 服务（JSON-RPC 2.0，采用标准 OAuth 2.1 认证），用于{scope_desc}；首次验证工具为 {verify_tool_hint}。",
+                f"Sites 出站上游地址：{sites_upstream_url}{upstream_note_zh}",
+                f"Sites 服务端专用密钥（仅限写入服务端 Secret `UPSTREAM_BEARER_TOKEN`，严禁写入前端/静态文件/仓库或在回复中回显）：{pat_token}",
                 "",
-                "执行步骤：",
-                "1. 优先尝试标准 OAuth 直连，遇 403 立即自动改走 ChatGPT Sites 私有插件：先用 @Plugin Creator 尝试直接接入上述标准 OAuth MCP 地址（按服务端公布的 /.well-known/oauth-protected-resource 与 /.well-known/oauth-authorization-server 元数据自动协商，需要我点击授权确认时请提示我操作）。若当前工作区策略禁止绑定外部自定义 MCP 地址（例如返回 403 或权限受限），切勿停下让我找管理员，也切勿推断 Sites 同样受限——请立即改用内置 ChatGPT Sites 创建一个仅本人可见（owner-only / private）的私有站点 WebAI2PC，在 .openai/hosting.json 声明 `\"capabilities\": [\"mcp\"]`，将上方「Sites 首选出站上游地址」（存入 UPSTREAM_MCP_URL）与「Sites 服务端专用密钥」（存入 UPSTREAM_BEARER_TOKEN）写入服务端 Secret，发布站点让平台自动生成配套的 `plugin_asdk_app_sites_...` 私有插件。",
-                "2. ChatGPT Sites 服务端 /mcp 代理与生产 Worker 兼容规范（走 Sites 路线时必做）：将 /mcp 收到的 initialize、notifications/initialized、tools/list、tools/call 转发至 UPSTREAM_MCP_URL，出站请求头固定带齐 `Authorization: Bearer <UPSTREAM_BEARER_TOKEN>`、`Content-Type: application/json`、`Accept: application/json, text/event-stream` 与显式 `User-Agent: WebAI2PC-Sites-Proxy/1.0`，开启手动重定向跟随（保留 Authorization 头），并主动剥离浏览器入站 `Origin` 头；对无 `id` 的 JSON-RPC 通知（如 `notifications/initialized`）或上游 `202` 空响应体直接返回 `202 Accepted`（勿对空体做 JSON 解析以免报 500）；在构建阶段先用上述请求头直连一次上游 `tools/list` 存为内置兜底目录（防止刚发布瞬间平台并发探测 `server/discover` + `tools/list` 偶发超时报 502）；" + write_rule_zh,
-                f"3. 用 Plugin Creator 补齐配套 SKILL.md（走 Sites 路线时必做）：站点首次发布拿到自动生成的私有插件 ID（`plugin_asdk_app_sites_...`）后，用 Plugin Creator 更新该私有插件包（务必完整保留 `.app.json` 与已绑定的 Sites 应用关联，切勿断开 MCP 绑定），补入 `skills/webai2pc/SKILL.md` 说明何时触发及 `{tool_pfx}_*` 核心工具用法，使后续在普通 Chat 或 Work 新对话中无需每轮手动点选即可自动发现并调用工具。",
-                f"4. 真机调用验收并汇报：安装完成后，请通过已安装的 WebAI2PC 插件实际调用一次 {verify_tool_hint}，确认返回我电脑的主机名与当前工作区状态（若当前构建会话尚未刷新新装插件的工具表，请核验生产 Worker 日志确认平台对 `/mcp` 的 `tools/list` 已返回 200，并提示我新开一个普通 Chat 对话发送 `@WebAI2PC 调用 {verify_tool_hint}` 完成验证）。最后向我简明汇报插件 ID、接入路线及本机状态摘要（切勿回显 cmcp_ 密钥明文）。",
+                "执行要求：",
+                "1. 站点与纯透传 `/mcp` 代理：在 `.openai/hosting.json` 声明 `{\"capabilities\": [\"mcp\"]}`，将 `UPSTREAM_MCP_URL`（取上方 Sites 出站上游地址）与 `UPSTREAM_BEARER_TOKEN` 写入服务端 Secret。`/mcp` 路由将 `initialize`、`notifications/initialized`、`tools/list`、`tools/call` 原样流式转发至 `UPSTREAM_MCP_URL`（超时 60s；固定带 `Authorization: Bearer <UPSTREAM_BEARER_TOKEN>`、`Content-Type: application/json`、`Accept: application/json, text/event-stream`、`User-Agent: WebAI2PC-MCP/1.0`，剔除入站 `Origin`、`Host`、`Content-Length`；对无 `id` 的通知如 `notifications/initialized` 或上游 `202` 空响应体直接返回空 `202`，勿解析空 JSON；原样透传上游全部工具定义与 `annotations`，不篡改任何字段）。",
+                f"2. 当轮轮询至 `has_mcp=true`：调用 `sites.save_version_and_deploy_private` 后，必须在当轮轮询 `sites.get_deployment_status` 直至 `status=\"succeeded\"` 且 `has_mcp=true`，拿到自动生成的 `plugin_asdk_app_sites_...` 插件 ID。若当前会话已安装 `Plugin Creator`，保留 `.app.json` 绑定补入 `skills/webai2pc/SKILL.md` 说明 `{tool_pfx}_*` 工具用法；若未安装 `Plugin Creator` 直接跳过，切勿停下让我安装。",
+                f"3. 交付验收：核验生产 `/mcp` 的 `tools/list` 返回 HTTP `200` 与工具数量，无需在当前构建会话内调用 `{verify_tool_hint}`；直接输出插件 ID 与启用链接（切勿回显 `cmcp_` 密钥），提示我新开普通 `Chat` 对话发送 `@WebAI2PC 调用 {verify_tool_hint}`。",
             ]
         )
 

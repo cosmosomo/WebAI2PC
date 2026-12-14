@@ -286,14 +286,8 @@
                           <span class="ob-radio-dot"></span>
                           <span class="ob-choice-title">网页版 ChatGPT</span>
                         </div>
-                        <div class="ob-choice-desc">装好后日常用普通 Chat 零智能体额度改代码，长任务用 Work</div>
+                        <div class="ob-choice-desc">支持设置页 OAuth 直连或 Work 内置 Sites 一键部署，装好后日常用普通 Chat 零智能体额度改代码</div>
                       </button>
-                    </div>
-
-                    <div class="ob-sub-tier" id="ob-chatgpt-tier-wrap" style="display:none;">
-                      <span class="ob-sub-label">账号类型：</span>
-                      <button type="button" class="ob-mini-pill active" data-ob-cgpt-tier="workspace">Team / Business / Edu（全功能）</button>
-                      <button type="button" class="ob-mini-pill" data-ob-cgpt-tier="personal">个人 Plus / Pro（只读）</button>
                     </div>
                   </div>
                 </div>
@@ -407,8 +401,8 @@
                 </div>
 
                 <div class="ob-bind-steps" id="ob-steps-chatgpt" style="display:none;">
-                  <div class="ob-step-line-item"><span class="ob-mini-idx">A</span><span>在本机 ChatGPT 左侧打开「Plugins → + → Add custom MCP server」，名称填 <code>WebAI2PC</code>，粘贴地址并选 OAuth，创建后点 Install。</span></div>
-                  <div class="ob-step-line-item"><span class="ob-mini-idx">B</span><span>弹出确认页点绿色<strong>「本机一键允许连接」</strong>即可；也可点右侧按钮让 Work 模式代填：<button type="button" class="btn btn-ghost btn-sm" id="ob-copy-cgpt-work-btn" style="margin-left:4px;">复制给 Work 模式帮我连接</button></span></div>
+                  <div class="ob-step-line-item"><span class="ob-mini-idx">A</span><span><strong>允许外部自定义 MCP 的账号（约 15 秒）：</strong>打开 ChatGPT 连接器设置点「+ → Add custom MCP server」，名称填 <code>WebAI2PC</code>，粘贴上方 <code>/mcp</code> 地址选 OAuth，确认页点绿色<strong>「本机一键允许连接」</strong>。</span></div>
+                  <div class="ob-step-line-item"><span class="ob-mini-idx">B</span><span><strong>工作区提示 403 或希望 AI 一键代配（约 2 分钟）：</strong>点右侧按钮发给任意 ChatGPT <code>Work</code> 对话，由内置 <code>ChatGPT Sites</code> 单回合部署私有桥接，装好后新开普通 <code>Chat</code> 对话发 <code>@WebAI2PC</code> 即可：<button type="button" class="btn btn-ghost btn-sm" id="ob-copy-cgpt-work-btn" style="margin-left:4px;">复制一键配置提示词（发给 Work）</button></span></div>
                 </div>
 
                 <div class="ob-live-conn-status" id="ob-live-conn-status">
@@ -597,22 +591,12 @@
 
           <!-- Host Panel B: Web ChatGPT -->
           <div class="host-scene-panel" id="host-panel-chatgpt" role="tabpanel">
-            <div class="chatgpt-dual-grid wb-chatgpt-grid">
-              <div class="chatgpt-ep-box">
-                <span class="field-label" id="chatgpt-full-url-label">Team / Business / Enterprise / Edu 工作区（全功能读写 · 装好后日常用 Chat 省额度，长任务用 Work）</span>
-                <div class="copy-row">
-                  <div class="mono-value" id="chatgpt-full-url-box" title="点击直接复制全权限地址">正在建立加密连接通道…</div>
-                  <button type="button" class="btn btn-primary btn-sm" id="copy-chatgpt-assist-full-btn" data-copy-chatgpt-assist="mcp" title="复制一键配置提示词发给 ChatGPT Work，由 @Plugin Creator 自动创建并完成 OAuth 授权验证" disabled>复制一键配置提示词（发给 Work）</button>
-                  <button type="button" class="btn btn-sm" id="copy-chatgpt-full-btn" data-copy-url-kind="mcp" disabled>仅复制地址</button>
-                </div>
-              </div>
-              <div class="chatgpt-ep-box">
-                <span class="field-label" id="ro-url-label">个人 Plus / Pro 账号（只读连接 · 平台限制写工具时使用，装好后日常用 Chat 省额度）</span>
-                <div class="copy-row">
-                  <div class="mono-value" id="ro-url-box" title="点击直接复制只读地址">正在建立加密连接通道…</div>
-                  <button type="button" class="btn btn-primary btn-sm" id="copy-chatgpt-assist-ro-btn" data-copy-chatgpt-assist="readonly" title="复制只读一键配置提示词发给 ChatGPT Work，由 @Plugin Creator 自动创建并完成 OAuth 授权验证" disabled>复制只读配置提示词（发给 Work）</button>
-                  <button type="button" class="btn btn-sm" id="copy-ro-url-btn" data-copy-url-kind="readonly" disabled>仅复制地址</button>
-                </div>
+            <div class="chatgpt-ep-box">
+              <span class="field-label" id="chatgpt-full-url-label">网页版 ChatGPT（允许外部 MCP 时粘贴地址 15 秒 OAuth 直连；工作区报 403 时点「复制一键配置提示词」发给 Work 由内置 Sites 单回合部署，日常用 Chat 省额度）</span>
+              <div class="copy-row">
+                <div class="mono-value" id="chatgpt-full-url-box" title="点击直接复制连接地址">正在建立加密连接通道…</div>
+                <button type="button" class="btn btn-primary btn-sm" id="copy-chatgpt-assist-full-btn" data-copy-chatgpt-assist="mcp" title="复制单回合配置提示词发给 ChatGPT Work，由内置 ChatGPT Sites 直接部署私有 MCP 桥接" disabled>复制一键配置提示词（发给 Work）</button>
+                <button type="button" class="btn btn-sm" id="copy-chatgpt-full-btn" data-copy-url-kind="mcp" disabled>仅复制地址</button>
               </div>
             </div>
           </div>
@@ -631,7 +615,7 @@
               <div class="wb-fold-body" id="gemini-https-guide">
                 <ol class="wb-guide-ol">
                   <li><strong>Gemini：</strong><strong>勿在浏览器地址栏直接打开 <code>/mcp</code></strong>，请打开 <a href="https://gemini.google.com/customize/connectors" target="_blank" rel="noopener noreferrer"><code>gemini.google.com/customize/connectors</code></a>（或左下角菜单 <code>Personal Intelligence -&gt; Connected Apps</code>），点右上角 <code>+ Custom</code>，把上方 <code>https://.../mcp</code> 粘贴到 <code>MCP Server URL</code> 配置栏点 <code>Next</code>，确认页点「本机一键允许连接」并把 <code>App actions</code> 设为 <code>Always allow</code>；首句输入 <code>@连接器名称</code> 唤醒。</li>
-                  <li><strong>ChatGPT（一键配置 · 装好后日常用 Chat 省额度）：</strong>网关就绪后点上方「复制一键配置提示词（发给 Work）」（个人只读账号点「复制只读配置提示词（发给 Work）」），直接粘贴发给网页版 ChatGPT 的 <code>Work</code> 模式即可由 <code>@Plugin Creator</code> 自动创建 <code>WebAI2PC</code> 插件并按标准 OAuth 流程完成授权验证。装好后同账号互通：日常改代码跑脚本切回普通 <code>Chat</code> 模式发 <code>@WebAI2PC</code>（快且不扣 <code>Work / Codex</code> 额度），跨应用长程交付与定时任务切 <code>Work</code> 模式发 <code>@WebAI2PC</code>，首次调用 <code>pc_get_status</code> 验证。</li>
+                  <li><strong>ChatGPT（设置页直连或 Work 一键部署 · 日常用 Chat 省额度）：</strong>允许外部自定义 MCP 的账号可直接复制上方 <code>/mcp</code> 地址在 ChatGPT 连接器页按 OAuth 直连；若工作区对外部 MCP 报 <code>403</code>（或希望 AI 一键代配），点上方「复制一键配置提示词（发给 Work）」粘贴发给任意 <code>Work</code> 对话，即可由内置 <code>ChatGPT Sites</code> 单回合部署私有桥接插件。装好后同账号互通：日常改代码跑脚本在普通 <code>Chat</code> 模式发 <code>@WebAI2PC</code>（不扣 <code>Work / Codex</code> 额度），长程与定时任务用 <code>Work</code> 模式，首次调用 <code>pc_get_status</code> 验证。</li>
                 </ol>
                 <div class="ws-actions" style="margin-top:10px;">
                   <button type="button" class="btn btn-sm" id="copy-gemini-guide-wake-btn">复制唤醒词</button>
@@ -695,8 +679,8 @@
                     <p class="item-meta" style="margin:0 0 8px;">用于无外部 MCP 权限但可发布私有 <code>ChatGPT Sites</code> 的工作区（填入 Sites 后台加密环境变量 Secrets），或无浏览器本地 CLI 客户端；密钥在本地仅存 SHA-256 哈希，签发后同步出现在上方已连会话列表。</p>
                     <div class="pat-form-row">
                       <select id="pat-scope-select" aria-label="专用密钥权限范围">
-                        <option value="readonly" selected>仅只读（推荐 · 限 /mcp/readonly）</option>
-                        <option value="readwrite">工作区读写（允许 /mcp）</option>
+                        <option value="readwrite" selected>工作区读写（允许 /mcp · 默认）</option>
+                        <option value="readonly">仅只读（限 /mcp/readonly）</option>
                       </select>
                       <select id="pat-ttl-select" aria-label="专用密钥有效天数">
                         <option value="7">有效期 7 天</option>
@@ -986,7 +970,6 @@
 
                     <div class="gw-card-url-row" id="gw-url-row-instant" style="display:none;">
                       <div class="gw-card-url-box" id="gw-url-instant">-</div>
-                      <button type="button" class="btn btn-sm" id="gw-copy-ro-instant" data-gw-copy-ro="instant" style="display:none;">复制 Plus/Pro 只读</button>
                       <button type="button" class="btn btn-tonal btn-sm" id="gw-copy-instant" data-gw-copy="instant">复制此卡地址</button>
                       <button type="button" class="btn btn-sm" id="gw-probe-instant" data-gw-probe="instant">检活测速</button>
                     </div>
@@ -1115,7 +1098,6 @@
 
                     <div class="gw-card-url-row" id="gw-url-row-workers_dev" style="display:none;">
                       <div class="gw-card-url-box" id="gw-url-workers_dev">-</div>
-                      <button type="button" class="btn btn-sm" id="gw-copy-ro-workers_dev" data-gw-copy-ro="workers_dev" style="display:none;">复制 Plus/Pro 只读</button>
                       <button type="button" class="btn btn-tonal btn-sm" id="gw-copy-workers_dev" data-gw-copy="workers_dev">复制此卡地址</button>
                       <button type="button" class="btn btn-sm" id="gw-probe-workers_dev" data-gw-probe="workers_dev">检活测速</button>
                     </div>
@@ -1216,7 +1198,6 @@
 
                     <div class="gw-card-url-row" id="gw-url-row-self_hosted" style="display:none;">
                       <div class="gw-card-url-box" id="gw-url-self_hosted">-</div>
-                      <button type="button" class="btn btn-sm" id="gw-copy-ro-self_hosted" data-gw-copy-ro="self_hosted" style="display:none;">复制 Plus/Pro 只读</button>
                       <button type="button" class="btn btn-tonal btn-sm" id="gw-copy-self_hosted" data-gw-copy="self_hosted">复制此卡地址</button>
                       <button type="button" class="btn btn-sm" id="gw-probe-self_hosted" data-gw-probe="self_hosted">检活测速</button>
                     </div>
@@ -1419,8 +1400,8 @@
                   <ul class="item-list compact-session-list" id="auth-pat-list" style="margin:0;max-height:180px;overflow-y:auto;"></ul>
                   <div class="pat-form-row" id="auth-pat-mint-form">
                     <select id="auth-pat-scope-select" aria-label="专用密钥权限范围">
-                      <option value="readonly" selected>仅只读（推荐 · 限 /mcp/readonly）</option>
-                      <option value="readwrite">工作区读写（允许 /mcp）</option>
+                      <option value="readwrite" selected>工作区读写（允许 /mcp · 默认）</option>
+                      <option value="readonly">仅只读（限 /mcp/readonly）</option>
                     </select>
                     <select id="auth-pat-ttl-select" aria-label="专用密钥有效天数">
                       <option value="7">有效期 7 天</option>
@@ -1680,7 +1661,7 @@
                       <label class="mb-switch-row" id="mindboard-readonly-post-box">
                         <div class="setting-row-text">
                           <div class="mb-policy-label">允许只读连接器（/mcp/readonly）使用思考与黑板留言</div>
-                          <div class="setting-row-sub">开启后个人只读连接器也可记录思考轨迹与跨窗口留言（仍严禁修改工作区文件或执行命令）</div>
+                          <div class="setting-row-sub">开启后只读连接器也可记录思考轨迹与跨窗口留言（仍严禁修改工作区文件或执行命令）</div>
                         </div>
                         <input type="checkbox" class="apple-switch" id="chk-mindboard-readonly-post" checked>
                       </label>

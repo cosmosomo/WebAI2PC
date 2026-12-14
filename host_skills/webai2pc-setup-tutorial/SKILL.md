@@ -77,9 +77,9 @@ description: WebAI2PC (Cosmos MCP) 本地控制台配置、Cloudflare 免费固�
   - **明确提醒用户**：`https://<域名>/mcp` **不是从浏览器地址栏直接打开的网址**，而是要粘贴进 Gemini 连接器配置栏里的 MCP 服务器地址。
 - 引导用户直接打开 `https://gemini.google.com/customize/connectors`（或从 Gemini 首页左下角菜单点 `Personal Intelligence -> Connected Apps`），点击右上角 `+ Custom`，在 `Connect to an MCP server` 弹窗把 `https://<域名>/mcp` 粘贴到 **`MCP Server URL`** 配置栏（`Additional settings` 保持默认折叠），点击 **`Next`**。
 - 跳转授权页后，同机浏览器直接点 `本机一键允许连接`；完成后回到 `https://gemini.google.com/customize/connectors` 点开连接器，将 `App actions` 总开关设为 `Always allow`。新建对话首句输入 `@你在连接器里填写的名称`（例如 `@WebAI2PC` 或 `@Cosmos`）点选连接器标签即可唤醒，同账号手机端 Gemini App 自动同步。
-- **网页版 ChatGPT（`Work` 模式 `@Plugin Creator` 一键配置 · 装好后日常用 `Chat` 模式省额度）**：
-  - **首次一键配置与授权**：本地控制台在公网网关就绪后开放主按钮 `复制一键配置提示词（发给 Work）`（个人 Plus / Pro 只读账号点击 `复制只读配置提示词（发给 Work）`，或点 `仅复制地址` 手动填写）。引导用户将复制出的提示词粘贴发送给新建的网页版 ChatGPT `Work` 模式对话，由 `@Plugin Creator` 优先按标准 OAuth 2.1 自动接入 `/mcp`（Team / Business / Enterprise / Edu 工作区全功能）或 `/mcp/readonly`（个人 Plus / Pro 受平台限制写工具时只读）；若工作区限制外部自定义 MCP 返回 `403`，提示词会自动利用本机可撤销 `cmcp_` 服务端密钥改由 `ChatGPT Sites` 部署仅本人可见私有插件并补齐 `SKILL.md`；弹出 `/consent` 授权页时，同机浏览器命中 `127.0.0.1` 回环直接点 `本机一键允许连接`（若在网页版 `Work` 云端受控浏览器内点 `Take over` 打开 `/consent` 则输入主控首页 `6` 位动态配对码）。
-  - **日常调用分工与守则存放**：连接器安装后全账号共享（唤醒时输入 `@你在连接器里填写的名称`，默认 `@WebAI2PC`），以调用 `pc_get_status`（`get_status`）实际成功作为接通标准。日常查改本地代码、修 Office 与跑无窗口测试推荐切回 `Chat` 模式调用（响应快，走普通对话限额，零消耗 `Work / Codex` 智能体额度）；需要结合受控浏览器、跨邮件/Slack/网盘做长程交付或设置 `Scheduled Tasks` 定时任务时切 `Work` 模式调用（消耗 `Work / Codex` 智能体额度）。操作守则在工作区/桌面端可存入原生 `Skills`，网页版 `Chat` 与 `Work` 模式均可放入 `Project Instructions` 或自定义指令。
+- **网页版 ChatGPT（设置页 OAuth 直连 或 `Work` 内置 `ChatGPT Sites` 单回合部署 · 日常用 `Chat` 模式省额度）**：
+  - **首次快速接入**：允许外部自定义 MCP 的账号直接点 `仅复制地址` 粘贴 `https://<域名>/mcp` 到 ChatGPT 连接器设置按 OAuth 2.1 直连（同机浏览器点 `本机一键允许连接`）；若所在工作区限制外部自定义 MCP 返回 `403`（或希望 AI 一键代配），点击控制台主按钮 `复制一键配置提示词（发给 Work）` 粘贴发给任意网页版 ChatGPT `Work` 对话，直接调用内置 `ChatGPT Sites`（免安装 `Plugin Creator`）将本机可撤销 `cmcp_` 服务端密钥写入服务端 Secret，并在当轮轮询 `sites.get_deployment_status` 直至 `has_mcp=true` 生成仅本人可见私有插件。
+  - **日常调用分工与守则存放**：刚部署完 `Sites` 的构建会话本身不会热加载新插件，请直接新开普通 `Chat` 对话输入 `@你在连接器里填写的名称`（默认 `@WebAI2PC`）调用 `pc_get_status` 确认接通。日常查改本地代码、修 Office 与跑无窗口测试优先在 `Chat` 模式调用（响应快，走普通对话限额，零消耗 `Work / Codex` 智能体额度）；跨邮件/Slack/网盘长程交付或设置 `Scheduled Tasks` 定时任务时切 `Work` 模式调用。操作守则在工作区/桌面端可存入原生 `Skills`，网页版 `Chat` 与 `Work` 模式均可放入 `Project Instructions` 或自定义指令。
 - **开启可选扩展包与多机前缀（`#settings/tools`，传 `open_page="tools"`）**：
   - `受管浏览器包`（`browser` -> `pc_browser_use`）：在独立 `browser_profile` 目录运行隔离浏览器查阅网页与截图，不触碰用户个人浏览器窗口。
   - `桌面窗口操控包`（`desktop` -> `pc_cua_window`，仅 Windows）：基于离屏截图与后台消息辅助操作桌面窗口，检测到键鼠活跃时自动礼让。
@@ -91,6 +91,6 @@ description: WebAI2PC (Cosmos MCP) 本地控制台配置、Cloudflare 免费固�
 ## 6. 常见排障核对清单
 
 - **国内 `*.workers.dev` 无法连通或自定义域名报 `403`**：核对本机 HTTP/HTTPS 代理是否常开且规则覆盖 `*.workers.dev`（`NO_PROXY` 保留 `127.0.0.1,localhost,::1` 且不含 `*.workers.dev`）；使用 Cloudflare 自定义域名或 `Named Tunnel` 报 `403`/无法拉取 OAuth 元数据时，引导用户在 Cloudflare 后台 `Security -> Bots` 关闭 `Bot Fight Mode` 并为 `/mcp*` 及 OAuth 路径配置 WAF `Skip` 跳过托管质询。
-- **缺少写入或执行工具**：核对主控首页左栏 `当前权限设置` 4 档切换条是否处于 `只读` 或 `仅改文件`（需要恢复时直接在 `当前权限设置` 点回 `工作区开发` 或通过系统托盘右键菜单切换）；个人版 ChatGPT 绑定 `/mcp/readonly` 时仅暴露只读工具属于平台规则限制。
+- **缺少写入或执行工具**：核对主控首页左栏 `当前权限设置` 4 档切换条是否处于 `只读` 或 `仅改文件`（需要恢复时直接在 `当前权限设置` 点回 `工作区开发` 或通过系统托盘右键菜单切换），以及对应目录是否勾选了 `只读参考目录`。
 - **同机授权页未自动通过回环验证**：若在网页版 ChatGPT `Work` 模式的云端受控浏览器内点 `Take over` 打开授权页，或同机浏览器开启严格隐私隔离插件拦截了本地 `127.0.0.1` 回环跳转，引导用户在主控首页展开 `配对与已连会话`，复制 6 位动态配对码或 20 位固定备用口令填入授权页即可。
 - **Gemini 频繁弹出单次工具确认框**：提醒用户打开 `https://gemini.google.com/customize/connectors`（或左下角菜单 `Personal Intelligence -> Connected Apps`）点开连接器开启 `Always allow` 总开关，不要在聊天流单张确认卡上点单次允许；需要查公开网页时使用本连接器的 `pc_web_research`，避免混调宿主内置搜索触发权限降级。

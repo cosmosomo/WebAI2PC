@@ -329,7 +329,7 @@
       <div class="live-strip-head">
         <div class="live-strip-left">
           <span class="tag tag-info" id="live-sync-badge">示例地址模式</span>
-          <span class="live-strip-meta" id="live-device-meta">在本地 Studio 打开本页时自动读取当前选中的就绪网关地址（三类网关支持独立开关并存）；个人版 ChatGPT 请复制右侧 /mcp/readonly 只读地址。</span>
+          <span class="live-strip-meta" id="live-device-meta">在本地 Studio 打开本页时自动读取当前选中的就绪网关地址（三类网关支持独立开关并存）。</span>
         </div>
         <div style="display:flex;flex-wrap:wrap;gap:6px;">
           <button type="button" class="btn btn-sm" id="sync-live-state-btn">重新同步本机地址</button>
@@ -340,22 +340,12 @@
       <div class="live-urls-grid">
         <div class="live-url-cell">
           <div class="live-url-label">
-            <span>主连接地址（网页版 Gemini / ChatGPT 工作区账号）</span>
+            <span>主连接地址（网页版 Gemini / 网页版 ChatGPT）</span>
             <code>/mcp</code>
           </div>
           <div class="live-url-row">
             <div class="tut-mono-box" id="live-mcp-url-text" data-live-url="mcp" data-copy-live="mcp" title="点击直接复制主连接地址">https://xxxxx.srv.us/mcp</div>
             <button type="button" class="btn btn-primary btn-sm" id="copy-live-mcp-btn" data-copy-live="mcp">复制 /mcp 地址</button>
-          </div>
-        </div>
-        <div class="live-url-cell">
-          <div class="live-url-label">
-            <span>纯只读地址（ChatGPT 个人 Plus / Pro 账号 · 仅开放只读查阅）</span>
-            <code>/mcp/readonly</code>
-          </div>
-          <div class="live-url-row">
-            <div class="tut-mono-box" id="live-ro-url-text" data-live-url="readonly" data-copy-live="readonly" title="点击直接复制纯只读地址">https://xxxxx.srv.us/mcp/readonly</div>
-            <button type="button" class="btn btn-tonal btn-sm" id="copy-live-ro-btn" data-copy-live="readonly">复制只读地址</button>
           </div>
         </div>
       </div>
@@ -522,44 +512,27 @@
           </div>
         </article>
 
-        <!-- 教程 2：网页版 ChatGPT Work 代连与 Chat 日常使用分工 -->
+        <!-- 教程 2：网页版 ChatGPT 快速接入与 Chat 日常使用分工 -->
         <article class="card tut-module" id="mod-chatgpt" data-module-id="mod-chatgpt">
           <div class="tut-mod-header">
             <div>
-              <div class="tut-mod-kicker">教程 2 · 网页版 ChatGPT（Work 模式一键配置 · 装好后日常用 Chat 模式省额度）</div>
-              <h2 class="card-title">网页版 ChatGPT 接入（标准 OAuth 一键配置 · Chat 与 Work 日常分工）</h2>
-              <p class="card-desc" style="margin-bottom:0;">点击下方「复制一键配置提示词（发给 Work）」（个人只读账号点「复制只读配置提示词（发给 Work）」），粘贴发给网页版 ChatGPT 的 <code>Work</code> 模式即可由 <code>@Plugin Creator</code> 按标准 OAuth 2.1 接入并验证 <code>WebAI2PC</code>。安装后同账号共享：日常改代码、修 Office 与跑测试切回普通 <code>Chat</code> 模式发 <code>@你在连接器里填写的名称</code>（默认 <code>@WebAI2PC</code>，不扣减 <code>Work / Codex</code> 额度）；跨应用长程交付与 <code>Scheduled Tasks</code> 定时任务用 <code>Work</code> 模式。</p>
-            </div>
-            <div class="tut-sub-seg tut-sub-seg-light" role="tablist" aria-label="ChatGPT 账号类型选择">
-              <button type="button" class="tut-sub-btn active" id="cgpt-tab-workspace" data-cgpt-mode="workspace">工作区账号 (/mcp)</button>
-              <button type="button" class="tut-sub-btn" id="cgpt-tab-personal" data-cgpt-mode="personal">个人 Plus/Pro (/mcp/readonly)</button>
+              <div class="tut-mod-kicker">教程 2 · 网页版 ChatGPT（设置页 OAuth 直连 或 Work 内置 Sites 单回合部署 · 日常用 Chat 省额度）</div>
+              <h2 class="card-title">网页版 ChatGPT 最快接入与 Chat / Work 日常分工</h2>
+              <p class="card-desc" style="margin-bottom:0;">允许外部自定义 MCP 的账号可直接粘贴 <code>/mcp</code> 地址在连接器设置页 15 秒完成 OAuth 直连；若工作区限制外部自定义 MCP 返回 <code>403</code>（或希望 AI 自动配好），点击下方「复制一键配置提示词（发给 Work）」发给任意 ChatGPT <code>Work</code> 对话，即可调用内置 <code>ChatGPT Sites</code>（免安装 <code>Plugin Creator</code>）单回合发布私有桥接插件。装好后日常切回普通 <code>Chat</code> 模式发 <code>@WebAI2PC</code> 零智能体额度调用，长程与定时任务用 <code>Work</code> 模式。</p>
             </div>
           </div>
 
           <div class="tut-dual-cards">
             <div class="tut-ep-card recommended" id="cgpt-card-workspace">
               <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-                <strong>Team / Business / Enterprise / Edu 工作区账号</strong>
-                <span class="tag tag-ok">全功能读写 (/mcp)</span>
+                <strong>网页版 ChatGPT 统一接入（全功能 /mcp）</strong>
+                <span class="tag tag-ok">直连 15 秒 / Work Sites 单回合</span>
               </div>
-              <p style="margin:0;font-size:12.5px;color:var(--text-secondary);">绑定主端点 <code>/mcp</code>，开放全部 16 项代码读写、Word/Excel 原样修订与无窗口命令执行；装好后日常切回 <code>Chat</code> 模式输入 <code>@你在连接器里填写的名称</code>（默认 <code>@WebAI2PC</code>）调用，不扣减 <code>Work / Codex</code> 智能体额度，跨应用长程交付与定时任务用 <code>Work</code> 模式。</p>
+              <p style="margin:0;font-size:12.5px;color:var(--text-secondary);">绑定主端点 <code>/mcp</code>，开放全部 16 项代码读写、Word/Excel 原样修订与无窗口命令执行（本地可随时通过 Studio 四档权限条一键切只读）；装好后日常在 <code>Chat</code> 模式输入 <code>@WebAI2PC</code> 调用不扣减 <code>Work / Codex</code> 智能体额度。</p>
               <div class="live-url-row">
                 <div class="tut-mono-box" data-live-url="mcp" data-copy-live="mcp">https://xxxxx.srv.us/mcp</div>
-                <button type="button" class="btn btn-primary btn-sm" data-copy-chatgpt-assist="mcp" disabled title="复制标准 OAuth 2.1 一键配置提示词发给 ChatGPT Work 创建并验证">复制一键配置提示词（发给 Work）</button>
+                <button type="button" class="btn btn-primary btn-sm" data-copy-chatgpt-assist="mcp" disabled title="复制单回合配置提示词发给 ChatGPT Work，由内置 ChatGPT Sites 直接部署私有 MCP 桥接">复制一键配置提示词（发给 Work）</button>
                 <button type="button" class="btn btn-sm" data-copy-live="mcp">仅复制地址</button>
-              </div>
-            </div>
-
-            <div class="tut-ep-card" id="cgpt-card-personal">
-              <div style="display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;">
-                <strong>个人 Plus / Pro 订阅账号</strong>
-                <span class="tag tag-warn">只读连接保护</span>
-              </div>
-              <p style="margin:0;font-size:12.5px;color:var(--text-secondary);">当个人订阅受平台策略限制仅放行自定义 MCP 的 <code>read/fetch</code> 工具时，绑定 <code>/mcp/readonly</code> 开放 12 项只读分析工具（越权写调用返回 <code>403</code> 拦截）；装好后在 <code>Chat</code> 模式（省 <code>Work / Codex</code> 额度）与 <code>Work</code> 模式均可输入 <code>@你在连接器里填写的名称</code>（默认 <code>@WebAI2PC</code>）调用。</p>
-              <div class="live-url-row">
-                <div class="tut-mono-box" data-live-url="readonly" data-copy-live="readonly">https://xxxxx.srv.us/mcp/readonly</div>
-                <button type="button" class="btn btn-primary btn-sm" data-copy-chatgpt-assist="readonly" disabled title="复制标准 OAuth 2.1 只读配置提示词发给 ChatGPT Work 创建并验证">复制只读配置提示词（发给 Work）</button>
-                <button type="button" class="btn btn-sm" data-copy-live="readonly">仅复制地址</button>
               </div>
             </div>
           </div>
@@ -567,31 +540,31 @@
           <div class="tut-workbench-grid">
             <ul class="tut-step-list">
               <li class="tut-step-item" data-step-wrap="c1">
-                <input type="checkbox" class="tut-step-chk" data-step-id="c1" aria-label="等待网关就绪并复制一键配置提示词发给 Work">
+                <input type="checkbox" class="tut-step-chk" data-step-id="c1" aria-label="允许外部自定义 MCP 的账号直接粘贴地址 15 秒 OAuth 绑定">
                 <div class="tut-step-body">
-                  <div class="tut-step-title">第 1 步：网关就绪后点「复制一键配置提示词（发给 Work）」</div>
-                  <p class="tut-step-desc">按钮会基于当前选中的就绪公网网关生成标准 OAuth 2.1（<code>/mcp</code> 或 <code>/mcp/readonly</code>）的 <code>@Plugin Creator</code> 配置指令；授权后可随时在主控首页「配对与已连会话」查看或一键撤销会话。</p>
+                  <div class="tut-step-title">路线 A（允许外部自定义 MCP 的账号 · 约 15 秒）：设置页 OAuth 直连</div>
+                  <p class="tut-step-desc">点「仅复制地址」，在 ChatGPT 连接器设置点击 <code>+ -&gt; Add custom MCP server</code>，名称填 <code>WebAI2PC</code> 并粘贴 <code>/mcp</code> 地址选 OAuth，跳转确认页点「本机一键允许连接」即完成（零 <code>Work</code> 容器耗时）。</p>
                 </div>
               </li>
               <li class="tut-step-item" data-step-wrap="c2">
-                <input type="checkbox" class="tut-step-chk" data-step-id="c2" aria-label="粘贴发给 ChatGPT Work 自动创建并安装 WebAI2PC">
+                <input type="checkbox" class="tut-step-chk" data-step-id="c2" aria-label="工作区报 403 时复制提示词发给 Work 由内置 ChatGPT Sites 单回合部署">
                 <div class="tut-step-body">
-                  <div class="tut-step-title">第 2 步：在 ChatGPT <code>Work</code> 模式粘贴发送并完成 OAuth 授权</div>
-                  <p class="tut-step-desc">将提示词粘贴发给 ChatGPT <code>Work</code> 模式，由 <code>@Plugin Creator</code> 按服务端公布的 OAuth 2.1 元数据创建并接入 <code>WebAI2PC</code>；弹出授权页时同机浏览器直接点「本机一键允许连接」（若在 <code>Work</code> 云端受控浏览器点 <code>Take over</code> 打开授权页，则填入主控首页 6 位动态配对码）。</p>
+                  <div class="tut-step-title">路线 B（工作区报 <code>403</code> 或 AI 一键代配 · 约 2 分钟）：<code>Work</code> 内置 <code>ChatGPT Sites</code> 单回合部署</div>
+                  <p class="tut-step-desc">点「复制一键配置提示词（发给 Work）」粘贴发给任意 <code>Work</code> 对话：提示词直接调用环境内置的 <code>ChatGPT Sites</code>（免安装 <code>Plugin Creator</code>），把本机签发的可撤销 <code>cmcp_</code> 密钥写入服务端 Secret，并在当轮轮询 <code>sites.get_deployment_status</code> 直至 <code>has_mcp=true</code> 生成私有插件。</p>
                 </div>
               </li>
               <li class="tut-step-item" data-step-wrap="c3">
-                <input type="checkbox" class="tut-step-chk" data-step-id="c3" aria-label="日常切回 Chat 模式调用，长任务用 Work 模式">
+                <input type="checkbox" class="tut-step-chk" data-step-id="c3" aria-label="新开普通 Chat 对话调用 pc_get_status 验证并省额度日常使用">
                 <div class="tut-step-body">
-                  <div class="tut-step-title">第 3 步：装好后日常切回 <code>Chat</code> 模式调用（长程与定时任务用 <code>Work</code>）</div>
-                  <p class="tut-step-desc">连接器安装后同账号共享：日常查改本地代码、修 Office 与跑无窗口测试优先切回 <code>Chat</code> 模式输入 <code>@你在连接器里填写的名称</code>（默认 <code>@WebAI2PC</code>，走普通对话限额，零消耗 <code>Work / Codex</code> 智能体额度）；跨邮件/Slack/网盘做多步交付或设 <code>Scheduled Tasks</code> 时切 <code>Work</code> 模式调用。操作守则在工作区/桌面端可存入原生 <code>Skills</code>，网页版 <code>Chat</code> 与 <code>Work</code> 均可放入 <code>Project Instructions</code> 或自定义指令。</p>
+                  <div class="tut-step-title">装好后新开普通 <code>Chat</code> 对话输入 <code>@WebAI2PC</code> 实调 <code>pc_get_status</code></div>
+                  <p class="tut-step-desc">注意：刚部署完 <code>Sites</code> 的构建会话本身不会热加载新插件工具表，请直接新开一个普通 <code>Chat</code> 对话输入 <code>@WebAI2PC</code> 调用 <code>pc_get_status</code>（零消耗 <code>Work / Codex</code> 智能体额度）；跨应用长程交付与 <code>Scheduled Tasks</code> 定时任务用 <code>Work</code> 模式。</p>
                 </div>
               </li>
               <li class="tut-step-item" data-step-wrap="c4">
-                <input type="checkbox" class="tut-step-chk" data-step-id="c4" aria-label="调用 pc_get_status 确认接通">
+                <input type="checkbox" class="tut-step-chk" data-step-id="c4" aria-label="随时通过本地 Studio 四档权限条控制读写边界">
                 <div class="tut-step-body">
-                  <div class="tut-step-title">第 4 步：以 <code>pc_get_status</code> 实际调用成功作为接通标准</div>
-                  <p class="tut-step-desc">在 <code>Chat</code> 或 <code>Work</code> 模式让 <code>@WebAI2PC</code> 调用一次 <code>pc_get_status</code>（<code>get_status</code>）确认返回本机系统与开放目录；只读令牌若跨端点请求 <code>/mcp</code> 会直接返回 HTTP <code>403 forbidden_cross_resource</code>。</p>
+                  <div class="tut-step-title">本地随时掌控读写与会话吊销</div>
+                  <p class="tut-step-desc">无需在网页端折腾多套连接器地址：需要临时限制 AI 仅做代码审阅时，直接在本地 Studio 首页左栏点击「只读（L1）」或系统托盘菜单即可 0.1 秒切为只读，所有已发会话与 <code>cmcp_*</code> 密钥均可随时单条断开。</p>
                 </div>
               </li>
             </ul>
@@ -599,32 +572,32 @@
             <div class="tut-terminal-box" data-pose-trigger="terminal">
               <div class="tut-term-top">
                 <div class="tut-term-dots" aria-hidden="true"><span></span><span></span><span></span></div>
-                <span class="tut-term-label">双端点受众隔离对比 · 首次接通验证词</span>
+                <span class="tut-term-label">两种接入路线对比 · 首次接通验证词</span>
               </div>
               <div class="tut-matrix-wrap" style="border-color:rgba(255,255,255,0.14);">
                 <table class="tut-table" style="color:#E6EDF3;">
                   <thead>
                     <tr style="background:rgba(255,255,255,0.08);">
-                      <th style="color:#C9D1D9;">能力维度</th>
-                      <th style="color:#7EE787;">/mcp (工作区)</th>
-                      <th style="color:#FCD34D;">/mcp/readonly (个人只读)</th>
+                      <th style="color:#C9D1D9;">对比项</th>
+                      <th style="color:#7EE787;">设置页 OAuth 直连</th>
+                      <th style="color:#FCD34D;">Work 内置 Sites 桥接</th>
                     </tr>
                   </thead>
                   <tbody>
                     <tr>
-                      <td>代码搜索 / 读文档看图 / 批量探针</td>
-                      <td>Chat / Work 开放</td>
-                      <td>Chat / Work 开放</td>
+                      <td>适用场景</td>
+                      <td>允许外部自定义 MCP</td>
+                      <td>工作区报 403 / 一键代配</td>
                     </tr>
                     <tr>
-                      <td>文件修改 / Word 与 Excel 修订</td>
-                      <td>按 Studio 档位开放</td>
-                      <td>403 拦截保护</td>
+                      <td>首次耗时</td>
+                      <td>约 15 秒（免开 Work）</td>
+                      <td>约 2 分钟（单回合完成）</td>
                     </tr>
                     <tr>
-                      <td>运行 Python / 终端与后台命令</td>
-                      <td>按 Studio 档位开放</td>
-                      <td>403 拦截保护</td>
+                      <td>日常调用</td>
+                      <td>普通 Chat / Work 通用</td>
+                      <td>普通 Chat / Work 通用</td>
                     </tr>
                   </tbody>
                 </table>

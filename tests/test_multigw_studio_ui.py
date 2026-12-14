@@ -923,25 +923,24 @@ def test_studio_ui_accordion_draft_survival_and_chatgpt_copy(tmp_path: Path) -> 
             assert driver.evaluate("() => document.getElementById('conn-card-2').classList.contains('expanded-card')") is False
             driver.toggle_gateway("workers_dev", enabled=True)
 
-            # 3) ChatGPT Plus/Pro `/mcp/readonly` vs Team `/mcp` copy across gateway switcher
+            # 3) Unified ChatGPT `/mcp` copy across gateway switcher (legacy readonly duplicate box removed)
             driver.select_host_scene("chatgpt")
+            assert driver.evaluate("() => document.getElementById('copy-ro-url-btn') === null && document.getElementById('ro-url-box') === null") is True
             driver.evaluate(
                 """() => {
                     document.getElementById('top-gw-tab-instant').click();
-                    document.getElementById('copy-ro-url-btn').click();
                     document.getElementById('copy-chatgpt-full-btn').click();
                 }"""
             )
             diag = driver.wait_until(
                 """() => {
                     const h = window.__copiedHistory || [];
-                    return (h.includes('https://w8-card1.srv.us/mcp/readonly') && h.includes('https://w8-card1.srv.us/mcp'))
+                    return h.includes('https://w8-card1.srv.us/mcp')
                         ? h.slice()
                         : false;
                 }""",
-                description="ChatGPT readonly & full URLs copied",
+                description="ChatGPT unified /mcp URL copied",
             )
-            assert "https://w8-card1.srv.us/mcp/readonly" in diag
             assert "https://w8-card1.srv.us/mcp" in diag
             assert driver.evaluate("() => document.getElementById('top-open-tutorials-btn')?.getAttribute('href') || ''") == "/tutorials"
             assert driver.get_runtime_diagnostics()["jsErrors"] == []
@@ -1048,9 +1047,8 @@ def test_workers_dev_synchronous_gemini_open_and_proxy_alert_ui(tmp_path: Path) 
 
 @pytest.mark.browser
 def test_chatgpt_assist_connect_copy_gateway_ready_gate_and_zero_secrets(tmp_path: Path) -> None:
-    """Verify ChatGPT one-click @Plugin Creator prompt copy with /c/ pre-authorized URL, UI subtraction, and /tutorials sync."""
+    """Verify ChatGPT 1-turn built-in Sites prompt copy, legacy readonly UI subtraction, and /tutorials sync."""
     at_sym = chr(64)
-    plugin_creator_tag = "[@Plugin Creator](plugin://plugin-creator@openai-curated-remote?remotePluginId=plugin_connector_1p_e1a10c53223481918a42f1510ec46c1e)"
     state_dir = tmp_path / "state_cgpt_assist"
     ws_dir = tmp_path / "ws_cgpt_secret_path_check"
     ws_dir.mkdir(parents=True)
@@ -1095,39 +1093,46 @@ def test_chatgpt_assist_connect_copy_gateway_ready_gate_and_zero_secrets(tmp_pat
             btn_meta_initial = driver.wait_until(
                 """() => {
                     const afull = document.getElementById('copy-chatgpt-assist-full-btn');
-                    const aro = document.getElementById('copy-chatgpt-assist-ro-btn');
                     const pairSummary = document.querySelector('#pairing-sessions-details > summary');
-                    if (!afull || !aro || !pairSummary) return false;
-                    if (afull.disabled !== true || aro.disabled !== true) {
+                    if (!afull || !pairSummary) return false;
+                    if (afull.disabled !== true) {
                         return false;
                     }
                     return {
                         openFullRemoved: document.getElementById('open-chatgpt-plugins-full-btn') === null,
                         openRoRemoved: document.getElementById('open-chatgpt-plugins-ro-btn') === null,
+                        roBoxRemoved: document.getElementById('ro-url-box') === null,
+                        assistRoRemoved: document.getElementById('copy-chatgpt-assist-ro-btn') === null,
+                        copyRoRemoved: document.getElementById('copy-ro-url-btn') === null,
+                        obTierRemoved: document.getElementById('ob-chatgpt-tier-wrap') === null,
                         patShortcutRemoved: document.getElementById('open-pat-fallback-btn') === null,
+                        patDefaultScope: document.getElementById('pat-scope-select')?.value || '',
+                        authPatDefaultScope: document.getElementById('auth-pat-scope-select')?.value || '',
                         assistFullText: afull.textContent.trim(),
-                        assistRoText: aro.textContent.trim(),
                         assistFullPrimary: afull.classList.contains('btn-primary'),
-                        assistRoPrimary: aro.classList.contains('btn-primary'),
                         pairSummaryText: pairSummary.textContent.trim(),
                         hasManualPairFold: Boolean(document.getElementById('manual-pair-codes-details')),
                     };
                 }""",
-                description="ChatGPT one-click buttons disabled while gateway not ready and UI subtracted",
+                description="ChatGPT one-click button disabled while gateway not ready and legacy readonly UI subtracted",
             )
             assert btn_meta_initial["openFullRemoved"] is True
             assert btn_meta_initial["openRoRemoved"] is True
+            assert btn_meta_initial["roBoxRemoved"] is True
+            assert btn_meta_initial["assistRoRemoved"] is True
+            assert btn_meta_initial["copyRoRemoved"] is True
+            assert btn_meta_initial["obTierRemoved"] is True
             assert btn_meta_initial["patShortcutRemoved"] is True
+            assert btn_meta_initial["patDefaultScope"] == "readwrite"
+            assert btn_meta_initial["authPatDefaultScope"] == "readwrite"
             assert btn_meta_initial["assistFullText"] == "复制一键配置提示词（发给 Work）"
-            assert btn_meta_initial["assistRoText"] == "复制只读配置提示词（发给 Work）"
             assert btn_meta_initial["assistFullPrimary"] is True
-            assert btn_meta_initial["assistRoPrimary"] is True
             assert "6位码" not in btn_meta_initial["pairSummaryText"]
             assert "核对" not in btn_meta_initial["pairSummaryText"]
             assert "已连会话" in btn_meta_initial["pairSummaryText"]
             assert btn_meta_initial["hasManualPairFold"] is True
 
-            # Phase 2: Gateway becomes ready -> buttons unlock, verify /c/ pre-authorized @Plugin Creator prompt
+            # Phase 2: Gateway becomes ready -> button unlocks, verify 1-turn built-in ChatGPT Sites prompt
             atomic_write_json(
                 state_dir / "state" / "daemon_status.json",
                 {
@@ -1150,10 +1155,9 @@ def test_chatgpt_assist_connect_copy_gateway_ready_gate_and_zero_secrets(tmp_pat
             driver.wait_until(
                 """() => {
                     const afull = document.getElementById('copy-chatgpt-assist-full-btn');
-                    const aro = document.getElementById('copy-chatgpt-assist-ro-btn');
-                    return Boolean(afull && aro && afull.disabled === false && aro.disabled === false);
+                    return Boolean(afull && afull.disabled === false);
                 }""",
-                description="ChatGPT one-click buttons enabled once gateway ready",
+                description="ChatGPT one-click button enabled once gateway ready",
             )
 
             secret_meta = driver.evaluate(
@@ -1164,7 +1168,7 @@ def test_chatgpt_assist_connect_copy_gateway_ready_gate_and_zero_secrets(tmp_pat
                 })"""
             )
 
-            # 2a) Primary one-click buttons: fetch /api/studio/chatgpt-oneclick and copy @Plugin Creator prompt
+            # 2a) Primary one-click button: fetch /api/studio/chatgpt-oneclick and copy 1-turn ChatGPT Sites prompt
             driver.evaluate(
                 """() => {
                     window.__copiedHistory = [];
@@ -1175,45 +1179,29 @@ def test_chatgpt_assist_connect_copy_gateway_ready_gate_and_zero_secrets(tmp_pat
                 "() => (window.__copiedHistory && window.__copiedHistory.length >= 1) ? window.__copiedHistory[0] : false",
                 description="Full ChatGPT one-click prompt copied",
             )
-            driver.evaluate(
-                """() => {
-                    window.__copiedHistory = [];
-                    document.getElementById('copy-chatgpt-assist-ro-btn').click();
-                }"""
-            )
-            ro_prompt = driver.wait_until(
-                "() => (window.__copiedHistory && window.__copiedHistory.length >= 1) ? window.__copiedHistory[0] : false",
-                description="Readonly ChatGPT one-click prompt copied",
-            )
 
-            for p in (full_prompt, ro_prompt):
-                assert p.startswith(plugin_creator_tag)
-                assert "插件名称：WebAI2PC" in p
-                assert "采用标准 OAuth 2.1 认证" in p
-                assert "Create plugins with MCPs" not in p
-                assert "严禁打开云端受控浏览器" in p
-                assert "ChatGPT Sites" in p
-                assert "skills/webai2pc/SKILL.md" in p
-                assert "notifications/initialized" in p
-                assert "cmcp_" in p
-                assert "/c/" not in p
-                assert f"{at_sym}WebAI2PC" in p
-
-            assert "MCP 地址：https://cgpt-ready.srv.us/mcp\n" in full_prompt
-            assert "Sites 首选出站上游地址：https://cgpt-ready.srv.us/mcp\n" in full_prompt
-            assert "读写我本地授权目录的文件并执行本地开发工具" in full_prompt
-            assert "readOnlyHint` 显式设为 `false`" in full_prompt
-
-            assert "MCP 地址：https://cgpt-ready.srv.us/mcp/readonly\n" in ro_prompt
-            assert "Sites 首选出站上游地址：https://cgpt-ready.srv.us/mcp/readonly\n" in ro_prompt
-            assert "只读查看我本地授权目录的文件与状态" in ro_prompt
-            assert "annotations.readOnlyHint: true" in ro_prompt
+            assert "plugin_connector_1p_" not in full_prompt
+            assert "插件名称：WebAI2PC" in full_prompt
+            assert "Create plugins with MCPs" not in full_prompt
+            assert "严禁打开云端 `browser`" in full_prompt
+            assert "ChatGPT Sites" in full_prompt
+            assert "sites.save_version_and_deploy_private" in full_prompt
+            assert "sites.get_deployment_status" in full_prompt
+            assert "has_mcp=true" in full_prompt
+            assert "skills/webai2pc/SKILL.md" in full_prompt
+            assert "notifications/initialized" in full_prompt
+            assert "cmcp_" in full_prompt
+            assert "/c/" not in full_prompt
+            assert f"{at_sym}WebAI2PC" in full_prompt
+            assert "安全提醒：" in full_prompt
+            assert "MCP 地址：https://cgpt-ready.srv.us/mcp" in full_prompt.splitlines()
+            assert "Sites 出站上游地址：https://cgpt-ready.srv.us/mcp" in full_prompt.splitlines()
+            assert "原样透传上游全部工具定义与 `annotations`" in full_prompt
 
             # Strict zero-secret / zero-local-path leak checks
             for secret_val in (secret_meta["pair4"], secret_meta["pair6"], secret_meta["pw"], str(ws_dir)):
                 if secret_val and secret_val not in ("----", "------"):
                     assert secret_val not in full_prompt
-                    assert secret_val not in ro_prompt
 
             # 2b) Onboarding Step 4 showcase copies pure task prompt (no hardcoded connector name), shows @ toast, and expands on click
             driver.evaluate(
@@ -1258,12 +1246,15 @@ def test_chatgpt_assist_connect_copy_gateway_ready_gate_and_zero_secrets(tmp_pat
             driver.goto(f"{srv.base_url}/tutorials", wait_studio_ready=False)
             tut_meta = driver.wait_until(
                 """() => {
-                    const assistBtn = document.querySelector('[data-copy-chatgpt-assist="readonly"]');
+                    const assistBtn = document.querySelector('[data-copy-chatgpt-assist="mcp"]');
                     if (!assistBtn || assistBtn.disabled !== false) {
                         return false;
                     }
                     return {
                         openRemoved: document.querySelector('[data-open-chatgpt-plugins]') === null,
+                        roAssistRemoved: document.querySelector('[data-copy-chatgpt-assist="readonly"]') === null,
+                        liveRoRemoved: document.getElementById('live-ro-url-text') === null,
+                        personalCardRemoved: document.getElementById('cgpt-card-personal') === null,
                         assistText: assistBtn.textContent.trim(),
                     };
                 }""",
@@ -1271,26 +1262,30 @@ def test_chatgpt_assist_connect_copy_gateway_ready_gate_and_zero_secrets(tmp_pat
                 description="Tutorials ChatGPT one-click button unlocked on live sync",
             )
             assert tut_meta["openRemoved"] is True
-            assert tut_meta["assistText"] == "复制只读配置提示词（发给 Work）"
+            assert tut_meta["roAssistRemoved"] is True
+            assert tut_meta["liveRoRemoved"] is True
+            assert tut_meta["personalCardRemoved"] is True
+            assert tut_meta["assistText"] == "复制一键配置提示词（发给 Work）"
 
             driver.evaluate(
                 """() => {
                     window.__copiedHistory = [];
-                    document.querySelector('[data-copy-chatgpt-assist="readonly"]').click();
+                    document.querySelector('[data-copy-chatgpt-assist="mcp"]').click();
                 }"""
             )
             tut_copied_assist = driver.wait_until(
                 "() => (window.__copiedHistory && window.__copiedHistory.length >= 1) ? window.__copiedHistory[0] : false",
                 description="Tutorials ChatGPT one-click prompt copied",
             )
-            assert tut_copied_assist.startswith(plugin_creator_tag)
+            assert "plugin_connector_1p_" not in tut_copied_assist
             assert "Create plugins with MCPs" not in tut_copied_assist
-            assert "严禁打开云端受控浏览器" in tut_copied_assist
             assert "ChatGPT Sites" in tut_copied_assist
+            assert "sites.get_deployment_status" in tut_copied_assist
+            assert "has_mcp=true" in tut_copied_assist
             assert "cmcp_" in tut_copied_assist
             assert "/c/" not in tut_copied_assist
-            assert "MCP 地址：https://cgpt-ready.srv.us/mcp/readonly\n" in tut_copied_assist
-            assert tut_copied_assist == ro_prompt
+            assert "MCP 地址：https://cgpt-ready.srv.us/mcp" in tut_copied_assist.splitlines()
+            assert tut_copied_assist == full_prompt
             assert driver.get_runtime_diagnostics()["jsErrors"] == []
 
 
@@ -1312,10 +1307,10 @@ def test_gateway_dependency_annotations_and_pat_anti_leak_ui_invariants() -> Non
     assert "/api/studio/tokens/mint" in js_txt
     assert "/api/studio/chatgpt-oneclick" in js_txt
 
-    # Docs 02 aligns with active @Plugin Creator standard OAuth /mcp & /mcp/readonly flow (no stale /c/<token>/mcp default)
-    at_sym = chr(64)
-    assert f"{at_sym}Plugin Creator" in doc02_txt
-    assert "/mcp" in doc02_txt and "/mcp/readonly" in doc02_txt
+    # Docs 02 aligns with active 2-route OAuth / ChatGPT Sites /mcp flow (no stale /c/<token>/mcp default)
+    assert "ChatGPT Sites" in doc02_txt
+    assert "sites.get_deployment_status" in doc02_txt
+    assert "/mcp" in doc02_txt
     assert "OAuth" in doc02_txt
     assert "Create plugins with MCPs" not in doc02_txt
     assert "/c/<token>/mcp" not in doc02_txt
@@ -1334,6 +1329,10 @@ def test_auth_pane_and_state_revision_static_invariants() -> None:
         "auth-open-pat-modal-btn",
         "pat-manage-btn",
         "manage-pats-btn",
+        "copy-chatgpt-assist-ro-btn",
+        "copy-ro-url-btn",
+        "open-chatgpt-plugins-full-btn",
+        "open-chatgpt-plugins-ro-btn",
         "renderTransparentGatewaysAndAuth",
         "bindTransparentGatewaysAndAuth",
     ):

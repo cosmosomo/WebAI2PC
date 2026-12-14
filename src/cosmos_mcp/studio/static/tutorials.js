@@ -534,7 +534,7 @@
         deviceMeta.textContent =
           "全页示例已自动替换为当前选中的就绪网关地址（已授权会话：" +
           String(state.sessionsCount) +
-          "）；个人版 ChatGPT Plus/Pro 请复制右侧 /mcp/readonly 只读地址。";
+          "）。";
       }
     } else {
       if (statusBadge) statusBadge.className = "status-badge offline";
@@ -558,7 +558,7 @@
         deviceMeta.textContent = state.localServiceDetected
           ? "检测到本地 Studio 在线但尚未就绪公网 HTTPS 网关，当前展示示例地址 " +
             FALLBACK_BASE_URL +
-            "（个人版 ChatGPT 绑定 /mcp/readonly）。"
+            "。"
           : "当前未连接本地服务接口，展示标准示例地址 " +
             FALLBACK_BASE_URL +
             "（在本地 :8096/tutorials 打开即自动替换）。";
@@ -797,11 +797,11 @@
       var liveTarget = ev.target.closest("[data-copy-live]");
       if (liveTarget) {
         var kind = liveTarget.getAttribute("data-copy-live");
-        var urlToCopy = kind === "readonly" ? state.readonlyUrl : state.mcpUrl;
+        var urlToCopy = state.mcpUrl;
         copyTextToClipboard(
           urlToCopy,
           liveTarget,
-          kind === "readonly" ? "已复制个人版只读地址（仅限填入本人账号，请勿外发给他人或群聊）：" + urlToCopy : "已复制主连接地址（仅限填入本人账号，请勿外发给他人或群聊）：" + urlToCopy
+          "已复制主连接地址（仅限填入本人账号，请勿外发给他人或群聊）：" + urlToCopy
         );
         return;
       }
@@ -821,8 +821,8 @@
           );
           return;
         }
-        var aKind = assistTarget.getAttribute("data-copy-chatgpt-assist") === "readonly" ? "readonly" : "mcp";
-        var aUrl = aKind === "readonly" ? state.readonlyUrl : state.mcpUrl;
+        var aKind = "mcp";
+        var aUrl = state.mcpUrl;
         var connDoc = (state.lastStateDoc && state.lastStateDoc.connection) || {};
         var rawPfx = String(
           (state.lastStateDoc && state.lastStateDoc.tool_prefix) || connDoc.tool_prefix || "pc"
@@ -835,63 +835,43 @@
           statusTool === "pc_get_status" || statusTool === "get_status"
             ? "pc_get_status"
             : statusTool + "（或 pc_get_status）";
-        var scopeDesc =
-          aKind === "readonly"
-            ? "只读查看我本地授权目录的文件与状态"
-            : "读写我本地授权目录的文件并执行本地开发工具";
         function buildTutOneclickPrompt(effUrl) {
           if (isEn) {
             var statusHintEn =
               statusTool === "pc_get_status" || statusTool === "get_status"
                 ? "pc_get_status"
                 : statusTool + " (or pc_get_status)";
-            var scopeDescEn =
-              aKind === "readonly"
-                ? "read-only inspection of my authorized local directories and status"
-                : "reading/writing files in my authorized local directories and running local dev tools";
             return [
-              "[@Plugin Creator](plugin://plugin-creator@openai-curated-remote?remotePluginId=plugin_connector_1p_e1a10c53223481918a42f1510ec46c1e) Set up the WebAI2PC plugin to connect my local computer to this ChatGPT account and run the first live tool verification (run this in a brand-new ChatGPT Work mode chat; once installed, invoke daily in regular Chat mode via @WebAI2PC without using Work/Codex quota).",
-              "",
-              "Mandatory Guardrails:",
-              "- NEVER open the cloud browser (`browser` / computer-use) to visit `chatgpt.com` (not signed in; gets stuck on login wall). Use ONLY native `Plugin Creator`, `ChatGPT Sites`, `Plugin Management`, and CLI/shell build tools.",
+              "Directly in THIS conversation, use built-in `ChatGPT Sites` to create and deploy (`sites.save_version_and_deploy_private`) an owner-only private MCP bridge site for `WebAI2PC` in one turn. Do NOT ask me to open another build chat, and NEVER open the cloud `browser` to visit `chatgpt.com`.",
               "",
               "Plugin Name: WebAI2PC",
               "MCP URL: " + effUrl,
-              "Service Summary: Standard Streamable HTTP MCP server (JSON-RPC 2.0, standard OAuth 2.1 supported) for " +
-                scopeDescEn +
-                "; initial verification tool is " +
-                statusHintEn +
-                ".",
+              "Sites Outbound Upstream URL: " + effUrl,
               "",
               "Execution Steps:",
-              "1. First use `@Plugin Creator` to connect directly to `MCP URL` via standard OAuth 2.1. If workspace policy blocks external custom MCP URLs (`403`), do NOT stop — re-copy this 1-click prompt while `127.0.0.1` Studio is active (to embed a dedicated `cmcp_` token) and deploy an owner-only private `ChatGPT Sites` `/mcp` proxy (`\"capabilities\": [\"mcp\"]` in `.openai/hosting.json`, stripping `Origin`, returning `202` for notifications, bundling fallback `tools/list` + `skills/webai2pc/SKILL.md`).",
-              "2. Once installed, call " + statusHintEn + " once via `WebAI2PC` to confirm my computer's hostname and workspace status."
+              "1. Site & Transparent `/mcp` Proxy: Declare `{\"capabilities\": [\"mcp\"]}` in `.openai/hosting.json`. Ask me for one dedicated `cmcp_` token (minted in `127.0.0.1` Studio) and store `UPSTREAM_MCP_URL` and `UPSTREAM_BEARER_TOKEN` in server-side `Sites` Secrets only. On `/mcp`, stream-forward `initialize`, `notifications/initialized`, `tools/list`, and `tools/call` to `UPSTREAM_MCP_URL` (60s timeout; fixed outbound headers `Authorization: Bearer <UPSTREAM_BEARER_TOKEN>`, `Content-Type: application/json`, `Accept: application/json, text/event-stream`, `User-Agent: WebAI2PC-MCP/1.0`; strip `Origin`, `Host`, and `Content-Length`; return empty `202` for `id`-less notifications or upstream `202`; pass all tool definitions and `annotations` through unchanged).",
+              "2. Poll Until MCP Is Live in This Turn: Poll `sites.get_deployment_status` in this same turn until `status=\"succeeded\"` and `has_mcp=true` (`plugin_asdk_app_sites_...`). If `Plugin Creator` is already installed in this session, update that plugin (keeping `.app.json` intact) to add `skills/webai2pc/SKILL.md` for `" + rawPfx + "_*` tools; otherwise skip `SKILL.md` without interrupting.",
+              "3. Verify & Hand Off: Confirm `/mcp` returns HTTP `200` on `tools/list`, report the plugin ID/link without echoing the `cmcp_` token, and tell me to open a regular `Chat` tab and send `@WebAI2PC call " + statusHintEn + "`."
             ].join("\n");
           }
           return [
-            "[@Plugin Creator](plugin://plugin-creator@openai-curated-remote?remotePluginId=plugin_connector_1p_e1a10c53223481918a42f1510ec46c1e) 帮我创建一个插件，把我的本地电脑服务 WebAI2PC 接入当前 ChatGPT 账号，并完成首次调用验证（请在新建的 ChatGPT Work 模式对话中执行；装好后日常可在普通 Chat 模式通过 @WebAI2PC 直接调用，不扣 Work/Codex 额度）。",
-            "",
-            "硬性守则（必守）：",
-            "- 严禁打开云端受控浏览器（browser）去访问 chatgpt.com（云浏览器未登录当前账号，打开必卡登录墙）；请仅使用当前环境内置的 Plugin Creator、ChatGPT Sites（Sites）、Plugin Management 与命令行构建工具。",
+            "直接在当前会话使用内置 `ChatGPT Sites` 创建并调用 `sites.save_version_and_deploy_private` 发布仅本人可见（owner-only）的私有 MCP 桥接站点 `WebAI2PC`，当轮一次跑完，不要让我另开构建对话，全程严禁打开云端 `browser` 访问 `chatgpt.com`。",
             "",
             "插件名称：WebAI2PC",
             "MCP 地址：" + effUrl,
-            "服务说明：标准 Streamable HTTP MCP 服务（JSON-RPC 2.0，采用标准 OAuth 2.1 认证），用于" +
-              scopeDesc +
-              "；首次验证工具为 " +
-              statusHint +
-              "。",
+            "Sites 出站上游地址：" + effUrl,
             "",
-            "执行步骤：",
-            "1. 先用 @Plugin Creator 尝试直接接入上述标准 OAuth MCP 地址（需要我点击授权确认时提示我操作）；若当前工作区策略限制外部自定义 MCP 地址返回 403，切勿停下找管理员，请在本机 127.0.0.1 控制台重新复制带 cmcp_ 专用密钥的一键提示词，改走 ChatGPT Sites 仅本人可见私有站点（`.openai/hosting.json` 声明 `\"capabilities\": [\"mcp\"]` + 剥离 Origin + 空通知返 202 + 内置 tools/list 兜底 + 补齐 skills/webai2pc/SKILL.md）。",
-            "2. 插件安装完成后，实际调用一次 " + statusHint + "，确认返回我电脑的主机名与当前工作区状态即可。"
+            "执行要求：",
+            "1. 站点与纯透传 `/mcp` 代理：在 `.openai/hosting.json` 声明 `{\"capabilities\": [\"mcp\"]}`；若我尚未附上 `cmcp_` 专用密钥则先向我索要一串（仅限写入服务端 Secret `UPSTREAM_BEARER_TOKEN`，严禁写入前端代码或回显）。`/mcp` 路由将 `initialize`、`notifications/initialized`、`tools/list`、`tools/call` 原样流式转发至 `UPSTREAM_MCP_URL`（超时 60s；固定带 `Authorization: Bearer <UPSTREAM_BEARER_TOKEN>`、`Content-Type: application/json`、`Accept: application/json, text/event-stream`、`User-Agent: WebAI2PC-MCP/1.0`，剔除入站 `Origin`、`Host`、`Content-Length`；空体通知返 `202`；原样透传全部工具定义与 `annotations`）。",
+            "2. 当轮轮询至 `has_mcp=true`：调用 `sites.save_version_and_deploy_private` 后，在当轮轮询 `sites.get_deployment_status` 直至 `status=\"succeeded\"` 且 `has_mcp=true`（生成 `plugin_asdk_app_sites_...`）。若当前会话已安装 `Plugin Creator`，保留 `.app.json` 绑定补入 `skills/webai2pc/SKILL.md` 说明 `" + rawPfx + "_*` 工具用法；未安装则直接跳过。",
+            "3. 交付验收：核验生产 `/mcp` 的 `tools/list` 返回 HTTP `200`，无需在当前构建会话内调用 `" + statusHint + "`；输出插件 ID 与启用链接（勿回显密钥），提示我新开普通 `Chat` 对话发送 `@WebAI2PC 调用 " + statusHint + "`。"
           ].join("\n");
         }
         var csrfTok = String((state.lastStateDoc && state.lastStateDoc.csrf_token) || "");
         var selGwId = String(connDoc.user_selected_gateway || (state.lastStateDoc && state.lastStateDoc.display_gateway_id) || "");
         var toastTxt = isEn
-          ? "Copied 1-click setup prompt (paste into a new ChatGPT Work chat; includes a revocable dedicated token for your account only — never share publicly)"
-          : "已复制一键配置提示词（请新开一个 ChatGPT Work 对话粘贴发送；内含本机可撤销专用密钥，仅限本人账号使用，严禁外发）";
+          ? "Copied 1-turn setup prompt (paste into a ChatGPT Work chat; includes a revocable dedicated token for your account only — never share publicly)"
+          : "已复制一键配置提示词（粘贴发给任意 ChatGPT Work 对话即可单回合部署；内含本机可撤销专用密钥，仅限本人账号使用，严禁外发）";
         var finishCopy = function (promptOrUrl, isFullPrompt) {
           var finalTxt = isFullPrompt ? promptOrUrl : buildTutOneclickPrompt(promptOrUrl);
           copyTextToClipboard(finalTxt, assistTarget, toastTxt);
@@ -1043,17 +1023,6 @@
         if ($("auth-preview-local")) $("auth-preview-local").style.display = mode === "local" ? "block" : "none";
         if ($("auth-preview-mobile")) $("auth-preview-mobile").style.display = mode === "mobile" ? "block" : "none";
         triggerWorkingPose(900);
-      });
-    }
-
-    var cgptBtns = document.querySelectorAll("[data-cgpt-mode]");
-    for (var g = 0; g < cgptBtns.length; g++) {
-      cgptBtns[g].addEventListener("click", function (ev) {
-        var m = ev.currentTarget.getAttribute("data-cgpt-mode");
-        if ($("cgpt-tab-workspace")) $("cgpt-tab-workspace").classList.toggle("active", m === "workspace");
-        if ($("cgpt-tab-personal")) $("cgpt-tab-personal").classList.toggle("active", m === "personal");
-        if ($("cgpt-card-workspace")) $("cgpt-card-workspace").classList.toggle("recommended", m === "workspace");
-        if ($("cgpt-card-personal")) $("cgpt-card-personal").classList.toggle("recommended", m === "personal");
       });
     }
 

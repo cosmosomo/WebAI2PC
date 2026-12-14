@@ -24,14 +24,14 @@
   function decorateCopiedText(raw) {
     var s = String(raw || "");
     if (
-      s.indexOf("插件名称：WebAI2PC") >= 0 &&
+      (s.indexOf("插件名称：WebAI2PC") >= 0 || s.indexOf("插件名称：Cosmos") >= 0) &&
       s.indexOf("MCP 地址：https://") >= 0 &&
       s.indexOf("安全提醒：") < 0
     ) {
       return s + ANTI_SHARE_PROMPT_TAIL;
     }
     if (
-      s.indexOf("Plugin Name: WebAI2PC") >= 0 &&
+      (s.indexOf("Plugin Name: WebAI2PC") >= 0 || s.indexOf("Plugin Name: Cosmos") >= 0) &&
       s.indexOf("MCP URL: https://") >= 0 &&
       s.indexOf("Security Reminder:") < 0
     ) {

@@ -1151,7 +1151,6 @@ def ensure_standalone_state(
         f" 当前设备标识   : {eff_label} (工具前缀: {eff_tool_prefix}_*)\n\n"
         "【网页版 Gemini / 网页版 ChatGPT 连接参数】\n"
         f"  主连接器地址   : {f'{disp_sec_url}/mcp' if disp_sec_url else disp_label_url}\n"
-        f"  纯只读端点地址 : {f'{disp_sec_url}/mcp/readonly' if disp_sec_url else disp_label_url}  (供网页版 ChatGPT 个人 Plus / Pro 账号安全挂载)\n"
         f"  动态守则地址   : {f'{disp_sec_url}/skill' if disp_sec_url else disp_label_url}\n"
         f"{cf_notice_line}"
         f"  6 位动态配对码 : 本机浏览器打开 http://127.0.0.1:{eff_port}/ 实时查看（本机默认免输口令一键通过）\n"

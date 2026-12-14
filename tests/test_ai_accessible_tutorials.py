@@ -299,7 +299,8 @@ def test_get_status_navigation_guides_and_index_html_alignment(
         "#settings/appearance",
         "/tutorials",
         "Always allow",
-        "/mcp/readonly",
+        "/mcp",
+        "ChatGPT Sites",
         "16 -> 18",
     ):
         assert expected_fragment in md_all
@@ -690,13 +691,13 @@ def test_cloudflare_channel_dependencies_and_proxy_boundaries_aligned(
         ):
             assert official_url in d_txt, f"{doc04_p.name} missing official reference link {official_url}"
 
-    # Verify build_release.render_quickstart_txt includes Web Gemini, @Plugin Creator, and channel summary
+    # Verify build_release.render_quickstart_txt includes Web Gemini, ChatGPT Sites, and channel summary
     from scripts.build_release import render_quickstart_txt
 
     qs_txt = render_quickstart_txt("1.2.2").decode("utf-8")
     for qs_tok in (
         "gemini.google.com/customize/connectors",
-        "Plugin Creator",
+        "ChatGPT Sites",
         "srv.us",
         "trycloudflare",
         "workers.dev",

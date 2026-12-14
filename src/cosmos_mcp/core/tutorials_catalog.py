@@ -188,7 +188,7 @@ def _build_topic_templates(port_placeholder: str) -> Dict[str, Dict[str, Any]]:
                 "### 快速上手与本地控制台界面导览\n\n"
                 "1. **三步连上网页端 AI**：\n"
                 f"   - **第 1 步（启动并打开控制台）**：双击启动脚本后，本机浏览器打开主控首页 `{base}/`。\n"
-                "   - **第 2 步（复制 HTTPS 地址并绑定）**：在主控首页顶部连接卡选择 `网页版 Gemini` 或 `网页版 ChatGPT`（ChatGPT 首次接入时，公网网关就绪后点击 `复制一键配置提示词（发给 Work）`，个人 Plus / Pro 点击 `复制只读配置提示词（发给 Work）`，粘贴发给网页版 ChatGPT 的 `Work` 模式由 `@Plugin Creator` 按标准 OAuth 2.1 自动接入 `/mcp` 或 `/mcp/readonly`；同机浏览器打开授权页时直接点 `本机一键允许连接`，若在 `Work` 云端受控浏览器点 `Take over` 打开授权页则输入主控首页 `6` 位动态配对码），以调用 `pc_get_status` 成功作为接通标准。\n"
+                "   - **第 2 步（复制 HTTPS 地址并绑定）**：在主控首页顶部连接卡选择 `网页版 Gemini` 或 `网页版 ChatGPT`（ChatGPT 允许外部自定义 MCP 的账号可直接点 `仅复制地址` 粘贴到连接器设置页 15 秒完成 OAuth 直连；若工作区限制外部自定义 MCP 报 `403` 或希望 AI 一键代配，点击 `复制一键配置提示词（发给 Work）` 粘贴发给任意 `Work` 对话，即可调用内置 `ChatGPT Sites` 单回合部署私有桥接插件），装好后在普通 `Chat` 对话调用 `pc_get_status` 确认接通。\n"
                 "   - **第 3 步（开启免审批与按场景唤醒）**：Gemini 在网页端连接器设置中将 `App actions` 设为 `Always allow`，回到聊天框首句输入 `@你在连接器里填写的名称`（例如 `@WebAI2PC` 或 `@Cosmos`）；ChatGPT 安装连接器后同账号共享，日常改代码跑脚本切回 `Chat` 模式输入 `@你在连接器里填写的名称`（默认 `@WebAI2PC`，响应快且不扣 `Work / Codex` 额度），跨应用长程交付与定时任务用 `Work` 模式调用。\n"
                 "2. **三个本地页面分工**：\n"
                 f"   - **主控首页**（`{base}/`，对应 `#workbench-view`）：顶部切换 `网页版 Gemini` / `网页版 ChatGPT` 并复制地址或一键配置提示词，可展开 `首次绑定步骤与唤醒词` 与 `配对与已连会话`；左下 `开放工作目录` 卡片管理目录与 `当前权限设置` 4 档切换条（`只读` / `仅改文件` / `工作区开发` / `全盘开发`）；右下 `实时动态与撤回` 卡片查看 `在途任务`、`修改撤回`、`回收箱`、`调用记录`。顶栏右侧提供 `实战教程`、语言切换与 `设置` 按钮（需要快速切入只读或切回开发档位时，直接在首页左栏 `当前权限设置` 切换条或系统托盘右键菜单操作）。\n"
@@ -267,12 +267,10 @@ def _build_topic_templates(port_placeholder: str) -> Dict[str, Dict[str, Any]]:
                 "   - **关键设置**：绑定成功后，回到 `https://gemini.google.com/customize/connectors` 点开刚添加的连接器，将 **`App actions`** 设为 **`Always allow`**（切勿在聊天框单张工具确认卡上点单次允许，以免覆盖整组免审批设置）。\n"
                 "   - **推荐存入 Skills**：在主控首页展开 `首次绑定步骤与唤醒词` 点击 `复制 AI 守则`（或连接成功后复制顶部横幅的 `复制 AI 操作守则（推荐存入 Skills）`），粘贴保存到 Gemini 的 `Skills` 中。\n"
                 "   - **唤醒与手机同步**：新开对话首句输入 `@你在连接器里填写的名称`（例如 `@WebAI2PC` 或 `@Cosmos`，如：`@WebAI2PC 查看当前电脑状态与工作区文件`）。同一 Google 账号登录手机端 Gemini App 后无需重复配置即可直接调用。\n"
-            "2. **网页版 ChatGPT（`Work` 模式 `@Plugin Creator` 一键配置 · 装好后日常用 `Chat` 模式省额度 · 读写与只读双地址隔离）**：\n"
-            "   - **按账号类型选择端点**（按钮在公网网关就绪后自动开放）：\n"
-            "     - **Team / Business / Enterprise / Edu 工作区账号**：绑定全功能主地址 `https://<域名>/mcp`（开放全部 16 项代码读写、Office 修订与无窗口命令执行）。\n"
-            "     - **个人 Plus / Pro 订阅账号**：当平台策略对自建远程 MCP 仅放行 `read/fetch` 权限时，绑定只读地址 `https://<域名>/mcp/readonly`（开放 12 项只读分析工具，若账号已获写工具放行也可先试 `/mcp`）。\n"
-            "   - **阶段一 · 首次一键配置与授权**：在主控首页点击 **「复制一键配置提示词（发给 Work）」**（个人 Plus / Pro 点击 **「复制只读配置提示词（发给 Work）」**，或点 `仅复制地址` 手动填写），将复制出的提示词发送给新建的网页版 ChatGPT `Work` 模式对话，由 `@Plugin Creator` 优先按标准 OAuth 2.1 自动接入 `/mcp` 或 `/mcp/readonly`（若企业工作区封禁外部自定义 MCP 返回 `403`，提示词会自动利用本机签发的可撤销 `cmcp_` 服务端密钥改走内置 `ChatGPT Sites` 部署仅本人可见私有插件并补齐 `SKILL.md`，无需找管理员）。弹出 `/consent` 授权页时，同机浏览器命中 `127.0.0.1` 回环直接点 `本机一键允许连接`（若在 `Work` 云端受控浏览器点 `Take over` 打开 `/consent`，则输入主控首页 `6` 位动态配对码）。\n"
-            "   - **阶段二 · 日常使用分工与守则存放**：连接器安装后同账号下 `Chat` 模式与 `Work` 模式共享（唤醒时输入 `@你在连接器里填写的名称`，默认 `@WebAI2PC`），以 **`pc_get_status`（`get_status`）实际调用成功**作为接通标准。日常查改本地代码、修 Office、跑无窗口命令与 Python 测试优先切回 **`Chat` 模式**调用（响应快，走普通对话限额，零消耗 `Work / Codex` 智能体额度）；需要结合受控浏览器、跨邮件/Slack/网盘做长程多步交付或配置 `Scheduled Tasks` 定时任务时用 **`Work` 模式**调用（消耗 `Work / Codex` 智能体额度）。操作守则在工作区/桌面端/插件包可存入原生 `Skills`，网页版 `Chat` 与 `Work` 模式均可粘贴进 `Project（项目）Instructions` 或自定义指令复用。"
+            "2. **网页版 ChatGPT（设置页 15 秒 OAuth 直连 或 `Work` 内置 `ChatGPT Sites` 单回合部署 · 装好后日常用 `Chat` 模式省额度）**：\n"
+            "   - **路线 A · 设置页 OAuth 直连（约 15 秒，允许外部自定义 MCP 的账号首选）**：在主控首页点击 `仅复制地址` 复制 `https://<域名>/mcp`，打开 ChatGPT 连接器设置点击 `+ -> Add custom MCP server`，粘贴地址并选 OAuth，跳转 `/consent` 授权页时同机浏览器直接点 `本机一键允许连接`（异地浏览器输入主控首页 `6` 位动态配对码）。\n"
+            "   - **路线 B · `Work` 内置 `ChatGPT Sites` 单回合私有桥接（约 2 分钟，工作区报 `403` 或 AI 一键代配）**：在主控首页点击 **「复制一键配置提示词（发给 Work）」** 粘贴发送给任意网页版 ChatGPT `Work` 对话，直接调用环境内置的 `ChatGPT Sites`（免安装 `Plugin Creator`），将本机签发的可撤销 `cmcp_` 服务端密钥写入服务端 Secret，并在当轮轮询 `sites.get_deployment_status` 直至 `status=\"succeeded\"` 且 `has_mcp=true` 生成仅本人可见私有插件（已装 `Plugin Creator` 时顺带补入 `SKILL.md`）。\n"
+            "   - **日常使用分工与守则存放**：连接器安装后同账号下 `Chat` 模式与 `Work` 模式共享（注意：刚部署完 `Sites` 的构建会话本身不会热加载新插件，请直接新开一个普通 `Chat` 对话输入 `@WebAI2PC` 调用 `pc_get_status` 验证）。日常查改本地代码、修 Office、跑无窗口命令与 Python 测试优先在 **`Chat` 模式**调用（响应快，走普通对话限额，零消耗 `Work / Codex` 智能体额度）；跨邮件/Slack/网盘做长程多步交付或配置 `Scheduled Tasks` 定时任务时用 **`Work` 模式**调用。操作守则在工作区/桌面端/插件包可存入原生 `Skills`，网页版 `Chat` 与 `Work` 模式均可粘贴进 `Project（项目）Instructions` 或自定义指令复用。"
             ),
         },
         "packs_and_skills": {
